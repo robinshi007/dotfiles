@@ -271,7 +271,7 @@ def test_public_ip_opt_in_with_independent_bounded_family_probes(
     assert len(calls) == 2
     for call, timeout in calls:
         assert call[-1] == network.PUBLIC_IP_URL
-        assert timeout <= 3.0
+        assert timeout is not None and timeout <= 3.0
         assert float(call[call.index("--max-time") + 1]) <= 3.0
         assert int(call[call.index("--max-filesize") + 1]) == 128
 

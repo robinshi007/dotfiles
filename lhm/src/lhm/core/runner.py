@@ -7,9 +7,12 @@ import shlex
 import signal
 import subprocess
 import sys
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass, field
+from threading import current_thread, main_thread
 from time import perf_counter
+from types import FrameType
 
 from lhm.core import colors
 from lhm.core.mutations import mutations_allowed
@@ -23,7 +26,7 @@ DEFAULT_TIMEOUT = 30.0
 # forever, so no wait here may be unbounded.
 _REAP_GRACE = 0.5
 
-ExecFn = Callable[[list[str], float], subprocess.CompletedProcess[str]]
+ExecFn = Callable[[list[str], float | None], subprocess.CompletedProcess[str]]
 
 
 @dataclass(frozen=True)
@@ -79,7 +82,39 @@ def _kill_tree(proc: subprocess.Popen[bytes]) -> None:
                 pass
 
 
-def _default_exec(cmd: list[str], timeout: float) -> subprocess.CompletedProcess[str]:
+@contextmanager
+def _defer_sigint() -> Iterator[None]:
+    """Hold a foreground interrupt until the detached child has exited."""
+    if current_thread() is not main_thread():
+        yield
+        return
+    previous = signal.getsignal(signal.SIGINT)
+    if previous is None or previous == signal.SIG_IGN:
+        yield
+        return
+    interrupted = False
+
+    def remember(signum: int, frame: FrameType | None) -> None:
+        nonlocal interrupted
+        interrupted = True
+
+    signal.signal(signal.SIGINT, remember)
+    try:
+        yield
+    finally:
+        signal.signal(signal.SIGINT, previous)
+    if interrupted:
+        raise KeyboardInterrupt
+
+
+def _default_exec(cmd: list[str], timeout: float | None) -> subprocess.CompletedProcess[str]:
+    if timeout is None:
+        with _defer_sigint():
+            return _execute(cmd, timeout)
+    return _execute(cmd, timeout)
+
+
+def _execute(cmd: list[str], timeout: float | None) -> subprocess.CompletedProcess[str]:
     # Match Popen's text-mode encoding without translating line endings here.
     encoding = "utf-8" if sys.flags.utf8_mode else locale.getencoding()
     try:
@@ -109,7 +144,7 @@ def _default_exec(cmd: list[str], timeout: float) -> subprocess.CompletedProcess
 
 @dataclass
 class Runner:
-    """Wraps every system call. All commands have a timeout and are logged.
+    """Wraps and logs commands, with a timeout unless explicitly disabled.
 
     In dry-run mode commands are recorded in ``planned`` and never executed; a
     placeholder result with ``returncode=None`` and ``was_dry_run=True`` is
@@ -125,7 +160,7 @@ class Runner:
     def run(
         self,
         cmd: Sequence[str],
-        timeout: float = DEFAULT_TIMEOUT,
+        timeout: float | None = DEFAULT_TIMEOUT,
         check: bool = True,
         *,
         redact: frozenset[int] = frozenset(),

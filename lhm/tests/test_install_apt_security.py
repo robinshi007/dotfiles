@@ -95,7 +95,9 @@ def install(tmp_path: Path) -> Install:
         "    assert (TEMPLATES_DIR / name).read_text() == '# committed\\n'\n"
     )
     (sources / "modules/updates.py").write_text(
-        "def automatic_main():\n    print('committed automatic worker')\n    return 0\n"
+        "def automatic_main(*, windowed=False):\n"
+        "    print('committed windowed worker' if windowed else 'committed automatic worker')\n"
+        "    return 0\n"
     )
     for name in ("unattended-upgrades.conf.tmpl", "apt-security.sources.tmpl"):
         (project / "templates" / name).write_text("# committed\n")
@@ -124,6 +126,7 @@ set -eu
 shift 3
 exec /usr/bin/python3 -I -S -B -c '
 import hashlib
+import inspect
 import os
 import stat
 import sys
@@ -202,7 +205,7 @@ else:
         "linked-tree": 'ln -s missing -- "$stage/python/lib/extra"',
         "hardlinked-tree": 'ln -- "$stage/entry.py" "$stage/python/lib/extra"',
         "stale-probe": (
-            'sed -i s/lhm-apt-security-v1/lhm-apt-security-v0/ '
+            'sed -i s/lhm-apt-security-v2/lhm-apt-security-v1/ '
             '"$stage/src/lhm/core/apt_runtime.py"'
         ),
         "changed-template": 'printf "# extra\\\\n" > "$stage/templates/extra.tmpl"',
@@ -254,9 +257,12 @@ def test_refuses_uncommitted_installer_and_committed_symlink(install: Install) -
     assert not (install.work / "sudo-called").exists()
 
 
+@pytest.mark.parametrize(("arguments", "mode"), [((), "automatic"), (("--windowed",), "windowed")])
 def test_install_and_run_without_checkout_then_refuse_reinstall(
     install: Install,
     monkeypatch: pytest.MonkeyPatch,
+    arguments: tuple[str, ...],
+    mode: str,
 ) -> None:
     project = install.repo / "lhm"
     (project / "src/lhm/modules/updates.py").write_text("raise RuntimeError('dirty checkout')\n")
@@ -282,15 +288,15 @@ def test_install_and_run_without_checkout_then_refuse_reinstall(
     monkeypatch.setattr(apt_timer, "_trusted_path", lambda *args, **kwargs: None)
     monkeypatch.setattr(apt_runtime, "_ROOT_UID", os.geteuid())
     expected = apt_runtime.runtime_identity(runtime)
-    assert expected.startswith("lhm-apt-security-v1 ")
+    assert expected.startswith("lhm-apt-security-v2 ")
     monkeypatch.setattr(
         apt_timer,
         "runtime_identity",
         lambda root=None: apt_runtime.runtime_identity(root or runtime),
     )
-    apt_timer._verify_helper(Runner())
+    apt_timer._verify_helper(Runner(), windowed=bool(arguments))
     result = subprocess.run(
-        [install.dest],
+        [install.dest, *arguments],
         cwd=install.work,
         env=install.env,
         capture_output=True,
@@ -298,7 +304,7 @@ def test_install_and_run_without_checkout_then_refuse_reinstall(
         timeout=10,
     )
     assert result.returncode == 0, result.stderr
-    assert result.stdout.strip() == "committed automatic worker"
+    assert result.stdout.strip() == f"committed {mode} worker"
 
 
 def test_publication_keeps_one_link_even_if_installer_is_killed(install: Install) -> None:
@@ -452,6 +458,7 @@ def test_runtime_verifier_rejects_nested_untrusted_paths(
         ("linked-artifact", "unsafe artifact entry"),
         ("oversized-artifact", "artifact is too large"),
         ("bad-probe", "staged worker probe failed"),
+        ("legacy-worker", "staged worker probe failed"),
         ("stale-probe", "staged worker protocol or build mismatch"),
         ("changed-template", "staged worker protocol or build mismatch"),
         ("writable-tree", "staged worker tree contains an untrusted path"),
@@ -465,6 +472,10 @@ def test_runtime_verifier_rejects_nested_untrusted_paths(
 def test_refuses_unsafe_install(install: Install, scenario: str, message: str) -> None:
     if scenario == "bad-probe":
         (install.repo / "lhm/templates/apt-security.sources.tmpl").unlink()
+        install.commit()
+    elif scenario == "legacy-worker":
+        updates = install.repo / "lhm/src/lhm/modules/updates.py"
+        updates.write_text("def automatic_main():\n    return 0\n")
         install.commit()
     elif scenario == "dangling-target":
         install.libexec.mkdir(mode=0o700)

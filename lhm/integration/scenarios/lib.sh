@@ -67,7 +67,7 @@ setup_ssh_test_client() {
     SSH_OPTS=(-F /dev/null -o StrictHostKeyChecking=yes
               -o UserKnownHostsFile=/root/lhm-test-known-hosts -o GlobalKnownHostsFile=/dev/null
               -o HostKeyAlgorithms=ssh-ed25519 -o IdentitiesOnly=yes -o BatchMode=yes
-              -o ConnectTimeout=10)
+              -o ControlPath=none -o ConnectTimeout=10)
 
     # Container only: keep sshd's context and let 02 try the test bypass.
     install -m 0440 /dev/null /etc/sudoers.d/lhm-integration || return 1
@@ -84,29 +84,61 @@ run_ssh_lhm() {
     local port=$1 answers=$2
     shift 2
     printf -- '-- SSH on %s: sudo lhm %s\n' "$port" "$*"
-    LHM_OUT=$(ssh "${SSH_OPTS[@]}" -tt -p "$port" -i /root/deploy deploy@127.0.0.1 \
+    LHM_OUT=$(timeout --kill-after=5 30 ssh "${SSH_OPTS[@]}" -tt -p "$port" -i /root/deploy deploy@127.0.0.1 \
         sudo -n /usr/local/bin/lhm "$@" <<< "$answers" 2>&1)
     LHM_RC=$?
     printf '%s\n' "$LHM_OUT" | tr -d '\r' | sed 's/^/    /'
 }
 
+cleanup_ssh_apply() {
+    if [[ -n ${LHM_SSH_APPLY_PID:-} ]]; then
+        kill "$LHM_SSH_APPLY_PID" 2>/dev/null || true
+        wait "$LHM_SSH_APPLY_PID" 2>/dev/null || true
+    fi
+    rm -f -- "$LHM_SSH_APPLY_LOG"
+}
+
 apply_ssh_pending() {
-    run_ssh_lhm 22 y apply ssh-hardening "$@"
-    if [[ $LHM_RC != 0 ]]; then
-        fail "apply ssh-hardening did not reach pending (exit $LHM_RC)"
-        return 1
-    fi
-    LHM_SSH_ID=$(grep -oE 'lhm ssh-confirm [[:alnum:]_-]+' <<< "$LHM_OUT" | cut -d' ' -f3 | sort -u)
-    if [[ ! $LHM_SSH_ID =~ ^[[:alnum:]][[:alnum:]_-]*$ ]]; then
-        fail "pending SSH apply did not report exactly one ssh-confirm ID"
-        return 1
-    fi
-    ok "SSH apply reported a pending confirmation ID"
+    local deadline=$((SECONDS + 30))
+    LHM_SSH_APPLY_LOG=$(mktemp) || { fail "create SSH apply output log"; return 1; }
+    trap cleanup_ssh_apply EXIT
+    printf -- '-- SSH on 22: sudo lhm apply ssh-hardening %s\n' "$*"
+    # Keep the original SSH client running with a remote TTY and one exact answer.
+    timeout --kill-after=5 90 ssh "${SSH_OPTS[@]}" -tt -p 22 -i /root/deploy deploy@127.0.0.1 \
+        sudo -n /usr/local/bin/lhm apply ssh-hardening "$@" <<< y > "$LHM_SSH_APPLY_LOG" 2>&1 &
+    LHM_SSH_APPLY_PID=$!
+    while (( SECONDS < deadline )) && kill -0 "$LHM_SSH_APPLY_PID" 2>/dev/null; do
+        LHM_SSH_ID=$(sed -nE \
+            "s#^ssh -tt .* -p 22345 deploy@HOST 'sudo --preserve-env=SSH_CONNECTION /opt/lhm/bin/lhm ssh-confirm ([[:alnum:]_-]+)'\r?\$#\1#p" \
+            "$LHM_SSH_APPLY_LOG")
+        if [[ $LHM_SSH_ID =~ ^[[:alnum:]][[:alnum:]_-]*$ ]]; then
+            ok "SSH apply emitted the client confirmation command"
+            return 0
+        fi
+        sleep 0.2
+    done
+    tr -d '\r' < "$LHM_SSH_APPLY_LOG" | sed 's/^/    /'
+    fail "SSH apply did not emit the client command while waiting"
+    return 1
 }
 
 confirm_ssh_pending() {
+    if ! kill -0 "$LHM_SSH_APPLY_PID" 2>/dev/null; then
+        tr -d '\r' < "$LHM_SSH_APPLY_LOG" | sed 's/^/    /'
+        fail "original SSH apply exited before fresh-login confirmation"
+        return 1
+    fi
     run_ssh_lhm 22345 y ssh-confirm "$LHM_SSH_ID"
     expect_lhm_ok "confirm SSH hardening via a fresh key login, sudo and one TTY answer"
+    [[ $LHM_RC == 0 ]] || return 1
+    LHM_RC=0
+    wait "$LHM_SSH_APPLY_PID" || LHM_RC=$?
+    LHM_SSH_APPLY_PID=
+    LHM_OUT=$(tr -d '\r' < "$LHM_SSH_APPLY_LOG")
+    printf '%s\n' "$LHM_OUT" | sed 's/^/    /'
+    cleanup_ssh_apply
+    trap - EXIT
+    expect_lhm_ok "original SSH apply reports verified confirmation"
     [[ $LHM_RC == 0 ]]
 }
 

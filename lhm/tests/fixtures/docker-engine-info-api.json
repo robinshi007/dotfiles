@@ -1,0 +1,35 @@
+{
+  "provenance": "Minimal spec-derived GET /info JSON projections; not daemon captures.",
+  "cases": {
+    "v1.48": {
+      "sources": [
+        "https://docs.docker.com/reference/api/engine/version/v1.48.yaml",
+        "https://docs.docker.com/reference/api/engine/version-history/#v149-api-changes"
+      ],
+      "response": {"OSType": "linux"}
+    },
+    "v1.49-iptables": {
+      "sources": [
+        "https://docs.docker.com/reference/api/engine/version/v1.49.yaml",
+        "https://github.com/moby/moby/blob/v28.1.0/integration/networking/firewall_linux_test.go"
+      ],
+      "response": {"FirewallBackend": {"Driver": "iptables"}}
+    },
+    "v1.49-iptables-with-firewalld": {
+      "sources": [
+        "https://docs.docker.com/reference/api/engine/version/v1.49.yaml",
+        "https://github.com/moby/moby/blob/v28.1.0/integration/networking/firewall_linux_test.go"
+      ],
+      "response": {"FirewallBackend": {"Driver": "iptables+firewalld"}}
+    },
+    "v1.52-nftables": {
+      "sources": ["https://docs.docker.com/reference/api/engine/version/v1.52.yaml"],
+      "response": {
+        "FirewallBackend": {
+          "Driver": "nftables",
+          "Info": [["ReloadedAt", "2025-01-01T00:00:00Z"]]
+        }
+      }
+    }
+  }
+}

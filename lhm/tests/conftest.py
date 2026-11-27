@@ -15,9 +15,9 @@ class FakeExec:
     def __init__(self, responses: Iterable[tuple[str, int, str, str]] = ()) -> None:
         self.responses = list(responses)
         self.calls: list[list[str]] = []
-        self.timeouts: list[float] = []
+        self.timeouts: list[float | None] = []
 
-    def __call__(self, cmd: list[str], timeout: float) -> subprocess.CompletedProcess[str]:
+    def __call__(self, cmd: list[str], timeout: float | None) -> subprocess.CompletedProcess[str]:
         self.calls.append(list(cmd))
         self.timeouts.append(timeout)
         joined = " ".join(cmd)

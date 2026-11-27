@@ -193,7 +193,8 @@ bad=$(find -P "$stage" \( ! -uid 0 -o -perm /7022 -o \
     \( ! -type d ! -type f \) -o \( -type f -links +1 \) \) -printf x -quit) \
     || die 'cannot inspect staged worker tree'
 [[ -z $bad ]] || die 'staged worker tree contains an untrusted path'
-timeout -k 5s 30s "$stage/launcher" --probe > "$stage/probe" || die 'staged worker probe failed'
+timeout -k 5s 30s "$stage/launcher" --probe --windowed > "$stage/probe" \
+    || die 'staged worker probe failed'
 printf '%s\n' "$2" | cmp -s -- "$stage/probe" - || die 'staged worker protocol or build mismatch'
 rm -- "$stage/probe"
 

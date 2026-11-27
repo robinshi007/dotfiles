@@ -15,7 +15,7 @@ import pytest
 from lhm import cli
 from lhm.core import colors
 from lhm.core.files import locked_target
-from lhm.core.report import Status
+from lhm.core.report import Status, StepResult
 from lhm.core.runner import ExecFn, Runner
 from lhm.modules import ssh
 
@@ -87,6 +87,22 @@ class WatchdogFake:
         self.clears += 1
         self.pending = None
 
+    def finish_confirm(self, runner: Runner, pending: ssh.ssh_watchdog.Pending) -> None:
+        assert pending.phase == "awaiting-confirm" and self.now < pending.deadline
+        self.clear(runner, pending)
+
+    def finish_rollback(self, runner: Runner, pending: ssh.ssh_watchdog.Pending) -> None:
+        assert pending.phase == "failed"
+        self.clear(runner, pending)
+
+    def finish_recorded_outcome(self, _runner: Runner, pending: ssh.ssh_watchdog.Pending) -> None:
+        assert pending == self.pending and pending.phase == "failed"
+
+    def wait_for_outcome(self, _ticket: ssh.ssh_watchdog.WaitTicket) -> StepResult:
+        # Most tests simulate an observer just to exercise the apply or recovery path.
+        assert self.pending is not None and self.pending.phase == "awaiting-confirm"
+        return StepResult("SSH watchdog", Status.OK, "simulated confirmation")
+
     def freshness_cutoff(self) -> tuple[str, int]:
         return BOOT_ID, self.cutoff_tick
 
@@ -95,13 +111,24 @@ class WatchdogFake:
     ) -> None:
         self.freshness_checks.append((boot_id, cutoff_tick, account.name))
         if boot_id != BOOT_ID or self.transport_tick <= cutoff_tick:
-            raise ValueError("SSH transport predates the watchdog confirmation cutoff")
+            raise ssh.ssh_session.SshSessionError(
+                "SSH transport predates the watchdog confirmation cutoff"
+            )
 
 
 @pytest.fixture(autouse=True)
 def watchdog(monkeypatch: pytest.MonkeyPatch) -> WatchdogFake:
     fake = WatchdogFake()
-    for name in ("current", "arm", "update", "clear"):
+    for name in (
+        "current",
+        "arm",
+        "update",
+        "clear",
+        "finish_confirm",
+        "finish_rollback",
+        "finish_recorded_outcome",
+        "wait_for_outcome",
+    ):
         monkeypatch.setattr(ssh.ssh_watchdog, name, getattr(fake, name))
     monkeypatch.setattr(ssh, "monotonic", lambda: fake.now)
     monkeypatch.setattr(ssh.ssh_session, "freshness_cutoff", fake.freshness_cutoff)
@@ -991,8 +1018,9 @@ def test_hardening_writes_dropin_then_reloads_and_verifies(
     scoped = [i for i, cmd in enumerate(order) if cmd == ROBIN_ADMIN_PROBE[0]]
     assert len(scoped) == 2
     assert gate < effective_gate < scoped[0] < reload_index < scoped[1]
-    assert "loopback (localhost)" in results[-1].detail
-    assert "not a login test" in results[-1].detail
+    detail = next(row.detail for row in results if row.name == "verify")
+    assert "loopback (localhost)" in detail
+    assert "not a login test" in detail
 
 
 @pytest.mark.parametrize(
@@ -1356,7 +1384,8 @@ def test_hardening_accepts_multiple_admins_in_repeated_allowusers_rows(
     )
     results = ssh.apply_hardening(home_runner(home, fake_exec))
     assert results[-1].status is Status.OK
-    assert "managed key path and settings match for deploy, robin" in results[-1].detail
+    detail = next(row.detail for row in results if row.name == "verify")
+    assert "managed key path and settings match for deploy, robin" in detail
     order = [" ".join(cmd) for cmd in fake_exec.calls if cmd[:3] == ["sshd", "-T", "-C"]]
     assert order == [deploy_cmd, ROBIN_ADMIN_PROBE[0]] * 2
 
@@ -3034,8 +3063,8 @@ def awaiting_watchdog(
         assert not ssh.SSHD_DROPIN.exists()
         early = capsys.readouterr()
         assert "60s until automatic rollback" in early.err
-        assert f"lhm ssh-confirm {pending.id}" in early.err
-        assert f"lhm ssh-confirm {pending.id}" not in early.out
+        assert pending.id in early.err
+        assert "ssh -tt" not in early.err + early.out
         return write(*args, **kwargs)
 
     runner = home_runner(home, fake_exec)
@@ -3046,13 +3075,149 @@ def awaiting_watchdog(
     pending = watchdog.pending
     assert pending is not None and pending.phase == "awaiting-confirm"
     assert pending.data["freshness"] == [BOOT_ID, watchdog.cutoff_tick]
-    assert any(
-        f"lhm ssh-confirm {pending.id}" in result.detail
-        and "60s until automatic rollback" in result.detail
-        for result in results
-    )
+    waiting = capsys.readouterr()
+    assert f"lhm ssh-confirm {pending.id}" in waiting.err
+    assert "60s until automatic rollback" in waiting.err
+    assert "ssh -tt" not in waiting.out
     assert watchdog.arms == 1 and watchdog.clears == 0
     return runner, pending.id
+
+
+@pytest.mark.parametrize("as_json", [False, True])
+def test_hardening_reports_one_client_command_with_direct_sudo_target(
+    fake_exec: Any,
+    home: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    watchdog: WatchdogFake,
+    capsys: pytest.CaptureFixture[str],
+    as_json: bool,
+) -> None:
+    seed_user(home, "robin")
+    source, target = "2001:db8::1", "fd00::2"
+    remote_connection = f"{source} 41111 {target} 22"
+    monkeypatch.setenv("SSH_CONNECTION", remote_connection)
+    monkeypatch.setattr(cli, "is_root", lambda: True)
+    monkeypatch.setattr(cli, "Runner", lambda **kwargs: home_runner(home, fake_exec))
+
+    def confirm(_plan: list[str]) -> bool:
+        print("Apply plan")
+        return True
+
+    monkeypatch.setattr(ssh, "confirm_once", confirm)
+    spec = f"user=robin,host={source},addr={source},laddr={target},lport=22345"
+    fake_exec.responses.extend(
+        [
+            *SSH_SERVICE_ACTIVE,
+            (f"sshd -T -C {spec}", 0, ROBIN_ADMIN_CONFIG, ""),
+            ("sshd -T", 0, SSHD_T_OK, ""),
+            ("ss -tlnp", 0, SS_TLN_OK, ""),
+        ]
+    )
+    args = ["apply", "ssh-hardening", "--allow-user", "robin"]
+    assert cli.main([*args, "--json"] if as_json else args) == cli.EXIT_OK
+    output = capsys.readouterr()
+    assert "Apply plan" in output.err and "Apply plan" not in output.out
+    assert "ssh -tt" not in output.out
+    assert source not in output.out + output.err and target not in output.out + output.err
+    if as_json:
+        assert json.loads(output.out)[-1]["detail"] == "simulated confirmation"
+    assert "Replace HOST" in output.err and "trusted" in output.err
+    (line,) = [line for line in output.err.splitlines() if line.startswith("ssh -tt ")]
+    assert watchdog.pending is not None
+    assert "robin@HOST" in line
+
+    def shell(command: str, connection: str) -> list[str]:
+        return subprocess.run(
+            ["sh", "-c", command],
+            env={**os.environ, "SSH_CONNECTION": connection},
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=5,
+        ).stdout.splitlines()
+
+    argv = shell(
+        'ssh() { printf "%s\\n" "$@"; }; ' + line.replace("robin@HOST", "robin@2001:db8::3"),
+        "local connection must not expand",
+    )
+    assert argv[:-1] == [
+        "-tt",
+        "-o",
+        "ControlPath=none",
+        "-o",
+        "PreferredAuthentications=publickey",
+        "-p",
+        "22345",
+        "robin@2001:db8::3",
+    ]
+    assert shell(
+        'sudo() { printf "%s\\n" "$SSH_CONNECTION" "$@"; }; ' + argv[-1], remote_connection
+    ) == [
+        remote_connection,
+        "--preserve-env=SSH_CONNECTION",
+        "/opt/lhm/bin/lhm",
+        "ssh-confirm",
+        watchdog.pending.id,
+    ]
+
+
+@pytest.mark.parametrize(
+    ("outcome", "exit_code"),
+    [("confirmed", 0), ("rolled back", 1), ("failed", 1), ("unknown", 1), ("interrupted", 130)],
+)
+def test_hardening_json_waits_for_the_terminal_result(
+    fake_exec: Any,
+    home: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    watchdog: WatchdogFake,
+    capsys: pytest.CaptureFixture[str],
+    outcome: str,
+    exit_code: int,
+) -> None:
+    seed_user(home, "robin")
+    runner = home_runner(home, fake_exec)
+    monkeypatch.setenv("SUDO_USER", "robin")
+    monkeypatch.setenv("SUDO_UID", str(KeyExec.uid))
+    monkeypatch.setenv("SUDO_GID", str(KeyExec.gid))
+    monkeypatch.setattr(cli, "is_root", lambda: True)
+    monkeypatch.setattr(cli, "Runner", lambda **kwargs: runner)
+    monkeypatch.setattr(ssh, "confirm_once", lambda plan: True)
+    fake_exec.responses.extend(
+        [
+            *SSH_SERVICE_ACTIVE,
+            ROBIN_ADMIN_PROBE,
+            ("sshd -T", 0, SSHD_T_OK, ""),
+            ("ss -tlnp", 0, SS_TLN_OK, ""),
+        ]
+    )
+
+    def wait(ticket: ssh.ssh_watchdog.WaitTicket) -> StepResult:
+        pending = watchdog.pending
+        assert pending is not None and pending.phase == "awaiting-confirm"
+        assert ticket == ssh.ssh_watchdog.ticket_for(pending)
+        early = capsys.readouterr()
+        assert not early.out
+        assert "Run now from a second terminal" in early.err
+        assert f"lhm ssh-confirm {pending.id}" in early.err
+        with locked_target(ssh.SSHD_DROPIN):
+            pass  # Verify the waiter does not hold the writer's lock.
+        if outcome == "interrupted":
+            raise KeyboardInterrupt
+        if outcome == "confirmed":
+            monkeypatch.setenv("SSH_CONNECTION", "127.0.0.1 42222 127.0.0.1 22345")
+            assert ssh.confirm_watchdog(runner, pending.id)[-1].status is Status.CHANGED
+        return StepResult("SSH watchdog", Status.FAIL if exit_code else Status.OK, outcome)
+
+    monkeypatch.setattr(ssh.ssh_watchdog, "wait_for_outcome", wait)
+    assert cli.main(["apply", "ssh-hardening", "--allow-user", "robin", "--json"]) == exit_code
+    output = capsys.readouterr()
+    final = json.loads(output.out)[-1]
+    assert final["status"] == ("FAIL" if exit_code else "OK")
+    assert final["detail"].startswith(outcome)
+    assert "ssh -tt" not in output.out
+    if outcome == "interrupted":
+        assert watchdog.pending is not None and watchdog.pending.phase == "awaiting-confirm"
+        assert watchdog.clears == 0
 
 
 def test_watchdog_confirmation_only_commits_the_matching_transaction(
@@ -3064,8 +3229,18 @@ def test_watchdog_confirmation_only_commits_the_matching_transaction(
     monkeypatch.setenv("SSH_CONNECTION", "127.0.0.1 42222 127.0.0.1 22345")
     dry = ssh.confirm_watchdog(Runner(dry_run=True), txid)
     assert dry[0].status is Status.FAIL
-    assert "dry-run" in dry[0].detail
-    assert ssh.confirm_watchdog(runner, "b" * 32)[0].status is Status.FAIL
+    assert "dry-run" in dry[0].detail and "ssh -tt" not in dry[0].detail
+    with monkeypatch.context() as context:
+        context.delenv("SSH_CONNECTION")
+        mismatch = ssh.confirm_watchdog(runner, "b" * 32)[0]
+        assert mismatch.status is Status.FAIL
+        assert txid not in mismatch.detail and "ssh -tt" not in mismatch.detail
+        assert watchdog.pending is not None
+        watchdog.update(watchdog.pending, phase="armed")
+        not_ready = ssh.confirm_watchdog(runner, txid)[0]
+        assert not_ready.status is Status.FAIL and "ssh -tt" not in not_ready.detail
+        assert watchdog.pending is not None
+        watchdog.update(watchdog.pending, phase="awaiting-confirm")
     assert ssh.expire_watchdog("b" * 32) == 0
     assert watchdog.clears == 0
     assert ssh.confirm_watchdog(runner, txid)[-1].status is Status.CHANGED
@@ -3082,6 +3257,7 @@ def test_watchdog_confirmation_only_commits_the_matching_transaction(
     [
         ("original", "new SSH connection"),
         ("port", "new SSH connection"),
+        ("missing-env", "new SSH connection"),
         ("multiple-spaces", "new SSH connection"),
         ("unauthorized", "original authorized"),
         ("edited", "changed after activation"),
@@ -3103,6 +3279,8 @@ def test_watchdog_confirmation_rejects_unverified_sessions_or_state(
     source = 41111 if case == "original" else 42222
     separator = "  " if case == "multiple-spaces" else " "
     monkeypatch.setenv("SSH_CONNECTION", f"127.0.0.1{separator}{source} 127.0.0.1 {target}")
+    if case == "missing-env":
+        monkeypatch.delenv("SSH_CONNECTION")
     if case == "unauthorized":
         monkeypatch.setenv("SUDO_USER", "other")
     if case == "edited":
@@ -3127,7 +3305,15 @@ def test_watchdog_confirmation_rejects_unverified_sessions_or_state(
     results = ssh.confirm_watchdog(runner, txid)
     assert results[0].status is Status.FAIL and detail in results[0].detail
     assert watchdog.pending is not None and watchdog.clears == 0
-    if case in {"already-expired", "multiple-spaces"}:
+    retry = case in {"missing-env", "original", "port", "multiple-spaces"}
+    lines = [line for line in results[0].detail.splitlines() if line.startswith("ssh -tt ")]
+    assert len(lines) == int(retry)
+    if retry:
+        assert lines[0].endswith(
+            "robin@HOST 'sudo --preserve-env=SSH_CONNECTION "
+            f"/opt/lhm/bin/lhm ssh-confirm {txid}'"
+        )
+    if retry or case == "already-expired":
         assert len(runner.history) == history  # No NSS, sshd or listener probes.
         assert not watchdog.freshness_checks
 
@@ -3141,6 +3327,9 @@ def test_watchdog_rejects_old_transport_even_if_original_ssh_connection_was_miss
     watchdog.transport_tick = watchdog.cutoff_tick - 1
     results = ssh.confirm_watchdog(runner, txid)
     assert results[0].status is Status.FAIL and "predates" in results[0].detail
+    assert "\nssh -tt -o ControlPath=none " in results[0].detail
+    assert "robin@HOST 'sudo --preserve-env=SSH_CONNECTION " in results[0].detail
+    assert f"/opt/lhm/bin/lhm ssh-confirm {txid}'" in results[0].detail
     assert watchdog.freshness_checks == [(BOOT_ID, watchdog.cutoff_tick, "robin")]
     assert watchdog.pending is not None and watchdog.clears == 0
     watchdog.transport_tick = watchdog.cutoff_tick + 1
@@ -3200,14 +3389,23 @@ def test_pending_watchdog_blocks_live_hardening_even_if_identical(
     assert watchdog.pending is not None and watchdog.pending.phase == phase
 
 
+@pytest.mark.parametrize("expired", [False, True])
 def test_watchdog_confirmation_directs_failed_transaction_to_recovery(
     awaiting_watchdog: tuple[Runner, str],
     watchdog: WatchdogFake,
     monkeypatch: pytest.MonkeyPatch,
+    expired: bool,
 ) -> None:
     runner, txid = awaiting_watchdog
     assert watchdog.pending is not None
     failed = watchdog.update(watchdog.pending, phase="failed")
+    if expired:
+        watchdog.now = failed.deadline
+    monkeypatch.setattr(
+        ssh.ssh_watchdog,
+        "finish_recorded_outcome",
+        lambda *_: pytest.fail("confirmation may not reconcile a failed transaction"),
+    )
     blocked = ssh.apply_hardening(runner, allow_users=["robin"])[0]
 
     monkeypatch.setenv("SSH_CONNECTION", "127.0.0.1 42222 127.0.0.1 22345")
@@ -3221,11 +3419,74 @@ def test_watchdog_confirmation_directs_failed_transaction_to_recovery(
     assert wrong.detail == "no matching SSH watchdog transaction awaiting confirmation"
     for failure in (blocked, result):
         assert failure.status is Status.FAIL
-        assert "failed" in failure.detail and "recovery is required" in failure.detail
+        assert "failed or was interrupted" in failure.detail
+        assert "recovery is required" in failure.detail
         assert "console" in failure.detail
         assert f"journalctl -u lhm-ssh-rollback-{txid}.service" in failure.detail
         assert "original apply output/stderr" in failure.detail
         assert f"lhm ssh-recover {txid}" in failure.detail
+
+
+@pytest.mark.parametrize("source", ["foreground", "worker"])
+@pytest.mark.parametrize("receipt", ["confirmed", "rolled_back", "missing", "invalid"])
+def test_interrupted_confirmation_recovery_distinguishes_receipt_from_rollback(
+    awaiting_watchdog: tuple[Runner, str],
+    watchdog: WatchdogFake,
+    monkeypatch: pytest.MonkeyPatch,
+    source: str,
+    receipt: str,
+) -> None:
+    runner, txid = awaiting_watchdog
+    assert watchdog.pending is not None
+    interrupted = watchdog.update(watchdog.pending, phase="failed")
+    if receipt == "rolled_back":
+        ssh.SSHD_DROPIN.unlink()
+    snapshot = ssh._dropin_snapshot()
+    history = len(runner.history)
+    reconciled = 0
+
+    def reconcile(active: Runner, pending: ssh.ssh_watchdog.Pending) -> str | None:
+        nonlocal reconciled
+        reconciled += 1
+        assert active is runner and pending == interrupted
+        with pytest.raises(BlockingIOError, match="managed target is locked"):
+            with locked_target(ssh.SSHD_DROPIN):
+                pytest.fail("receipt reconciliation must hold the SSH drop-in lock")
+        assert ssh._dropin_snapshot() == snapshot
+        if receipt == "invalid":
+            raise ssh.ssh_watchdog.WatchdogError("invalid SSH watchdog receipt")
+        if receipt in {"confirmed", "rolled_back"}:
+            watchdog.clear(runner, pending)
+            return receipt
+        return None
+
+    monkeypatch.setattr(ssh.ssh_watchdog, "finish_recorded_outcome", reconcile)
+    monkeypatch.setattr(ssh, "geteuid", lambda: 0)
+    monkeypatch.setattr(ssh, "Runner", lambda: runner)
+    if source == "worker":
+        assert ssh.expire_watchdog(txid) == ssh._RETRY
+        assert reconciled == 0 and watchdog.pending == interrupted
+        watchdog.now = interrupted.deadline
+        assert ssh.expire_watchdog(txid) == int(receipt == "invalid")
+    else:
+        results = ssh.recover_failed_watchdog(runner, txid)
+        assert results[-1].status is (Status.FAIL if receipt == "invalid" else Status.CHANGED)
+        if receipt == "confirmed":
+            assert "finalized existing confirmation" in results[-1].detail
+        if receipt == "rolled_back":
+            assert "finalized verified rollback" in results[-1].detail
+        if receipt == "invalid":
+            assert "invalid SSH watchdog receipt" in results[-1].detail
+
+    assert reconciled == 1
+    assert not watchdog.freshness_checks
+    if receipt == "missing":
+        assert not ssh.SSHD_DROPIN.exists()
+        assert SSH_SERVICE_RELOAD in [entry.cmd for entry in runner.history[history:]]
+    else:
+        assert ssh._dropin_snapshot() == snapshot
+        assert len(runner.history) == history
+    assert watchdog.pending == (interrupted if receipt == "invalid" else None)
 
 
 @pytest.mark.parametrize("unsafe", ["owner", "group-write", "world-write"])

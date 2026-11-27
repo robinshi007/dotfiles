@@ -5,7 +5,7 @@ import os
 import stat
 from pathlib import Path
 
-PROTOCOL = "lhm-apt-security-v1"
+PROTOCOL = "lhm-apt-security-v2"
 _ROOT_UID = 0
 LAUNCHER = (
     "#!/bin/sh\nset -eu\numask 022\ncd /\n"
@@ -95,7 +95,7 @@ def worker_main(args: list[str]) -> int:
     from lhm.core.files import render_template
     from lhm.modules.updates import automatic_main
 
-    if args == ["--probe"]:
+    if args in (["--probe"], ["--probe", "--windowed"]):
         render_template("unattended-upgrades.conf.tmpl")
         render_template(
             "apt-security.sources.tmpl",
@@ -107,8 +107,17 @@ def worker_main(args: list[str]) -> int:
         )
         if not callable(automatic_main):
             raise SystemExit("lhm apt-daily: missing automatic worker")
+        if args[-1] == "--windowed":
+            from inspect import signature
+
+            try:
+                signature(automatic_main).bind(windowed=True)
+            except TypeError as exc:
+                raise SystemExit("lhm apt-daily: missing windowed worker") from exc
         print(runtime_identity())
         return 0
+    if args == ["--windowed"]:
+        return automatic_main(windowed=True)
     if args:
         raise SystemExit("lhm apt-daily: unexpected arguments")
     return automatic_main()

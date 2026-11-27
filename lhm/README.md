@@ -34,6 +34,19 @@ The repository's root `.gitignore` ignores untracked files under `secrets/`
 directories at any depth. It does not protect already-tracked secrets or remove
 them from Git history.
 
+## Status of the five tasks
+
+Work is paused at this checkpoint. Repository support and lab readiness do not
+imply deployment or real-environment acceptance.
+
+| Task | Implemented in the repository | Deployment / real-environment acceptance |
+| --- | --- | --- |
+| APT maintenance | Single-node weekly UTC window; restart reporting only. | Offline coverage only for the window; no real timer run in a VM. |
+| Docker exposure | Read-only inventory and dry-run policy preview only. | No enforcement is installed and no packet filtering or external reachability is verified. |
+| SSH Fail2Ban / site WAF | The SSH jail exists. WAF is preview-only; the strict AppSec trial supports bodyless HTTP/1 GET only and has synthetic coverage. | Real trial binaries and disposable guests are ready, but formal WAF scenarios have not run. Production WAF activation remains blocked. |
+| Application service | Fresh enrollment only via explicit `--enroll`; ordinary apply verifies existing LHM-managed services. The fix gives systemd `Reload` 30 seconds and stops without retrying or submitting a start if its reply is uncertain. | The first real `success` scenario **FAILED** at the old 3-second `Reload` deadline. With the fix, isolated real `Reload` checks passed **4/4**. A fresh guest is **READY**, but the full scenario has not been rerun and no real end-to-end enrollment has passed. |
+| Journald server profile | Opt-in persistent journal with tighter storage and retention limits. | Checked offline only; not validated on a host. |
+
 ## Install
 
 `.python-version` tells uv to select Python 3.15 without pinning a patch
@@ -55,6 +68,10 @@ an example absolute path to a trusted, root-controlled CLI installed from a
 release wheel. A regular `uv sync` or CLI install alone does not provision
 either independent worker below.
 
+Pair CLI and worker upgrades: the new CLI rejects stale worker fingerprints
+at preflight after Python changes (both workers) or template-only changes
+(APT worker); leave the installed SSH pair in place while a transaction is pending.
+
 ### Provision the APT security worker
 
 Before running live `apply updates` (including through `apply all`), use a
@@ -75,9 +92,10 @@ during installation. The first-install script probes a
 private, root-controlled copy of the interpreter and worker, then publishes
 `/usr/local/libexec/lhm-apt-security` without replacing an existing launcher.
 It does not change APT or systemd timers. Live `apply updates` requires a
-matching worker and an already active, enabled `apt-daily-upgrade.timer`
-that triggers `apt-daily-upgrade.service`. Apply configures the upgrade service
-to run the worker and the `apt-daily` service to refresh indexes only. It
+matching worker. Without a maintenance policy, it also requires an already
+active, enabled `apt-daily-upgrade.timer` that triggers
+`apt-daily-upgrade.service`. Apply configures the upgrade service to run
+the worker and the `apt-daily` service to refresh indexes only. It
 refuses conflicting local commands or managed drop-ins rather than overwriting
 them. To retire an installed worker, stop automatic upgrades first; the
 installer is not an upgrade command.
@@ -118,14 +136,16 @@ on the `/opt` filesystem; there is no fallback that can overwrite a destination.
 The installer does not change SSH configuration or start services. It is not an
 upgrade command: replace the worker and root-controlled CLI only with matching
 trusted releases, never while a transaction is pending. LHM rechecks the
-worker's protocol (currently v4), state format, and Python source fingerprint
-against that CLI before arming. An older or mismatched worker blocks live
-hardening, including permissions-only changes, before any SSH files or modes
-are changed.
+worker's protocol (currently v5), state format (journal v1), and Python source
+fingerprint against that CLI before arming. An older or mismatched worker
+blocks live hardening, including permissions-only changes, before any SSH
+files or modes are changed.
 
 Before redeploying either component, prevent new SSH transactions and verify
 as root that `/run/lhm-ssh-rollback/pending.json` is absent. If it exists or
 cannot be inspected, stop; never overwrite or delete the marker to proceed.
+When upgrading from protocol v4 to v5, leave the existing CLI and worker in
+place until any pending transaction is resolved.
 For a failed transaction, see [Recover a failed SSH transaction](#recover-a-failed-ssh-transaction).
 Preserve the previous runtime separately in a root-controlled location before
 provisioning the matching replacement.
@@ -134,27 +154,36 @@ provisioning the matching replacement.
 
 ```sh
 lhm query system [--public-ip] [--json]
-lhm query ssh|firewall|fail2ban|services|ports|sysctl|audit|updates|caddy [--json]
-lhm query all [--json]          # all sections, including Caddy; no public IP lookup
+lhm query ssh|firewall|fail2ban|services|ports|sysctl|audit|updates|caddy|logging [--json]
+lhm query ports --view exposure [--json]
+lhm query firewall --view exposure [--json]
+lhm query app-service myapp.service [--json]
+lhm query all [--json]          # standard sections; no public IP lookup
 lhm check                       # idempotency audit across all 11 areas
 
 lhm apply updates [--security-only]
+lhm apply updates --maintenance-window 'Sun 03:00-04:00' --timezone UTC
 lhm apply ssh-user NAME --key FILE [--sudo]
 lhm apply ssh-hardening [--port 22345] [--ssh-user NAME] [--allow-user NAME]...
 lhm ssh-confirm ID              # from a new SSH key login on the target port
-lhm ssh-recover ID              # retry a failed SSH recovery; console recommended
+lhm ssh-recover ID              # resolve a failed SSH transaction; use the console
 lhm apply firewall [--allow PORT/PROTO]...
+lhm --dry-run apply firewall --docker-policy FILE
 lhm apply fail2ban [--bantime 8h] [--findtime 30m] [--maxretry 3] [--caddy-maxretry 5]
                   [--caddy | --caddy-direct --caddy-protected-path PATH ... | --caddy-revoke-direct]
 lhm apply caddy --site example.com --upstream 127.0.0.1:8080
+lhm apply waf --policy FILE --dry-run [--json]
 lhm apply cleanup-services      # interactive: pick services/ports to disable
 lhm apply sysctl
 lhm apply sandbox [ssh|nginx|fail2ban]...
-lhm apply audit | logging
+lhm apply app-service myapp.service [--user myapp] [--group myapp] [--state-directory myapp]
+lhm apply app-service myapp.service --enroll [--dry-run]
+lhm apply audit
+lhm apply logging [--profile server]
 lhm apply alert --webhook URL   # https only
 lhm apply backup --target /var/backups/lhm
 lhm apply all --webhook URL --target PATH [--ssh-user NAME --key FILE] [--security-only] [--caddy]
-                                # ordered run; no ssh-hardening, cleanup-services or Caddy setup
+                                # no ssh-hardening, cleanup-services, Caddy setup or app-service
 lhm rollback FILE               # restore LHM's newest .bak[.N] (one prompt)
 
 # globals: --dry-run --json --verbose --color auto|always|never
@@ -171,8 +200,293 @@ is set. A refused confirmation exits **3** with nothing changed.
 
 `query` reports observations, not a pass/fail audit. Unavailable probes may
 need root, and exit **0** means the report was produced, not that hardening
-is complete. For `check`, read the individual rows: `needs-change` alone
-does not produce a nonzero exit; `UNKNOWN` does.
+is complete. For `check`, `needs-change` means non-compliant; ordinary drift
+does not fail the check, but a confirmed logging conflict (such as an
+overridden journal budget) exits **1**. `UNKNOWN` means the state could not
+be verified and also exits **1**.
+
+### Verify an existing managed application service
+
+Without `--enroll`, LHM only verifies an already managed service. For a fresh
+deployment, see [Enroll a fresh application service](#enroll-a-fresh-application-service).
+LHM does not convert a running root service or adopt a manually configured
+service. For an offline cutover outside LHM, see
+[Set up a custom application service manually](#set-up-a-custom-application-service-manually).
+
+```sh
+lhm query app-service myapp.service --json
+lhm apply app-service myapp.service --dry-run
+```
+
+The unit stem (`myapp`) is the required user, group, and state directory name;
+any explicit `--user`, `--group`, or `--state-directory` must match it exactly.
+Neither `apply all` nor `query all` includes this target, and `apply sandbox`
+still uses its fixed whitelist. Query reports local systemd properties, not
+eligibility for live verification: `status` is `observed` or `unknown`,
+`health` is `not_checked`, and exit 0 means a report was produced. Dry-run
+does not validate the live prerequisites. Neither command contacts the app.
+
+Only for an already committed LHM-managed service, use
+`sudo /opt/lhm/bin/lhm apply app-service myapp.service` to verify the existing
+configuration, running non-root process, and local health. It requires effective
+root and one interactive confirmation (no bypass), and does not restart the
+service or modify its identity, state, or unit configuration. The committed
+drop-in, dedicated account and group, and receipt-backed state must match
+LHM's records; unsafe targets or missing, incomplete, or drifted records
+are refused.
+The policy requires `/var/lib/myapp` at `0750` (not `0700`) and `UMask=0027`;
+there is no recursive chown or `lhm rollback` path.
+
+Verification requires files-only NSS for `passwd`, `group`, `shadow`, and
+`gshadow` (`initgroups` absent or `files`), read access to the local `shadow`
+and `gshadow` databases, and a filesystem and privileges that let LHM read
+and verify the existing `trusted.lhm_app_state` extended attribute on the
+state directory. A directory with matching ownership and mode alone is not
+enough.
+
+For enrollment and verification, the operator supplies a fixed
+`/etc/lhm/app-service/myapp.probe` containing this UTF-8 JSON (replace the port,
+path, and response with your application's):
+
+```json
+{"port": 8080, "path": "/healthz", "expected_body": "ok\n"}
+```
+
+Use exactly those three keys: an integer port from 1 to 65535, a literal
+absolute URL path of at most 256 characters (no query or dot segments), and
+a fixed body of 1–512 printable ASCII bytes (newlines allowed). No credentials.
+The probe file must be a regular file of at most 4 KiB with one link;
+it and its parent directories must be root-owned, not group- or world-writable,
+and not symlinks.
+
+Use a side-effect-free, unauthenticated GET on `127.0.0.1` directly served by
+the service's `MainPID`, which must own both the listener and the accepted
+socket. Wildcard or non-loopback TCP listeners on the selected port, or owned
+by `MainPID`, block the probe. Return plain HTTP/1.0 or HTTP/1.1 status 200
+with at most 8 KiB of headers and the exact uncompressed, unchunked body,
+then close the connection within the 3-second probe deadline. Systemd
+`active` is not application health, and this local probe does not verify
+external reachability. Make the endpoint reflect the readiness and
+dependencies you need verified.
+
+### Enroll a fresh application service
+
+Enrollment is opt-in for one new service. The unit, overrides, account, group,
+state directory, and LHM enrollment record must not already exist. Block
+competing activation and changes (including timers, sockets, path units, and
+other administrators or automation) throughout enrollment. Do not use it to
+migrate a running service, adopt a deployment, or retry a partial enrollment.
+Enrollment also needs files-only NSS and the ability to set the trusted state
+attribute described under verification.
+
+Stage a trusted, compiled native Linux ELF executable at the fixed path
+`/usr/local/libexec/myapp`. Do not use a script, shell, interpreter, set-ID bits,
+or file capabilities. The executable and its parent paths must be root-owned,
+not group- or world-writable, and not symlinks. Review the executable and
+its dependencies before installing them. Also stage the fixed `.probe`
+described above; LHM does not generate it or accept credentials in it.
+
+For example, compile [the single-process C example](examples/app-service/myapp.c)
+with `cc -std=c11 -O2 -Wall -Wextra -o myapp examples/app-service/myapp.c`.
+Inspect and install the binary as root at `/usr/local/libexec/myapp` with mode
+`0755`. It refuses UID 0, serves only a read-only `GET /healthz` on
+`127.0.0.1:8080`, and matches the probe above. Do not create a service file;
+LHM generates the unit and its managed drop-in.
+
+```sh
+lhm apply app-service myapp.service --enroll --dry-run
+sudo /opt/lhm/bin/lhm apply app-service myapp.service --enroll
+```
+
+Dry-run shows the plan only: it does not read live prerequisites, contact the
+app, prompt, or change the host. Live enrollment requires effective root and
+interactive approval; `LHM_CONFIRM_BYPASS` cannot grant it. Approve only after
+checking that no other actor can start or change the unit during enrollment.
+LHM starts the hardened service to verify the process and local health, but
+does not enable it. A partial enrollment requires manual recovery. After
+successful enrollment, use the ordinary
+`apply app-service myapp.service` to verify it. Enrollment is never part of
+`apply all`.
+
+The root-owned enrollment receipt records the exact unit and drop-in objects
+published without replacement, the root-controlled executable and probe,
+the fresh dedicated identity and state, and the healthy non-root invocation
+observed on the target systemd manager. It does not establish exclusive
+`StartUnit` causality: systemd can merge compatible start requests. Ordinary
+verification checks the recorded deployment objects and independently proves
+the current invocation and health; the historical PID and invocation ID are
+not evidence that the app is running now. Even a byte-identical replacement
+of a recorded file is not the original deployment. Legacy verification
+markers do not attest fresh enrollment. The application is never given
+write access to the executable, unit files, probe, or receipt.
+
+The receipt must carry its original random `trusted.lhm_app_receipt` xattr,
+bound with its contents by a separate root-only `.lhm-app-service.applied-proof`
+record. Both must be durable before LHM clears the pending marker. Missing
+or unsupported proof fails closed. This detects a byte-identical replacement
+even if its inode is reused. An administrator who can copy the original
+trusted xattr onto a replacement receipt, or forge trusted state, is outside
+this threat model.
+
+On partial failure, keep the pending marker, dedicated identity, data, and
+non-root unit files for manual inspection. LHM waits up to 30 seconds for the
+manager's Reload reply. If the reply cannot be confirmed (for example, on
+timeout or disconnect), Reload may still complete: LHM does not retry it or
+submit a start. The app may still be running: enrollment does not cancel jobs
+or stop the service by name. Do not retry enrollment or restore a privileged
+unit.
+
+### Set up a custom application service manually
+
+This is an administrator-led offline setup for a new custom `myapp.service`,
+not an LHM enrollment procedure. It creates no LHM receipts or trusted state
+marker. Neither ordinary verification nor `--enroll` can adopt this deployment.
+
+1. Before making changes, block all automatic activation paths for the
+   application, including boot enablement, timers, sockets, path units, and
+   starts triggered by other units.
+   If replacing an old service, stop it and verify that all privileged app
+   processes have exited.
+2. Inventory existing executables, configuration, state, ownership, and
+   permissions. Back up old state separately in a root-controlled location
+   outside the new app's writable paths. Use a fresh `/var/lib/myapp`;
+   move any existing directory aside while offline and import only reviewed
+   data. Do not recursively chown unknown data.
+3. Create a dedicated non-login `myapp` system user and private `myapp` group
+   without administrative or unrelated supplementary groups. Install a
+   root-controlled base unit and executable, configure writes under
+   `/var/lib/myapp`, and add this root-owned drop-in at
+   `/etc/systemd/system/myapp.service.d/90-myapp-local.conf`:
+
+   ```ini
+   [Service]
+   User=myapp
+   Group=myapp
+   StateDirectory=myapp
+   StateDirectoryMode=0750
+   UMask=0027
+   NoNewPrivileges=yes
+   PrivateTmp=yes
+   ProtectSystem=strict
+   ProtectHome=yes
+   ```
+
+4. Reload systemd and start the service manually while activation sources
+   remain disabled. Verify the actual UID/GID of `MainPID` (for example,
+   `ps -o euid,egid -p PID`), confirm the intended listener is loopback-only
+   (`ss -ltnp`), and exercise the application's health endpoint and required
+   dependencies. Enable only the intended activation sources after these
+   checks pass.
+5. If validation fails, stop the new service and investigate offline. Do not
+   automatically restart a previous privileged unit with code, configuration,
+   or state the unprivileged app could modify. Review those inputs and recover
+   from the separate trusted backup as appropriate.
+
+### Local port and firewall exposure
+
+`lhm query ports --view exposure` reports host listening sockets separately from
+Docker's published ports. A published port can forward traffic without a host
+process listening on it. Host-network containers share the host's sockets
+rather than using Docker port mappings. A managed Caddy reverse proxy is
+another path to an upstream, not a Docker publication; a loopback-bound
+upstream can still be exposed through Caddy.
+
+`lhm query firewall --view exposure` separates UFW rules, Docker observations
+(including an unknown firewall backend when it cannot be verified), and
+managed Caddy auto-ingress eligibility. An unavailable Docker probe is not
+evidence of no publications. The exposure view is opt-in; the default query
+schemas are unchanged. Neither exposure report tests external reachability or
+changes firewall state. Docker-published traffic may bypass ordinary UFW
+input rules; LHM does not enforce Docker firewall policy.
+
+### Preview a Docker firewall policy
+
+Docker policy is an explicit, dry-run-only preview. Start by running
+`lhm query firewall --view exposure --json` on the **target host** without
+`--dry-run`, with enough access to observe Docker and its firewall. Review the
+actual published bindings, ingress interfaces, and network paths before
+writing a policy. A missing or unknown observation is not evidence that the
+target has no exposure.
+
+Example `policy.json` (documentation addresses; replace them and the interface
+with values from your target):
+
+```json
+{
+  "version": 1,
+  "rules": [
+    {
+      "ingress_iface": "eth0",
+      "published_ip": "198.51.100.10",
+      "published_port": 8443,
+      "proto": "tcp",
+      "source_cidrs": ["203.0.113.0/28"]
+    }
+  ]
+}
+```
+
+Use exactly these keys: each rule names a literal non-loopback interface, a
+concrete unicast host IP (not a wildcard), an integer port, `tcp` or `udp`,
+and a nonempty list of same-family CIDRs without host bits that together do
+not allow all sources. Use regular, non-linked input files. The files and
+their parent directories must be owned by root or the preview user and not
+writable by group or others.
+
+Run `lhm --dry-run apply firewall --docker-policy FILE` to review the proposal.
+Do not combine it with `--allow`; there is no live mode. The command reads
+the policy and prints a report (optionally `--json`); it does not load the
+inventory, inspect the target, or install, persist, or reload rules. A valid
+nonempty policy reports `blocked` because host evidence was not collected.
+Exit **0** means a preview was produced, not that prerequisites passed.
+Neither ordinary `apply firewall` nor `apply all` opts into Docker policy.
+
+A rule proposes restricting only **new** ingress at the exact listed
+interface, published IP, port, and protocol; unlisted endpoints are unaffected
+by the proposal. It needs evidence of an exact bridge publication, a local
+interface/IP match, NAT-only routing, and the iptables forwarding hook for
+that address family. The current exposure report is a starting point, not
+proof of those prerequisites.
+
+`DOCKER-USER` does not cover host-local paths such as host-network listeners
+or traffic terminated by a host proxy. Docker's native nftables backend and
+IPv6 direct routing are different paths; do not infer coverage from an
+iptables chain or a list of published host ports. A preview is not proof of
+packet filtering or external reachability.
+
+### Preview a site-specific WAF policy
+
+Use `lhm apply waf --policy FILE --dry-run` to preview the policy for one
+site. This is opt-in and separate from `apply all`, `apply caddy`, UFW, and
+the optional Fail2Ban Caddy jail. Omitting `--dry-run` is refused. LHM does
+not install or reload Caddy or CrowdSec, open ports, or enable protection
+through this command.
+
+Use an absolute `FILE` path to a regular, single-link JSON file. The file and
+its ancestor directories must be root-owned and not writable by group or
+others. A version `1` policy names one DNS `site`, one literal `route` and
+HTTP `method`, positive integers `limit`, `window_seconds` and
+`body_max_bytes`, a pinned lowercase `artifact_sha256`, and a nonempty list of
+distinct `expected_modules`. These artifact and module values describe the
+intended Caddy build; they are not evidence of what is running.
+
+CrowdSec's Local API (LAPI) supplies IP decisions; its separate AppSec
+listener inspects HTTP requests. LAPI availability does not prove AppSec
+availability or enforcement. The proposed default uses the direct peer's
+address rather than trusting client-supplied forwarding headers. The only
+supported `peer_mode` is `direct`; a CDN or other reverse proxy changes which
+peer Caddy sees. Stock Caddy does not include the third-party CrowdSec module.
+
+An offline preview validates the policy and reports intent. No current Caddy
+configuration is supplied to the renderer, so no candidate is produced or
+verified. The preview does not inspect installed components or verify
+protection. For a valid policy it reports `blocked` and exits 0
+because a report was produced, not because the policy can be applied.
+Live changes remain unavailable without verified prerequisites, a recoverable
+transaction, and acceptance on a real VM. Acceptance must exercise the exact
+Caddy module and services, including benign traffic, AppSec blocking, client
+identity, outages and recovery. A successful preview or offline test is not
+that evidence.
 
 ### Network and time
 
@@ -217,6 +531,27 @@ outside that guarantee.
    refreshing or upgrading. They may report the private scheduled policy as
    unverified without root; package or service presence does not verify it.
    `lhm rollback` does not undo package changes.
+
+   To configure a weekly gate **without upgrading**, run:
+
+   ```sh
+   sudo /opt/lhm/bin/lhm apply updates --maintenance-window 'Sun 03:00-04:00' --timezone UTC
+   ```
+
+   Pass `--timezone UTC` explicitly; other zones and windows spanning
+   midnight are not supported. `--security-only` is an upgrade option, not
+   a policy setting; it cannot be combined with window configuration.
+   Restart handling is report-only. LHM reports restart information but does
+   not restart units automatically; omit `--restart-service`. Package scripts
+   can still restart services during the upgrade. Service-state diagnostics are
+   not application health tests. LHM does not reboot the machine or coordinate
+   multi-node rolling updates.
+
+   Once configured, the gate applies to later standalone `apply updates`
+   runs and the scheduled worker. The weekly timer skips missed windows
+   instead of catching up on boot. `query updates` shows the next
+   window, its time zone and report-only mode.
+   Insufficient access is reported as unknown, not as no policy.
 2. `ssh-user` / `ssh-hardening` — create or update an account with a validated
    pubkey (`--sudo` grants sudo),
    then a drop-in (`sshd_config.d/99-lhm.conf`): `Port 22345`,
@@ -292,6 +627,32 @@ outside that guarantee.
    persistent journald + logrotate, daily webhook alert (journal errors +
    fail2ban bans) via a root-only 0700 script, daily tar backup of /etc + /home
    with sha256 manifest, 0700/0600 permissions, rotation.
+
+### Server logging profile
+
+The default logging policy keeps persistent, compressed journald storage with
+a 90-day retention setting. Opt in to tighter caps (512M maximum use, 1G
+kept free, and 30-day retention) with `lhm apply logging --profile server`;
+`apply all` does not silently reset that choice. Smaller caps can shorten the
+available history. These are journald settings, not a disk quota or a cap on
+Docker, Caddy access, or audit logs.
+
+Inspect the current state and preview the change before a separate, confirmed
+apply. A live change can briefly interrupt log writes on journald restart:
+
+```sh
+lhm query logging
+lhm --dry-run apply logging --profile server
+```
+
+To troubleshoot journal usage or missing history, check disk usage, available
+boots, and journald's messages for the current boot:
+
+```sh
+sudo journalctl --disk-usage
+sudo journalctl --list-boots
+sudo journalctl -b -u systemd-journald.service
+```
 
 ### Caddy and fail2ban
 
@@ -385,34 +746,66 @@ make sure it permits the target SSH port before starting.
    modes, and prints the transaction ID. A failed or unknown timer check
    blocks the change. A permissions-only change still requires `ssh-confirm`
    from a fresh key login, even though sshd is not reloaded.
-2. From your client, open a new connection as an approved administrator,
-   using the real private key and the target port. Disable connection
-   multiplexing so this is a fresh login, and verify that the key was used.
-   This is a login test, not another CLI prompt:
+2. After local verification, apply immediately prints the client command to
+   stderr and waits in the original terminal. Leave it running. In a second
+   terminal on your **SSH client**, use that command with the target port and
+   actual transaction ID. Replace `HOST` with the address or SSH alias you use
+   from that client, not a server-side address reported by `SSH_CONNECTION`
+   (which may be behind NAT). For an IPv6 literal,
+   use `admin@2001:db8::10` with `-p`. Use an approved administrator authorized
+   to run confirmation via sudo. For example:
 
    ```sh
-   ssh -v -o ControlMaster=no -o ControlPath=none -o IdentitiesOnly=yes \
-     -i ~/.ssh/admin_ed25519 -p 22345 admin@host
+   ssh -tt -o ControlPath=none -o PreferredAuthentications=publickey -p 22345 admin@HOST 'sudo --preserve-env=SSH_CONNECTION /opt/lhm/bin/lhm ssh-confirm ID'
    ```
 
-3. From that new session, substitute the printed ID and use the trusted
-   absolute path to lhm. Answer its single prompt with `y`; there is no bypass.
+   `/opt/lhm/bin/lhm` is the documented example, not a guaranteed install
+   location. If different, replace it with the trusted, root-controlled
+   absolute path to the CLI on the server. The single-quoted remote command
+   runs the authorized CLI directly through sudo and preserves the remote
+   session's `SSH_CONNECTION`. Add
+   `-i ~/.ssh/admin_ed25519` before the destination if you need a specific
+   key, and `-v` to see which authentication method was used. Verify the
+   target port and key login, then answer the single `ssh-confirm` prompt with
+   `y`; there is no bypass.
+
+   If the CLI path is hard to quote inside the one-liner or sudo relies on
+   `env_keep`, first open the fresh key login without a remote command. Then
+   run confirmation from that new SSH shell, quoting the actual trusted path
+   for that shell:
 
    ```sh
-   sudo env SSH_CONNECTION="$SSH_CONNECTION" /opt/lhm/bin/lhm ssh-confirm ID
+   ssh -tt -o ControlPath=none -o PreferredAuthentications=publickey -p 22345 admin@HOST
+   # In the new server shell, with the actual trusted path and transaction ID:
+   sudo --preserve-env=SSH_CONNECTION '/opt/lhm custom/bin/lhm' ssh-confirm ID
    ```
 
-The apply output (including PASS/CHANGED) verifies local state, not a real key
-login or acceptance of the change. Confirmation checks that the OpenSSH
+   If the existing sudo policy already keeps `SSH_CONNECTION` with `env_keep`,
+   omit `--preserve-env=SSH_CONNECTION`. Do not use `sudo env` or widen sudoers
+   permissions. If the existing policy cannot preserve the variable, allow
+   rollback.
+
+3. Return to the original terminal. A changed live apply exits **0** only
+   after it verifies confirmation for that transaction. A verified rollback
+   or an unverified outcome exits nonzero; an unverified outcome does not
+   mean rollback succeeded. Inspect recovery from the independent console
+   before proceeding if confirmation could not be verified. With `--json`,
+   the plan, prompt and client hint go to stderr; stdout contains the final
+   step results.
+
+Local apply checks (including PASS/CHANGED) do not prove a real key login or
+acceptance of the change. Confirmation checks that the OpenSSH
 connection process started after the new configuration was verified. Run it
 directly in the new session, not from a detached shell or a reused connection.
 `SSH_CONNECTION` supplies the reported addresses and port for the configuration
 check; it does not prove the actual destination port, key or authentication
 factor. Verify the target port and key from the client. If an old SSH session
-is available, keep it until confirmation succeeds. If the change is not
-confirmed within the window, systemd runs recovery even if the apply CLI was
-killed. This protection is **same-boot only**; do not reboot while confirmation
-is pending.
+is available, keep it until the original apply reports verified confirmation.
+Pressing Ctrl-C while apply waits exits **130** without disarming the watchdog.
+Killing the separate `ssh-confirm` during finalization is different: the timer
+may already be stopped, but a durable `failed` marker was written before
+disarming. If that marker remains, use the recovery procedure below. Watchdog
+protection is **same-boot only**; do not reboot while confirmation is pending.
 LHM records the original modes and inode identities, then journals intent
 and a completion receipt for each chmod. The initial chmod only removes bits
 relative to the verified starting mode; Linux has no atomic compare-and-chmod
@@ -438,11 +831,13 @@ before validating the restored configuration.
 
 LHM keeps the pending journal at `/run/lhm-ssh-rollback/pending.json` and names
 the transient units `lhm-ssh-rollback-<id>.timer` and
-`lhm-ssh-rollback-<id>.service`. The worker exits with status **75** for
-transient I/O errors (such as a journal read failure), unavailable probes,
-pending SSH jobs, or listeners that are not ready. A failed recovery-time
-`sshd -t` (including exit 255) also defers recovery without touching the daemon
-at that gate. Only status 75 is configured to restart the worker after
+`lhm-ssh-rollback-<id>.service`. Terminal outcome receipts are retained per
+transaction ID for the current boot, so the original apply can verify its
+own result even after the pending marker is cleared. The worker exits with
+status **75** for transient I/O errors (such as a journal read failure),
+unavailable probes, pending SSH jobs, or listeners that are not ready. A failed
+recovery-time `sshd -t` (including exit 255) also defers recovery without touching
+the daemon at that gate. Only status 75 is configured to restart the worker after
 **5 seconds**, with no start-rate limit in the current boot. Hard failures
 such as corrupt state or external edits to the managed configuration require
 manual recovery; the watchdog does not overwrite those edits or clear the
@@ -450,12 +845,11 @@ journal on failure.
 
 ### Recover a failed SSH transaction
 
-If LHM reports a failed transaction (for example, `pending (failed)`), recovery
-has not completed and `ssh-confirm` cannot accept the change. This does not
-diagnose an account or SSH key problem. Foreground apply can leave the
-transaction in `failed` before the timer worker runs, so the service journal
-may be empty. Check the original apply output, including stderr, as well as
-the service journal.
+If LHM reports a failed transaction (for example, `pending (failed)`), the
+outcome has not been finalized and `ssh-confirm` cannot be retried. This does
+not diagnose an account or SSH key problem. The service journal may be empty
+if the worker never ran. Check the original apply and confirmation output,
+including stderr, as well as the service journal.
 
 Stay in the same boot and use a local or out-of-band console: recovery can drop
 your SSH connection. Replace `ID` in the examples with the printed transaction
@@ -471,9 +865,16 @@ An expired transient unit may no longer appear in `systemctl`; check the
 journal. You may need to fix the underlying problem before retrying. Stay in the
 current boot and leave `pending.json` untouched.
 
-If the failure names an SSH permission change, use a Linux console, virtual
-terminal or serial console (not an SSH PTY). Quiesce all writers to the
-account's home and key paths. Compare the reported device, inode, owner, group
+`ssh-recover` checks the matching failed marker for a terminal receipt. A valid
+receipt lets it finish cleanup after verifying the timer is inactive, without
+replaying confirmation or rollback. With no receipt it attempts the original
+rollback. An invalid receipt blocks recovery; leave the marker and receipt
+untouched and investigate.
+
+If an SSH permission change was attempted, `ssh-recover` requires a verified
+Linux console, virtual terminal or serial console (not an SSH PTY), even for
+receipt cleanup. If rollback requires restoring modes, quiesce all writers
+to the account's home and key paths. Compare the reported device, inode, owner, group
 and birth time against the actual nonsymlink path (for example,
 `stat -c 'device=%d inode=%i uid=%u gid=%g birth=%w mode=%a' -- PATH`).
 Review the file contents for untrusted keys. For each attempted inode, if its
@@ -494,8 +895,7 @@ For permission recovery, run the same command without `sudo` from the root
 console shell if `sudo` allocates a PTY.
 
 This same-boot command requires root and a TTY, with one exact `y` and no
-bypass. It only retries the original recovery for the matching failed
-transaction; it cannot accept the failed configuration. If recovery cannot be
+bypass. It cannot newly confirm a failed transaction. If recovery cannot be
 verified, the pending marker is retained. If LHM refuses an unsafe drop-in or
 backup, investigate from the console; do not change ownership or permissions
 just to bypass the refusal.
@@ -603,10 +1003,10 @@ re-runs and rollback. See `integration/README.md` for scope and caveats
 
 Test actual watchdog expiry only in a disposable systemd VM with console
 access. Apply a live SSH change, leave it unconfirmed for the full 10 minutes
-in the same boot, then check the recovery log and verify the previous
-configuration and listener. If chmod was attempted, verify expiry did not
-widen modes, complete console recovery, and test a fresh key login. Unit tests
-do not exercise real timer expiry.
+in the same boot, then verify the original apply exits nonzero. Check the
+recovery log and verify the previous configuration and listener. If chmod was
+attempted, verify expiry did not widen modes, complete console recovery, and
+test a fresh key login. Unit tests do not exercise real timer expiry.
 
 ## Layout
 

@@ -9,6 +9,7 @@ import pytest
 from conftest import FakeExec
 
 from lhm import cli
+from lhm.core import apt_timer, apt_view
 from lhm.core.confirm import BYPASS_ENV
 from lhm.core.report import Status, StepResult
 from lhm.core.runner import Runner
@@ -147,22 +148,58 @@ def _runner_factory(fake_exec: Any) -> Any:
     return factory
 
 
-def test_apply_updates_non_tty_fails_closed(
-    fake_exec: Any, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
+@pytest.fixture
+def updates_runtime(
+    fake_exec: FakeExec, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> Path:
     from lhm.modules import updates
 
-    target = tmp_path / "51-lhm"
-    monkeypatch.setattr(updates, "APT_CONF", target)
+    run = tmp_path / "run"
+    run.mkdir(mode=0o700)
+    monkeypatch.setattr(apt_view, "RUN", run)
+    monkeypatch.setattr(updates, "CONTROL_PATH", run / "lhm-apt-control")
+    monkeypatch.setattr(updates, "APT_CONF", tmp_path / "51-lhm")
+    monkeypatch.setattr(updates, "read_policy", lambda: None)
+    for name in ("TIMER_DROPIN", "DOWNLOAD_TIMER_DROPIN", "DROPIN", "DOWNLOAD_DROPIN"):
+        path = getattr(apt_timer, name)
+        monkeypatch.setattr(apt_timer, name, tmp_path / "systemd" / path.parent.name / path.name)
     monkeypatch.setattr(cli, "Runner", _runner_factory(fake_exec))
     monkeypatch.setattr(cli, "is_root", lambda: True)
+    monkeypatch.delenv(BYPASS_ENV, raising=False)
+    return run
+
+
+@pytest.mark.parametrize(
+    "flags", [[], ["--maintenance-window", "Sun 03:00-04:00", "--timezone", "UTC"]]
+)
+def test_apply_updates_non_tty_fails_closed(
+    flags: list[str], fake_exec: FakeExec, monkeypatch: pytest.MonkeyPatch, updates_runtime: Path
+) -> None:
     monkeypatch.setattr("sys.stdin.isatty", lambda: False)
-    fake_exec.responses.append(("dpkg-query", 1, "", "not installed"))
     # Non-TTY: nothing is written, but the run must not look like "already done".
-    assert cli.main(["apply", "updates"]) == cli.EXIT_ABORT
-    assert not target.exists()
-    mutating = [c for c in fake_exec.calls if "--version" not in c]
-    assert not any("apt-get" in " ".join(c) for c in mutating)
+    assert cli.main(["apply", "updates", *flags]) == cli.EXIT_ABORT
+    assert not (updates_runtime.parent / "51-lhm").exists()
+    assert list(updates_runtime.iterdir()) == []
+    assert fake_exec.calls == []
+
+
+def test_apply_updates_refuses_unsafe_runtime_after_confirmation(
+    fake_exec: FakeExec,
+    monkeypatch: pytest.MonkeyPatch,
+    updates_runtime: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    updates_runtime.chmod(0o777)
+    monkeypatch.setattr(apt_view, "os", SimpleNamespace(geteuid=lambda: 0))
+    monkeypatch.setattr("sys.stdin.isatty", lambda: True)
+    answer = Mock(return_value="y")
+    monkeypatch.setattr("builtins.input", answer)
+
+    assert cli.main(["apply", "updates"]) == cli.EXIT_FAIL
+    answer.assert_called_once()
+    assert "require a root-owned runtime directory" in capsys.readouterr().out
+    assert list(updates_runtime.iterdir()) == []
+    assert fake_exec.calls == []
 
 
 def test_apply_requires_root(fake_exec: Any, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -498,13 +535,22 @@ def test_apply_ssh_hardening_dry_run_prints_banner_and_port(
     account = ssh.userkeys.Account("ops", uid, tmp_path.stat().st_gid or 1, tmp_path)
     monkeypatch.setattr(ssh, "_permission_account", lambda *args, **kwargs: account)
     monkeypatch.setattr(cli, "Runner", _runner_factory(fake_exec))
+    wait = Mock(side_effect=AssertionError("dry-run must not wait"))
+    monkeypatch.setattr(ssh.ssh_watchdog, "wait_for_outcome", wait)
     assert cli.main(["apply", "ssh-hardening", "--dry-run"]) == 0
     out = capsys.readouterr().out
     assert out.splitlines()[0] == "dry-run: no changes will be made"
     assert "Port 22345" in out
     assert "SSH permissions account: ops" in out
     assert "key validation deferred until live apply" in out
+    assert "ssh-confirm" not in out
+    assert cli.main(["apply", "ssh-hardening", "--dry-run", "--json"]) == 0
+    output = capsys.readouterr()
+    assert all(step["status"] == "PLANNED" for step in json.loads(output.out))
+    assert "Port 22345" in output.err
+    assert "ssh-confirm" not in output.out + output.err
     assert fake_exec.calls == []
+    wait.assert_not_called()
 
 
 def test_apply_ssh_hardening_forwards_ssh_user(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -563,7 +609,9 @@ def test_ssh_watchdog_root_gate_and_dry_run(
         assert hint in step["detail"]
         assert captured.err == ""
         if command == "ssh-recover":
+            assert "failed or interrupted" in step["detail"]
             assert "restore pre-change SSH configuration and listeners" in step["detail"]
+            assert "finalize a verified outcome" in step["detail"]
     else:
         assert "requires root" in step["detail"]
     confirm.assert_not_called()
@@ -773,6 +821,7 @@ def test_query_services_and_firewall_json(
 ) -> None:
     from lhm.core import checks
 
+    monkeypatch.setattr(cli, "Runner", _runner_factory(fake_exec))
     fake_exec.responses.append(("ufw status verbose", 1, "", "ERROR: not found"))
     assert cli.main(["query", "firewall", "--json"]) == 0
     assert '"available": false' in capsys.readouterr().out
@@ -844,6 +893,7 @@ def test_query_all_prints_sections_with_separators(
         "services",
         "ports",
         "sysctl",
+        "logging",
         "audit",
         "updates",
         "caddy",
@@ -889,6 +939,7 @@ def test_query_all_json_emits_pure_json(
         "services",
         "ports",
         "sysctl",
+        "logging",
         "audit",
         "updates",
         "caddy",
@@ -1134,19 +1185,14 @@ def test_query_fail2ban_reports_the_configured_caddy_jail(
 
 
 def test_apply_abort_by_user_answer_exits_3(
-    fake_exec: Any, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    fake_exec: FakeExec, monkeypatch: pytest.MonkeyPatch, updates_runtime: Path
 ) -> None:
-    from lhm.modules import updates
-
-    target = tmp_path / "51-lhm"
-    monkeypatch.setattr(updates, "APT_CONF", target)
-    monkeypatch.setattr(cli, "Runner", _runner_factory(fake_exec))
-    monkeypatch.setattr(cli, "is_root", lambda: True)
     monkeypatch.setattr("sys.stdin.isatty", lambda: True)
     monkeypatch.setattr("builtins.input", lambda prompt="": "n")
-    fake_exec.responses.append(("dpkg-query", 1, "", "not installed"))
     assert cli.main(["apply", "updates"]) == cli.EXIT_ABORT
-    assert not target.exists()
+    assert not (updates_runtime.parent / "51-lhm").exists()
+    assert list(updates_runtime.iterdir()) == []
+    assert fake_exec.calls == []
 
 
 def test_apply_dry_run_is_unaffected_by_the_abort_code(

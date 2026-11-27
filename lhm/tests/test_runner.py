@@ -1,12 +1,16 @@
 import errno
 import logging
+import signal
 import sys
 import time
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any
 
 import pytest
+from conftest import FakeExec
 
+from lhm.core.files import locked_target
 from lhm.core.runner import CommandError, Runner
 
 
@@ -19,10 +23,11 @@ def test_run_returns_typed_result(fake_exec: Any) -> None:
     assert result.cmd == ["echo", "hi"]
 
 
-def test_run_passes_timeout(fake_exec: Any) -> None:
+@pytest.mark.parametrize("timeout", [7.0, None])
+def test_run_passes_timeout(fake_exec: FakeExec, timeout: float | None) -> None:
     runner = Runner(exec_fn=fake_exec)
-    runner.run(["true"], timeout=7)
-    assert fake_exec.timeouts == [7.0]
+    runner.run(["true"], timeout=timeout)
+    assert fake_exec.timeouts == [timeout]
 
 
 def test_run_check_raises_with_result(fake_exec: Any) -> None:
@@ -129,6 +134,43 @@ def test_timeout_kills_same_session_children(tmp_path: Path) -> None:
     assert started.exists()
     time.sleep(1)
     assert not marker.exists()
+
+
+def test_unlimited_command_defers_sigint_until_detached_child_finishes(tmp_path: Path) -> None:
+    marker = tmp_path / "child-finished"
+    lock = tmp_path / ".control.lhm.lock"
+    original_sigint = signal.getsignal(signal.SIGINT)
+    script = """\
+import fcntl
+import os
+import signal
+import sys
+import time
+from pathlib import Path
+
+view, lock, marker = map(Path, sys.argv[1:])
+assert os.getsid(0) == os.getpid()
+os.kill(os.getppid(), signal.SIGINT)
+time.sleep(0.5)
+assert view.is_dir()
+with lock.open("rb") as handle:
+    try:
+        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        pass
+    else:
+        raise AssertionError("transaction lock released before child exited")
+marker.touch()
+"""
+    with (
+        pytest.raises(KeyboardInterrupt),
+        locked_target(tmp_path / "control"),
+        TemporaryDirectory(dir=tmp_path) as view,
+    ):
+        Runner().run([sys.executable, "-c", script, view, str(lock), str(marker)], timeout=None)
+    assert marker.is_file()
+    assert not Path(view).exists()
+    assert signal.getsignal(signal.SIGINT) == original_sigint
 
 
 def test_escaped_child_cannot_wedge_timeout_cleanup() -> None:

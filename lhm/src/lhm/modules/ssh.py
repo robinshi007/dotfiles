@@ -7,6 +7,7 @@ import hashlib
 import os
 import pwd
 import re
+import shlex
 import stat
 import struct
 import sys
@@ -138,6 +139,13 @@ _ECDSA_CURVES = {
 
 class SshError(ValueError):
     """Raised when the user name or public key is not acceptable."""
+
+
+class HardeningWaitInterrupted(KeyboardInterrupt):
+    """Carry the final apply results without changing the interrupt exit code."""
+
+    def __init__(self, results: list[StepResult]) -> None:
+        self.results = results
 
 
 class _RecoveryDeferred(SshError):
@@ -1703,9 +1711,11 @@ def _recover_watchdog(
             )
             if modes_status:
                 return modes_status
+            ssh_watchdog.finish_rollback(runner, pending)
         else:
+            # No changes to restore, and no awaiting transaction can take this path.
             _dropin_snapshot(require_trusted=True)
-        ssh_watchdog.clear(runner, pending)
+            ssh_watchdog.clear(runner, pending)
         return 0
 
     def record_fallback() -> None:
@@ -1764,12 +1774,12 @@ def _recover_watchdog(
     modes_status = _recover_modes(runner, pending, state, results, manual=manual_permissions)
     if modes_status:
         return modes_status
-    ssh_watchdog.clear(runner, pending)
+    ssh_watchdog.finish_rollback(runner, pending)
     return 0
 
 
 def expire_watchdog(txid: str) -> int:
-    """Restore unconfirmed SSH from the independently scheduled systemd service."""
+    """Resolve an expired transaction from the independently scheduled systemd service."""
     results: list[StepResult] = []
     try:
         with locked_target(SSHD_DROPIN):
@@ -1780,7 +1790,13 @@ def expire_watchdog(txid: str) -> int:
                 raise SshError("unknown SSH watchdog phase")
             if monotonic() < pending.deadline:
                 return _RETRY
-            status = _recover_watchdog(Runner(), pending, results)
+            runner = Runner()
+            if (
+                pending.phase == "failed"
+                and ssh_watchdog.finish_recorded_outcome(runner, pending) is not None
+            ):
+                return 0
+            status = _recover_watchdog(runner, pending, results)
     except BlockingIOError:
         return _RETRY
     except (CommandError, OSError, ValueError, userkeys.UserKeysError) as exc:
@@ -1801,7 +1817,7 @@ def _watchdog_recovery_instructions(txid: str) -> str:
 
 def _failed_watchdog_detail(txid: str) -> str:
     return (
-        f"SSH watchdog transaction {txid} failed; recovery is required: "
+        f"SSH watchdog transaction {txid} failed or was interrupted; recovery is required: "
         f"{_watchdog_recovery_instructions(txid)}"
     )
 
@@ -1840,7 +1856,7 @@ def _require_chmod_maintenance(runner: Runner) -> None:
 
 
 def recover_failed_watchdog(runner: Runner, txid: str) -> list[StepResult]:
-    """Attempt recovery once for a matching failed transaction under the shared lock."""
+    """Resolve a matching failed or interrupted transaction under the shared lock."""
     step = "recover SSH watchdog"
     if not re.fullmatch(r"[0-9a-f]{32}", txid):
         return [StepResult(step, Status.FAIL, "invalid SSH watchdog transaction ID")]
@@ -1859,6 +1875,10 @@ def recover_failed_watchdog(runner: Runner, txid: str) -> list[StepResult]:
             permission_recovery = bool(_recovery_state(pending.data).permission_operations)
             if permission_recovery and not _local_recovery_console():
                 raise SshError("SSH permission recovery requires a verified Linux console")
+            outcome = ssh_watchdog.finish_recorded_outcome(runner, pending)
+            if outcome is not None:
+                action = "existing confirmation" if outcome == "confirmed" else "verified rollback"
+                return [StepResult(step, Status.CHANGED, f"finalized {action} {txid}")]
             status = _recover_watchdog(
                 runner, pending, results, manual_permissions=permission_recovery
             )
@@ -1892,12 +1912,25 @@ def _require_watchdog_time(pending: ssh_watchdog.Pending) -> None:
         raise SshError("SSH watchdog deadline reached; rollback is required")
 
 
-def _confirmation_instructions(pending: ssh_watchdog.Pending, port: int) -> str:
-    seconds = max(0, int(pending.deadline - monotonic()))
+def _rollback_countdown(pending: ssh_watchdog.Pending) -> str:
+    return f"{max(0, int(pending.deadline - monotonic()))}s until automatic rollback"
+
+
+def _confirmation_instructions(txid: str, port: int, account: str) -> str:
+    # The account and port are validated by the caller. SSH_CONNECTION gives
+    # server-side addresses, not the client's destination (e.g. behind NAT).
+    cli_path = "/opt/lhm/bin/lhm"
+    remote = shlex.join(["sudo", "--preserve-env=SSH_CONNECTION", cli_path, "ssh-confirm", txid])
     return (
-        f"{seconds}s until automatic rollback; after a successful apply, open a new, "
-        f"non-multiplexed SSH key session on port {port}, then run: "
-        f"sudo --preserve-env=SSH_CONNECTION lhm ssh-confirm {pending.id}"
+        "Run now from a second terminal on your SSH CLIENT. Replace HOST with the server address "
+        "or SSH alias reachable from your client. Use an approved account authorized to "
+        "confirm via sudo. "
+        f"{cli_path} is the documented example; replace it if needed with your trusted, "
+        "root-controlled absolute CLI path on the server. Add -i KEY_FILE if needed "
+        "and -v to see the authentication method, before the destination. Verify the target "
+        "port and key login before answering y.\n"
+        "ssh -tt -o ControlPath=none -o PreferredAuthentications=publickey "
+        f"-p {port} {shlex.quote(f'{account}@HOST')} {shlex.quote(remote)}"
     )
 
 
@@ -1941,14 +1974,20 @@ def confirm_watchdog(runner: Runner, txid: str) -> list[StepResult]:
                 raise SshError("SSH watchdog activation was not completed")
             connection = ssh_auth.parse_ssh_connection(os.environ.get("SSH_CONNECTION"))
             if connection is None or connection == state.connection or connection[3] != state.port:
-                raise SshError(
+                detail = (
                     f"confirm from a new SSH connection on port {state.port}; "
                     "forward SSH_CONNECTION explicitly through sudo"
                 )
+                hint = _confirmation_instructions(pending.id, state.port, state.accounts[0].name)
+                return [StepResult(step, Status.FAIL, f"{detail}\n{hint}")]
             account = _sudo_invoker(runner, operation="SSH confirmation")
             if account is None or account not in state.accounts:
                 raise SshError("confirmation requires an original authorized SSH administrator")
-            ssh_session.require_fresh_ssh(boot_id, cutoff_tick, account=account)
+            try:
+                ssh_session.require_fresh_ssh(boot_id, cutoff_tick, account=account)
+            except ssh_session.SshSessionError as exc:
+                hint = _confirmation_instructions(pending.id, state.port, account.name)
+                return [StepResult(step, Status.FAIL, f"{exc}\n{hint}")]
             if _dropin_snapshot() != state.candidate:
                 raise SshError("SSH drop-in changed after activation")
             _require_idle_ssh_units(runner, state.unit, state.conversion)
@@ -1978,7 +2017,7 @@ def confirm_watchdog(runner: Runner, txid: str) -> list[StepResult]:
             if ssh_watchdog.current() != pending:
                 raise SshError("SSH watchdog transaction changed during confirmation")
             _require_watchdog_time(pending)
-            ssh_watchdog.clear(runner, pending)
+            ssh_watchdog.finish_confirm(runner, pending)
             return [verification, StepResult(step, Status.CHANGED, f"confirmed {txid}")]
     except (CommandError, OSError, ValueError, userkeys.UserKeysError) as exc:
         return [StepResult(step, Status.FAIL, str(exc))]
@@ -2007,6 +2046,13 @@ def _require_no_watchdog(
     raise SshError(f"SSH watchdog transaction {pending.id} is still pending ({pending.phase})")
 
 
+@dataclass(frozen=True)
+class _AwaitingConfirmation:
+    results: list[StepResult]
+    ticket: ssh_watchdog.WaitTicket
+    hint: str
+
+
 def apply_hardening(
     runner: Runner,
     *,
@@ -2033,11 +2079,27 @@ def apply_hardening(
     try:
         target = _permission_account(runner, ssh_user, dry_run=dry_run)
         with ssh_permissions.inspect(target) as permissions:
-            return _plan_hardening(
+            planned = _plan_hardening(
                 runner, port, requested, snapshot, permissions, ssh_user=ssh_user, dry_run=dry_run
             )
     except (CommandError, OSError, ValueError, userkeys.UserKeysError) as exc:
         return [StepResult("ssh-hardening", Status.FAIL, str(exc))]
+
+    if not isinstance(planned, _AwaitingConfirmation):
+        return planned
+    # Confirmation and rollback both need the target lock; no plan FDs are needed here.
+    try:
+        _recovery_hint(planned.hint)
+        outcome = ssh_watchdog.wait_for_outcome(planned.ticket)
+    except KeyboardInterrupt as exc:
+        interrupted = StepResult(
+            "wait for SSH watchdog",
+            Status.FAIL,
+            f"interrupted while waiting for {planned.ticket.txid}; "
+            "this command did not disarm the watchdog",
+        )
+        raise HardeningWaitInterrupted([*planned.results, interrupted]) from exc
+    return [*planned.results, outcome]
 
 
 def _plan_hardening(
@@ -2049,7 +2111,7 @@ def _plan_hardening(
     *,
     ssh_user: str | None,
     dry_run: bool,
-) -> list[StepResult]:
+) -> list[StepResult] | _AwaitingConfirmation:
     target = permissions.account
     mode_changes = permissions.changes
     permissions.require_narrowing()
@@ -2123,7 +2185,6 @@ def _plan_hardening(
                 "  - if an SSH socket is active: stop it, transfer enablement, restart its service",
                 "  - else reload only the confirmed active SSH service",
                 "  - verify: port must actually listen (ss -tlnp), not just sshd -T",
-                "  - a systemd watchdog rolls back unless a new SSH session confirms the change",
                 "  - risk: password logins stop; keep this session open and test key login first",
             ]
         )
@@ -2133,6 +2194,12 @@ def _plan_hardening(
                 f"  - {SSHD_DROPIN} already current (skip)",
                 "  - verify: effective SSH settings, managed keys and listening port",
             ]
+        )
+
+    if needed or mode_changes:
+        plan.append(
+            "  - apply waits for confirmation from a new SSH session; "
+            "the systemd watchdog rolls back if not confirmed"
         )
 
     if dry_run:
@@ -2228,7 +2295,7 @@ def _apply_confirmed_hardening(
     *,
     permissions: ssh_permissions.Plan,
     lock_fd: int | None,
-) -> list[StepResult]:
+) -> list[StepResult] | _AwaitingConfirmation:
     results: list[StepResult] = []
     candidate = desired.encode("utf-8")
     pending: ssh_watchdog.Pending | None = None
@@ -2268,21 +2335,25 @@ def _apply_confirmed_hardening(
         operations[-1][2] = after
         record(permission_operations=operations)
 
-    def complete(verification: StepResult) -> None:
+    def complete(verification: StepResult) -> list[StepResult] | _AwaitingConfirmation:
         nonlocal recover_here
-        if verification.status is Status.OK:
-            if pending is not None and permissions.changes:
-                _verify_modes(runner, _recovery_state(pending.data), confirm=True)
-            # BOOTTIME ticks identify a newer SSH transport, not the monotonic deadline.
-            boot_id, cutoff_tick = ssh_session.freshness_cutoff()
-            awaiting = record(phase="awaiting-confirm", freshness=[boot_id, cutoff_tick])
-            recover_here = False
-            results.append(
-                StepResult(
-                    "SSH watchdog", Status.CHANGED, _confirmation_instructions(awaiting, port)
-                )
-            )
         results.append(verification)
+        if verification.status is not Status.OK:
+            return results
+        if pending is not None and permissions.changes:
+            _verify_modes(runner, _recovery_state(pending.data), confirm=True)
+        # BOOTTIME ticks identify a newer SSH transport, not the monotonic deadline.
+        boot_id, cutoff_tick = ssh_session.freshness_cutoff()
+        awaiting = record(phase="awaiting-confirm", freshness=[boot_id, cutoff_tick])
+        account = permissions.account if permissions.account in accounts else accounts[0]
+        hint = _confirmation_instructions(awaiting.id, port, account.name)
+        handoff = _AwaitingConfirmation(
+            results,
+            ssh_watchdog.ticket_for(awaiting),
+            f"SSH watchdog awaiting confirmation: {_rollback_countdown(awaiting)}; {hint}",
+        )
+        recover_here = False
+        return handoff
 
     try:
         unit, service_state, conversion, previous_endpoints = _hardening_preflight(runner)
@@ -2308,7 +2379,9 @@ def _apply_confirmed_hardening(
             raise SshError("SSH drop-in changed before write; rerun to review the new plan")
         pending = ssh_watchdog.arm(runner, data)
         _require_watchdog_time(pending)
-        _recovery_hint(f"SSH watchdog armed: {_confirmation_instructions(pending, port)}")
+        _recovery_hint(
+            f"SSH watchdog armed: {_rollback_countdown(pending)}; transaction {pending.id}"
+        )
         if permissions.changes:
             if lock_fd is None:
                 raise SshError("missing SSH transaction lock")
@@ -2339,8 +2412,7 @@ def _apply_confirmed_hardening(
             _require_idle_ssh_units(runner, unit, conversion)
             _require_original_dropin(snapshot)
             results.append(StepResult(f"write {SSHD_DROPIN}", Status.SKIPPED, "already current"))
-            complete(verification)
-            return results
+            return complete(verification)
         if not ensure_privsep_dir():
             raise SshError("could not prepare /run/sshd")
         if _dropin_snapshot(require_trusted=True) != snapshot:
@@ -2429,7 +2501,7 @@ def _apply_confirmed_hardening(
         action = "restarted" if conversion is not None else "reloaded"
         results.append(StepResult("reload sshd", Status.CHANGED, f"{action} {unit}"))
 
-        complete(_verify_hardening(runner, port, accounts, require_listener=True))
+        return complete(_verify_hardening(runner, port, accounts, require_listener=True))
     except ssh_permissions.ChmodStillRunning as exc:
         recover_here = False
         results.append(StepResult("ssh-hardening", Status.FAIL, str(exc)))

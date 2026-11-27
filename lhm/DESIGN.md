@@ -18,21 +18,27 @@ interpreter patch.
 
 ```
 lhm query system [--public-ip] [--json]
-lhm query ssh|firewall|fail2ban|services|ports|sysctl|audit|updates|caddy|all [--json]
+lhm query ssh|firewall|fail2ban|services|ports|sysctl|audit|updates|caddy|logging|all [--json]
+lhm query ports --view exposure [--json]
+lhm query firewall --view exposure [--json]
 lhm check                                    # OK / needs-change / UNKNOWN; cleanup is manual
 lhm apply updates [--security-only]
+lhm apply updates --maintenance-window 'Sun 03:00-04:00' --timezone UTC
 lhm apply ssh-user NAME --key FILE [--sudo]
 lhm apply ssh-hardening [--port 22345] [--ssh-user NAME] [--allow-user NAME]...
 lhm ssh-confirm ID                           # accept a pending live SSH change
-lhm ssh-recover ID                           # retry recovery of a failed SSH transaction
+lhm ssh-recover ID                           # resolve a failed SSH transaction
 lhm apply firewall [--allow PORT/PROTO]...   # 22345/tcp pre-allowed by default
+lhm --dry-run apply firewall --docker-policy FILE
 lhm apply fail2ban [--bantime 8h] [--findtime 30m] [--maxretry 3] [--caddy-maxretry 5]
                   [--caddy | --caddy-direct --caddy-protected-path PATH ... | --caddy-revoke-direct]
 lhm apply caddy --site HOSTNAME --upstream LOOPBACK:PORT
+lhm apply waf --policy FILE --dry-run [--json]
 lhm apply cleanup-services                   # interactive per-item selection
 lhm apply sysctl
 lhm apply sandbox [SERVICE]...               # fixed whitelist only
-lhm apply audit | logging | alert --webhook URL | backup --target PATH
+lhm apply logging [--profile server]
+lhm apply audit | alert --webhook URL | backup --target PATH
 lhm apply all --webhook URL --target PATH [--ssh-user NAME --key FILE] [--security-only] [--caddy]
                                               # no ssh-hardening, cleanup-services or Caddy setup
 lhm rollback FILE                            # restore newest .bak[.N]
@@ -47,13 +53,76 @@ the environment bypass and it is enabled.
 external IP lookup unless `--public-ip` is passed to that target. The opt-in
 requests disclose egress addresses to the HTTPS lookup service and are
 incompatible with dry-run. Neither `query all` nor `check` uses the lookup.
-`query all` includes the read-only Caddy status; `apply all` does not deploy
-Caddy. `query caddy` reports disk and systemd state, not verified live routing.
-`query firewall` reports UFW-visible rules separately from Caddy auto-ingress
-eligibility, and `query fail2ban` separates configured Caddy mode from live
-jail status. These reports are not reachability or ban tests. Query success
-means a report was produced even if probes were unavailable. `check` exits 1
-for `UNKNOWN`, not for `needs-change` alone.
+`query all` includes logging and Caddy status; `apply all` does not deploy
+Caddy. `query caddy` reports disk and systemd state, not verified live routing;
+`query fail2ban` separates configured Caddy mode from live jail status. Query
+success means a report was produced even if probes were unavailable. `check`
+exits 1 for `UNKNOWN` (unverified state) or a confirmed logging conflict
+reported as `needs-change`; ordinary `needs-change` rows do not fail the check.
+
+**Local exposure:** The opt-in exposure view leaves default query schemas
+unchanged. `lhm query ports --view exposure` distinguishes host listeners from
+Docker publications, which may not have corresponding sockets. Host-network
+containers share the host network namespace; managed Caddy reverse proxying
+is distinct from container port publishing. `lhm query firewall --view exposure`
+separates UFW-visible rules, Docker publication observations and backend
+state, and managed Caddy auto-ingress eligibility. Unknown Docker backend
+or unavailable publication evidence is not a negative finding. These are
+read-only observations, not external reachability tests. LHM does not program
+Docker firewall rules or assume UFW input rules govern Docker forwarding.
+
+**Docker policy preview:** The explicit `--docker-policy FILE` path is
+dry-run only and mutually exclusive with `--allow`. The CLI reads the policy
+and reports intent, without loading or collecting host inventory. Nonempty
+valid policies therefore report `blocked`; success means only that a report
+was produced. The preview does not run ordinary firewall apply, persist
+policy, or modify Docker, UFW, iptables, or nftables. Neither query, `check`,
+ordinary `apply firewall`, nor `apply all` installs a Docker policy. The
+operator needs fresh read-only inventory from the target, not inference
+from an empty or incomplete probe.
+
+Policy version 1 is a JSON object with exactly `version` and `rules`. A rule
+has exactly `ingress_iface`, `published_ip`, `published_port`, `proto`, and
+`source_cidrs`. It proposes allowing only the given sources for new traffic
+matching the specified ingress interface and original published destination.
+It is not a default-deny policy and does not change unrelated endpoints.
+See the [README example](README.md#preview-a-docker-firewall-policy).
+
+The preview needs a unique, concrete bridge publication, the matching local
+interface/IP, NAT-only routing without an alternate proxy or routed path,
+and an exclusive iptables backend with an observed `DOCKER-USER` forwarding
+hook for the address family. The current exposure query observes publications
+and chain/table presence but does not establish the interface/address match,
+bridge mode, NAT-only routing, or the forward hook. Do not promote unknown
+or partial evidence to verified inventory.
+
+`DOCKER-USER` sees forwarded packets after destination NAT; matching a
+published endpoint depends on the original destination. Host-local input/output
+(including host networking or traffic terminated by a host proxy) is not on
+that forwarding path. Docker's native nftables backend does not use that
+hook; IPv6 routed traffic can reach container addresses without a host-port
+mapping. An observed chain or table only establishes its presence, not its
+attachment or packet traversal. Even when supplied evidence supports the plan,
+effectiveness is unverified and internet reachability is unknown.
+
+**Site WAF preview:** This unprivileged command reads an explicit policy for
+one site. It is not part of `apply all`, ordinary Caddy setup, UFW, or a
+Fail2Ban jail. CrowdSec's Local API (LAPI) provides IP decisions to remediation
+components; the separate AppSec listener inspects HTTP requests. Neither
+running LAPI nor observing an IP decision proves that AppSec inspects
+requests. The proposed request path defaults to the direct peer, without
+trusting client-supplied forwarding headers. The CrowdSec Caddy integration
+is a third-party module, not a feature of stock Caddy.
+
+The offline preview validates intent only and reports `blocked`. It does not
+construct a `Runner` or read the target Caddy configuration; the renderer
+refuses to produce a candidate without an explicit current configuration.
+Live changes are unavailable: they would require verified prerequisites, a
+site-scoped transaction with recovery, and real VM acceptance. Acceptance
+must exercise the actual policy renderer
+with the exact Caddy module and services, including benign traffic, AppSec
+blocking, client identity, outage behavior, and recovery without affecting
+other sites. Unit tests and generated plans are not that evidence.
 
 ## Execution model
 
@@ -150,8 +219,8 @@ check or the dry-run guarantee. `ssh-confirm`, `ssh-recover`,
    arm and verify a 10-minute systemd timer before any drop-in or mode change
    and print the transaction ID. Timer setup failure or unknown state fails closed.
    The timer is independent of the CLI and starts recovery if the transaction
-   is still unconfirmed at expiry, even after the CLI is killed. Its scope is
-   the current boot only. PID 1 schedules transient
+   is still unconfirmed at expiry, even if the CLI is interrupted or killed.
+   Its scope is the current boot only. PID 1 schedules transient
    `lhm-ssh-rollback-<id>.timer` and `lhm-ssh-rollback-<id>.service` units.
    LHM verifies their state and reads the monotonic deadline from systemd via
    `/run/dbus/system_bus_socket`. The volatile transaction journal is
@@ -183,21 +252,35 @@ check or the dry-run guarantee. `ssh-confirm`, `ssh-recover`,
    the caller's checkout, project venv, and uv runtime. Path checks protect
    the installed copy, not its provenance: provision only from trusted artifacts
    (see [README](README.md#provision-the-ssh-watchdog)).
-   Arming requires matching protocol, schema and source fingerprint. The
-   permissions-aware worker uses protocol 4; the journal schema remains v1.
+   Arming requires matching protocol, schema and source fingerprint. This
+   worker uses protocol v5 (previously v4); the journal schema remains v1.
+   Leave the installed CLI and worker in place until any pending transaction
+   has been resolved before upgrading both to the matching release.
 
    Have local or out-of-band console access and keep any old SSH session open.
-   From a second, non-multiplexed real key login on the target port as an
-   approved administrator, run
-   `sudo env SSH_CONNECTION="$SSH_CONNECTION" /opt/lhm/bin/lhm ssh-confirm ID`
-   with the printed ID and the absolute path to your trusted, root-controlled
-   lhm installation. The new login is an operator test, not another CLI prompt.
+   As soon as local verification succeeds, apply flushes a client command to
+   stderr and waits in the original terminal without holding the mutation lock.
+   The command carries the transaction ID for a new, non-multiplexed key login
+   as an approved administrator on the target port from a second terminal.
+   The operator supplies the client-reachable host or SSH alias and replaces
+   the example CLI path if needed with their trusted, root-controlled absolute
+   path. The quoted remote command runs the authorized CLI directly through
+   sudo and preserves the new session's `SSH_CONNECTION`. The new login is
+   an operator test, not another CLI prompt.
    `ssh-confirm` requires root via an authorized administrator, a TTY, and one
    exact `y`, with no bypass. It checks the stock OpenSSH process ancestry for
    a transport that started strictly after local verification in this boot. It
    rechecks the transaction, reported target port and local listener before
    accepting. Neither the apply output nor `SSH_CONNECTION` proves the actual
    destination port or that public-key authentication took place.
+
+   Terminal outcome receipts are retained for each transaction ID in the
+   current boot. The original apply requires verified confirmation for its own
+   ID and boot to exit zero; an absent pending marker is not proof of success.
+   Verified rollback and unknown outcomes exit nonzero. Ctrl-C during this wait
+   exits 130 without disarming the watchdog. In contrast, `ssh-confirm` durably
+   writes a `failed` marker before it stops the timer; killing confirmation
+   can leave that marker with the timer already stopped.
 5. Firewall order: probe the ports sshd listens on NOW (`ss -tlnp`, fallback
    `sshd -T`), allow every current SSH port AND 22345/tcp BEFORE
    `default deny incoming` + `enable`. A server still on port 22 (or `apply all`
@@ -247,15 +330,16 @@ check or the dry-run guarantee. `ssh-confirm`, `ssh-recover`,
    without a start-rate limit.
    Corrupt recovery state or external drift in the managed configuration
    instead retains the pending marker for manual recovery without overwriting
-   external changes or triggering a restart loop. The `failed` phase means
-   recovery has not completed and the change cannot be confirmed; it does not
-   diagnose an account or SSH key problem. Foreground apply can set this phase
-   before the timer worker runs, so check the original apply output (including
-   stderr) as well as the current boot's journal for `lhm-ssh-rollback-<id>.service`.
+   external changes or triggering a restart loop. The `failed` phase blocks
+   `ssh-confirm` until the transaction is resolved; it does not diagnose an
+   account or SSH key problem. Check the apply and confirmation output
+   (including stderr) and the current boot's journal for `lhm-ssh-rollback-<id>.service`.
    `ssh-recover ID` requires root, a TTY, and one exact `y` with no bypass.
-   It retries the original recovery only for the matching failed transaction
-   in the same boot. It does not override trust checks or clear the marker if
-   recovery cannot be verified. Use the local or out-of-band console; see
+   For a matching failed transaction in the same boot, it finalizes a valid
+   receipt after verifying the timer is inactive, without replaying confirmation
+   or rollback. If no receipt exists, it attempts the original rollback. An
+   invalid receipt blocks both paths and leaves the marker. Use the local or
+   out-of-band console; see
    [README](README.md#recover-a-failed-ssh-transaction) for legacy v1 recovery
    without replacing the installed worker or deleting the marker.
 7. Secrets: the alert script embeds the webhook URL, so it is installed 0700
@@ -291,6 +375,48 @@ check or the dry-run guarantee. `ssh-confirm`, `ssh-recover`,
 | 5 | sysctl+sandbox | sysctl.d template (rp_filter, no icmp redirects accept, kptr_restrict=2, dmesg_restrict, unprivileged_bpf_disabled); sandbox drop-ins for fixed whitelist only (sshd, nginx, fail2ban) with per-service exceptions |
 | 6 | logging/audit/alert/backup | journald persistent + logrotate template; auditd + rules.d template + augenrules; alert = systemd timer + script scanning journalctl -p err / fail2ban bans since last run, webhook via urllib, state file; backup = timer + tar template (/etc /home), sha256 manifest, keep N rotate, local dir target |
 
+**App service (explicit only):** `query app-service UNIT.service` and
+`apply app-service UNIT.service` operate on one guarded systemd service
+without changing the `sandbox` whitelist or the `all` sets. Query observes
+systemd properties only. Live apply requires effective root and one
+interactive confirmation (no bypass) to verify an exact committed LHM
+drop-in, its existing dedicated non-root identity and state, and the running
+process. It does not converge drift, provision an identity, or restart the
+service. User, group, and `StateDirectory=` must match the unit stem; the
+policy requires `StateDirectoryMode=0750` and `UMask=0027`, with no recursive
+chown. Identity verification requires a matching per-unit receipt, files-only
+NSS for `passwd`, `group`, `shadow`, and `gshadow` (`initgroups` absent or
+`files`), access to `shadow` and `gshadow`, and filesystem support and
+privileges to read and verify the state's `trusted.lhm_app_state` xattr.
+
+Explicit `apply app-service UNIT.service --enroll` supports only a fresh
+deployment with no pre-existing unit, identity, state, or enrollment record.
+It does not convert a running root service, adopt a manual deployment, or
+retry a partial enrollment. An offline cutover is an administrator operation
+outside LHM, not an enrollment path. See
+[README](README.md#enroll-a-fresh-application-service). Do not restore root
+execution with code, configuration, or state the service account could modify.
+
+Live verification requires the root-controlled `/etc/lhm/app-service/<stem>.probe`
+UTF-8 JSON (up to 4 KiB; exact keys `port`, `path`, `expected_body`; see
+[README](README.md#verify-an-existing-managed-application-service)). The
+apply-only probe pins the `127.0.0.1` listener and accepted socket to `MainPID`,
+rejects wildcard or non-loopback TCP listeners on the chosen port or owned by
+`MainPID`, and requires an exact plain HTTP 200 response (8 KiB headers, up to
+512 bytes of body, connection close within 3 seconds). The literal path is limited to
+256 characters. The probe independently binds its evidence to the running
+invocation. Systemd activation alone is not application health. Neither query
+nor dry-run sends requests.
+
+**Logging:** Keep the existing default journald policy; select the smaller
+caps explicitly with `apply logging --profile server`. `apply all`
+must not silently replace the selected profile with the default. The renamed
+template retains the previously rendered contents, and existing pending
+markers for the former name still identify the same profile. Journal caps
+do not bound total log disk usage or manage Docker, Caddy access, or audit log
+retention. `query logging` is read-only; see the
+[README](README.md#server-logging-profile) for dry-run and journal checks.
+
 **Updates:** The APT security check uses the OS codename, native architecture,
 distro archive keyring and signed Release metadata. The keyring package is
 `debian-archive-keyring` on Debian and `ubuntu-keyring` on Ubuntu. For a managed
@@ -318,12 +444,30 @@ commit and managed CPython image. The first-install script probes a private
 root-controlled runtime with committed sources and templates, then publishes
 `/usr/local/libexec/lhm-apt-security` without replacing an existing launcher.
 Installation does not change APT or systemd timers. `apply updates` requires a
-matching helper and an already enabled, active `apt-daily-upgrade.timer`
-triggering `apt-daily-upgrade.service`. Replace only verified stock commands:
+matching helper; without a maintenance policy it also requires an already
+enabled, active `apt-daily-upgrade.timer` triggering `apt-daily-upgrade.service`.
+Replace only verified stock commands:
 `apt-daily` refreshes indexes only, and `apt-daily-upgrade` invokes the helper.
 Conflicting local commands or managed drop-ins are refused. Query and check
 inspect existing indexes and policy without refreshing or upgrading;
 unprivileged inspection may leave the private scheduled policy unverified.
+
+**Maintenance policy:** An explicit `apply updates --maintenance-window
+WINDOW --timezone UTC` changes configuration only; it does not upgrade.
+Windows are weekly, use UTC, and start and end on the same day.
+`--security-only` selects an upgrade, so it cannot be combined with policy
+configuration. `--timezone` is a policy setting, not a one-off override
+of the stored gate.
+Later standalone applies and the scheduled worker honor the same gate.
+The weekly timer is non-persistent: it skips missed windows instead of
+catching up on boot. Query reports the next window, configured time zone
+and report-only mode. Lack of access is unknown rather than unconfigured.
+
+Restart handling is report-only. `--restart-service` is rejected because a
+systemd state snapshot cannot verify which jobs a restart would propagate.
+This does not prevent package maintainer scripts from restarting services.
+Service-state diagnostics do not establish application health. Machine
+reboots and multi-node rolling updates are out of scope.
 
 Runtime validation of Debian/Ubuntu release, architecture and archive trust
 is not a VM test matrix. The Ubuntu 24.04 container updates scenario tests

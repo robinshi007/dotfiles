@@ -6,14 +6,21 @@ import stat
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from lhm.core.apt_security import AptSecurity, _canonical_uri, _site
 from lhm.core.distro import APT_TIMEOUT, DistroError
+from lhm.core.restart_policy import NEEDRESTART_APT_ENV
+from lhm.core.runner import CommandError
 
 RUN = Path("/run")
 DPKG_STATUS = "/var/lib/dpkg/status"
+PYTHON = "/usr/bin/python3"
+DPKG_LOCK_TIMEOUT = "5"
+WINDOW_CLOSED = "maintenance window closed before dpkg admission"
+DENIED_MARKER = "window-denied"
 DPKG_AUDIT = """\
 import subprocess
 import sys
@@ -42,6 +49,25 @@ for line in sys.stdin:
         sys.exit("security-only bootstrap refuses to change existing package: " + package)
 """
 )
+WINDOW_HOOK = """\
+import os
+from pathlib import Path
+from time import time
+
+if os.environ.get("DPKG_FRONTEND_LOCKED") != "true":
+    sys.exit("cannot verify the locked APT dpkg admission")
+if not start <= time() < end:
+    Path(__file__).with_name(denied_marker).touch(mode=0o600, exist_ok=False)
+    sys.exit(closed)
+"""
+READ_PLAN = """\
+import sys
+
+if sys.stdin.readline().rstrip("\\n") != "VERSION 2":
+    sys.exit("cannot verify APT's locked dpkg admission: expected protocol version 2")
+for _ in sys.stdin:
+    pass
+"""
 SOURCE_FIELDS = """\
 Types: deb
 URIs: {uri}
@@ -50,6 +76,10 @@ Components: {components}
 Architectures: {architecture}
 Signed-By: {keyring}
 """
+
+
+class WindowClosed(DistroError):
+    """The trusted APT hook positively refused admission outside the window."""
 
 
 def _assert_run() -> None:
@@ -71,6 +101,7 @@ class AptView:
     patterns: tuple[str, ...]
     probe: bool
     missing_only: bool
+    windowed: bool
 
     @property
     def env(self) -> list[str]:
@@ -101,6 +132,17 @@ class AptView:
             and sum(line.startswith("DPkg::Pre-Install-Pkgs:: ") for line in dump.splitlines()) != 1
         ):
             raise DistroError("unexpected changes to the locked dpkg plan guard")
+        if self.windowed:
+            hooks = re.compile(
+                r"^DPkg::(?:Pre-Invoke|Pre-Install-Pkgs|Post-Invoke(?:-Success)?|Options)(?:::| )",
+                re.IGNORECASE,
+            )
+            expected = {
+                f'{key} "{value}";' for key, value in self.settings.items() if hooks.match(key)
+            }
+            observed = {line for line in lines if hooks.match(line) and not line.endswith(' "";')}
+            if observed != expected:
+                raise DistroError("unexpected effective APT hooks or dpkg options in windowed view")
         return dump
 
     def refresh(self) -> None:
@@ -120,24 +162,34 @@ class AptView:
             raise DistroError("missing authenticated APT bootstrap view or package selection")
         self.verify_config()
         assert_dpkg_clean(self.apt)
-        self.apt.runner.run(
-            [*self.apt_get, "install", "--no-remove", "--no-upgrade", "-y", "-q", "--", *missing],
-            timeout=APT_TIMEOUT,
-        )
+        self._mutate("install", "--no-remove", "--no-upgrade", "-y", "-q", "--", *missing)
 
     def security_upgrade(self) -> None:
         if self.probe or self.include_base:
             raise DistroError("security-only upgrade cannot use a base repository")
         self.verify_config()
         assert_dpkg_clean(self.apt)
-        self.apt.runner.run(
-            [*self.apt_get, "upgrade", "--with-new-pkgs", "--no-remove", "-y", "-q"],
-            timeout=APT_TIMEOUT,
-        )
+        self._mutate("upgrade", "--with-new-pkgs", "--no-remove", "-y", "-q")
+
+    def _mutate(self, *args: str) -> None:
+        marker = self.root / DENIED_MARKER
+        if self.windowed and marker.exists():
+            raise DistroError("windowed APT view already refused a transaction")
+        suppression = NEEDRESTART_APT_ENV if self.windowed else ()
+        try:
+            # A window is an admission boundary, not a subprocess deadline.
+            self.apt.runner.run(
+                [*self.env, *suppression, "/usr/bin/apt-get", *args],
+                timeout=None if self.windowed else APT_TIMEOUT,
+            )
+        except CommandError as exc:
+            if self.windowed and marker.is_file():
+                raise WindowClosed(WINDOW_CLOSED) from exc
+            raise
 
 
 def assert_dpkg_clean(apt: AptSecurity) -> None:
-    apt.runner.run(["/usr/bin/python3", "-I", "-c", DPKG_AUDIT], timeout=40.0)
+    apt.runner.run([PYTHON, "-I", "-c", DPKG_AUDIT], timeout=40.0)
 
 
 @contextmanager
@@ -148,12 +200,23 @@ def isolated_view(
     include_base: bool = False,
     probe: bool = False,
     missing_only: bool = False,
+    window: tuple[datetime, datetime] | None = None,
 ) -> Iterator[AptView]:
     """Create disposable trusted config; apt/pkgcache may only see these sources."""
     if not probe:
         _assert_run()
     if missing_only and not include_base:
         raise DistroError("missing-only policy requires a bootstrap view")
+    if window is None:
+        window_epochs = None
+    else:
+        start, end = window
+        if probe or start.utcoffset() is None or end.utcoffset() is None:
+            raise DistroError("windowed APT requires a trusted interval and a writable view")
+        start_epoch, end_epoch = start.timestamp(), end.timestamp()
+        if start_epoch >= end_epoch:
+            raise DistroError("invalid windowed APT interval")
+        window_epochs = (start_epoch, end_epoch)
     if not uris or not apt.components:
         raise DistroError("cannot isolate APT without known security sources and components")
     all_sources = set()
@@ -233,17 +296,28 @@ def isolated_view(
         }
         audit_path = root / "clean-dpkg.py"
         audit_path.write_text(DPKG_AUDIT, encoding="utf-8")
-        settings["DPkg::Pre-Invoke::"] = f"/usr/bin/python3 -I {audit_path}"
+        settings["DPkg::Pre-Invoke::"] = f"{PYTHON} -I {audit_path}"
         patterns = tuple(apt.release.pattern(site) for site in sorted({_site(uri) for uri in uris}))
-        if missing_only:
-            # This is APT's real action set under its frontend lock, not a
-            # simulation whose result can change before the install.
-            hook_path = root / "missing-only.py"
-            hook_path.write_text("#!/usr/bin/python3 -I\n" + MISSING_ONLY_HOOK, encoding="utf-8")
-            hook_path.chmod(0o700)
-            hook = str(hook_path)
-            settings["DPkg::Pre-Install-Pkgs::"] = hook
-            settings[f"DPkg::Tools::options::{hook}::Version"] = "2"
+        if missing_only or window is not None:
+            hook_path = root / ("missing-only.py" if missing_only else "window-admission.py")
+            # APT calls this after acquiring its frontend lock and preparing packages,
+            # once before dpkg. The combined bootstrap guard checks time last.
+            script = MISSING_ONLY_HOOK if missing_only else READ_PLAN
+            if window_epochs is not None:
+                start_epoch, end_epoch = window_epochs
+                script += (
+                    f"start = {start_epoch!r}\nend = {end_epoch!r}\nclosed = {WINDOW_CLOSED!r}\n"
+                    f"denied_marker = {DENIED_MARKER!r}\n"
+                )
+                script += WINDOW_HOOK
+            hook_path.write_text(script, encoding="utf-8")
+            hook_path.chmod(0o600)
+            # /run can be mounted noexec. APT keys protocol options by the
+            # first word of the configured command, not the script argument.
+            settings["DPkg::Pre-Install-Pkgs::"] = f"{PYTHON} -I {hook_path}"
+            settings[f"DPkg::Tools::Options::{PYTHON}::Version"] = "2"
+        if window is not None:
+            settings["DPkg::Lock::Timeout"] = DPKG_LOCK_TIMEOUT
         if not include_base:
             settings.update(
                 {
@@ -261,4 +335,14 @@ def isolated_view(
         config_path = root / "view.conf"
         config_path.touch(mode=0o600)
         config_path.write_text(config, encoding="utf-8")
-        yield AptView(apt, root, uris, include_base, settings, patterns, probe, missing_only)
+        yield AptView(
+            apt,
+            root,
+            uris,
+            include_base,
+            settings,
+            patterns,
+            probe,
+            missing_only,
+            windowed=window is not None,
+        )

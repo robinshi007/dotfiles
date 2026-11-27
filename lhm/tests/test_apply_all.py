@@ -1,13 +1,15 @@
 import base64
+import os
 import subprocess
-from pathlib import Path
+import tempfile
+from pathlib import Path, PosixPath
 from types import SimpleNamespace
 from typing import Any
 
 import pytest
 
 from lhm import cli
-from lhm.core import network
+from lhm.core import apt_timer, apt_view, network
 from lhm.core.apt_security import Release
 from lhm.core.report import Status, StepResult
 from lhm.core.runner import Runner
@@ -61,6 +63,26 @@ def test_apply_all_runs_modules_in_order(
     # Redirect every file target into tmp_path: the test must never touch /etc.
     root = tmp_path / "etc"
     root.mkdir(mode=0o700)
+    run = tmp_path / "run"
+    run.mkdir(mode=0o700)
+
+    class RuntimePath(PosixPath):
+        def lstat(self) -> os.stat_result:
+            path = Path(self)
+            # Model a root-owned namespace without hiding modes inside the fixture.
+            info = (tmp_path if path in tmp_path.parents else path).lstat()
+            fields = list(info)
+            fields[4] = 0
+            return os.stat_result(fields)
+
+    monkeypatch.setattr(apt_view, "RUN", RuntimePath(run))
+    monkeypatch.setattr(apt_view, "os", SimpleNamespace(geteuid=lambda: 0))
+    monkeypatch.setattr(tempfile, "tempdir", str(run))
+    monkeypatch.setattr(updates, "CONTROL_PATH", run / "lhm-apt-control")
+    monkeypatch.setattr(updates, "read_policy", lambda: None)
+    for name in ("TIMER_DROPIN", "DOWNLOAD_TIMER_DROPIN", "DROPIN", "DOWNLOAD_DROPIN"):
+        path = getattr(apt_timer, name)
+        monkeypatch.setattr(apt_timer, name, root / "systemd" / path.parent.name / path.name)
     release = Release("debian", "bookworm", "amd64")
     security_site = "security.debian.org"
     pattern = release.pattern(security_site)

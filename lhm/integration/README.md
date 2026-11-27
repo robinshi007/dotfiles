@@ -61,21 +61,24 @@ supported (the plan still prints, idempotency checks still run first, and
 `--dry-run` still writes nothing). It is the documented hatch for this suite
 and for root-owned unattended scripts; it is not a CLI flag. See
 [`confirm.py`](../src/lhm/core/confirm.py).
-It does not bypass `ssh-confirm`. Scenarios 02, 03, and 08 use a pinned ephemeral
-host key and a new, non-multiplexed SSH transport for confirmation on port
-22345 after applying on port 22. They use the test account's actual sudo on a
-TTY to run the image's trusted `/usr/local/bin/lhm`, with one `y` for apply and
-one `y` for `ssh-confirm`. Their sudo policy is installed only inside the test
-container. These are drop-in-only changes. On a real host, keep independent
-console access and confirm from a fresh key login before applying the firewall;
-automatic SSH permission changes require a verified rescue/emergency console.
+It does not bypass `ssh-confirm`. Scenarios 02, 03, and 08 start apply on port
+22 in the background and wait up to 30 seconds for the actual client hint.
+While apply is still running, they confirm via a fresh, non-multiplexed key
+login on port 22345 using the pinned ephemeral host key. They use the test
+account's actual sudo on a TTY to run the image's trusted `/usr/local/bin/lhm`,
+with one `y` for apply and one `y` for `ssh-confirm`. Both the confirmation and
+the original apply must exit zero within the test bounds. Their sudo policy is
+installed only inside the test container. These are drop-in-only changes. On
+a real host, keep independent console access and wait for verified
+confirmation before applying the firewall; automatic SSH permission changes
+require a verified rescue/emergency console.
 
 ## Scenarios
 
 | # | what it proves |
 |---|----------------|
 | 01 updates | `lhm apply updates --security-only --dry-run` plans an isolated security upgrade without an ordinary upgrade fallback or writing `51-lhm` |
-| 02 ssh | user + key, drop-in, `sshd -T` agreement, listener on 22345, **real** key login and watchdog confirmation, non-TTY bypass/wrong key/password refused |
+| 02 ssh | user + key, drop-in, `sshd -T` agreement, listener on 22345, **real** key login and watchdog confirmation observed by the original apply, non-TTY bypass/wrong key/password refused |
 | 03 firewall | after fresh-session SSH confirmation, ufw active, default deny incoming, `22345/tcp` allowed and **first** in rule order |
 | 04 fail2ban | service active, `jail.d/99-lhm.local` written (strict sshd values, bantime.increment in `fail2ban-client -d`), legacy `jail.local` untouched by sha256, a ban really creates the nftables set; the live caddy jail is skipped (caddy is not in the image) |
 | 05 sysctl | live `kptr_restrict=2`, `dmesg_restrict=1`, `rp_filter=1`, second run is a no-op |
@@ -86,6 +89,11 @@ automatic SSH permission changes require a verified rescue/emergency console.
 
 Each scenario is capped by `SCENARIO_TIMEOUT` seconds (default 1800); override
 for a slow VM: `sudo SCENARIO_TIMEOUT=3600 ./run.sh`.
+
+## Optional: WAF acceptance
+
+For the independent, offline [Caddy/CrowdSec WAF acceptance](waf-acceptance.md),
+use its explicit disposable guest procedure; `run.sh` never runs it.
 
 ## Optional: verify the watchdog retry
 
@@ -108,7 +116,7 @@ persistent units, and never touches SSH. Exit `77` means the opt-in guard or
 user-manager prerequisites were not met. A passing run checks the stub retry,
 not production watchdog recovery; offline unit verification proves neither.
 
-## Optional: prove rollback survives a killed CLI
+## Optional: verify watchdog expiry and CLI interruption
 
 Use a fresh, disposable Ubuntu 24.04 systemd VM with independent console access
 and no production credentials or network dependencies. This manual check is not
@@ -127,22 +135,20 @@ timer, reboot, or manually restart SSH during the test.
    listener with `ss -ltnp`.
 2. At a root VM console, use the trusted CLI to run
    `/opt/lhm/bin/lhm apply ssh-hardening --ssh-user NAME --dry-run` and verify
-   that no permission changes are planned. Then launch the drop-in change in
-   its Python debugger (for example, `/opt/lhm/bin/python -m pdb
-   /opt/lhm/bin/lhm apply ssh-hardening --ssh-user NAME` in a root-controlled
-   virtualenv).
-   In `pdb`, set a breakpoint in the SSH apply implementation after the
-   candidate listener is verified but before apply returns, then continue
-   and confirm once. At
-   the breakpoint, record the apply PID with `p __import__("os").getpid()`.
+   that no permission changes are planned. Run the same command without
+   `--dry-run`, answer `y` once, and wait for the client hint. Leave apply
+   running in that console and do not run `ssh-confirm`.
 3. At the independent console verify the old listener is gone, the candidate
    listens on 22345, and `systemctl list-timers --all` shows the newly armed SSH
-   rollback timer and its activation unit. Record those unit names. Send SIGKILL
-   to **only the stopped apply PID** and verify it is gone; do not confirm.
-4. In the same boot, let the real 10-minute deadline elapse from arming. Check
-   the rollback service journal for a successful recovery, compare the drop-in
-   presence/hash and unit states with the baseline, and verify 22345 is no
-   longer listening and a **new** key login on the original port succeeds.
+   rollback timer and its activation unit. Record those unit names.
+4. In the same boot, let the real 10-minute deadline elapse from arming.
+   Verify the original apply exits nonzero. Check the rollback service journal
+   for a successful recovery, compare the drop-in presence/hash and unit states
+   with the baseline, and verify 22345 is no longer listening and a **new** key
+   login on the original port succeeds.
+5. To verify interruption separately, repeat on a fresh disposable VM. After
+   step 3, press Ctrl-C in the original terminal while apply is waiting.
+   Verify the timer remains armed, then verify recovery as in step 4.
 
 ## What this does NOT cover
 

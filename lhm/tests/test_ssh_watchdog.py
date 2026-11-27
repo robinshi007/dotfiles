@@ -147,8 +147,10 @@ def fake_runner(layout: Path) -> FakeRunner:
                 assert cmd[1:5] == ["-I", "-S", "-B", "-c"]
                 assert cmd[-3:] == [str(watchdog._PACKAGE), "probe", TXID]
                 identity = json.loads(watchdog._runtime_identity())
-                if fail in {"protocol", "schema"}:
-                    identity[fail] += 1
+                if fail == "protocol":
+                    identity["protocol"] = 4
+                elif fail == "schema":
+                    identity["schema"] += 1
                 elif fail == "build":
                     identity["build"] = "0" * 64
                 output = json.dumps(identity, separators=(",", ":"), sort_keys=True)
@@ -448,7 +450,7 @@ def test_bootstrap_dispatches_only_valid_expiry(
     assert watchdog.main("expire", "../bad") == 64
     assert watchdog.main("probe", TXID) == 0
     assert json.loads(capsys.readouterr().out) == {
-        "protocol": 4,
+        "protocol": 5,
         "schema": 1,
         "build": watchdog._build_id(Path(watchdog.__file__).parents[1]),
     }

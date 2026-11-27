@@ -1,5 +1,7 @@
-"""PID 1 watchdog and volatile journal; callers hold the SSH drop-in flock."""
+"""PID 1 watchdog, volatile journal and per-transaction outcome receipts."""
 
+import errno
+import fcntl
 import hashlib
 import json
 import logging
@@ -9,12 +11,14 @@ import re
 import secrets
 import stat
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import BinaryIO
 
 from lhm.core.mutations import mutations_allowed
+from lhm.core.report import Status, StepResult
 from lhm.core.runner import Runner
 
 logger = logging.getLogger(__name__)
@@ -23,12 +27,18 @@ _ROOT_UID = 0
 _STATE_DIR = Path("/run/lhm-ssh-rollback")
 _STATE = "pending.json"
 _VERSION = 1
-_PROTOCOL_VERSION = 4
+_PROTOCOL_VERSION = 5
+_RECEIPT_VERSION = 1
+_RECEIPT_MAX_BYTES = 512
 _MAX_BYTES = 1 << 20
 _ID = re.compile(r"[0-9a-f]{32}")
+_BOOT_ID = re.compile(rb"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
+_BOOT_ID_PATH = Path("/proc/sys/kernel/random/boot_id")
 _PHASE = re.compile(r"[a-z][a-z0-9_-]{0,63}")
 _WINDOW = 600
 _TIMEOUT = 10
+_OUTCOME_GRACE = 30
+_OUTCOME_POLL = 1
 _PYTHON_ROOT = Path("/opt/lhm-ssh-rollback/python")
 _PYTHON = _PYTHON_ROOT / "bin/python3.15"
 _PACKAGE = Path("/opt/lhm-ssh-rollback/src")
@@ -133,6 +143,34 @@ class Pending:
         return json.loads(self._data)
 
 
+@dataclass(frozen=True, slots=True)
+class WaitTicket:
+    txid: str
+    boot_id: str
+    deadline: float
+
+    def __post_init__(self) -> None:
+        if (
+            type(self.txid) is not str
+            or not _ID.fullmatch(self.txid)
+            or type(self.boot_id) is not str
+            or not _BOOT_ID.fullmatch(self.boot_id.encode(errors="surrogatepass"))
+            or type(self.deadline) not in (int, float)
+            or not 0 < self.deadline < (1 << 64) / 1_000_000
+        ):
+            raise WatchdogError("invalid SSH watchdog wait ticket")
+
+
+def _boot_id() -> str:
+    try:
+        raw = _BOOT_ID_PATH.read_bytes().removesuffix(b"\n")
+    except OSError as exc:
+        raise WatchdogError("cannot read Linux boot ID") from exc
+    if not _BOOT_ID.fullmatch(raw):
+        raise WatchdogError("invalid Linux boot ID")
+    return raw.decode("ascii")
+
+
 def _trusted(info: os.stat_result, path: Path, *, directory: bool) -> None:
     expected = stat.S_ISDIR if directory else stat.S_ISREG
     if not expected(info.st_mode) or info.st_uid != _ROOT_UID or info.st_mode & 0o022:
@@ -164,27 +202,34 @@ def _trusted_tree(path: Path, *, source_only: bool = False) -> None:
 @contextmanager
 def _state_dir(*, create: bool = False) -> Iterator[int | None]:
     flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_DIRECTORY
+    path = _STATE_DIR
+    if path.anchor != "/" or ".." in path.parts or not path.name:
+        raise WatchdogError(f"not a canonical absolute SSH rollback path: {path}")
     try:
-        _trusted_path(_STATE_DIR.parent, directory=True)
-        parent = os.open(_STATE_DIR.parent, flags)
+        _trusted_path(path.parent, directory=True)
+        parent = os.open(path.parent, flags)
         try:
+            ancestor = os.fstat(parent)
+            _trusted(ancestor, path.parent, directory=True)
+            if not os.path.samestat(ancestor, path.parent.lstat()):
+                raise WatchdogError("SSH rollback parent directory changed")
             if create:
                 try:
-                    os.mkdir(_STATE_DIR.name, 0o700, dir_fd=parent)
+                    os.mkdir(path.name, 0o700, dir_fd=parent)
                 except FileExistsError:
                     pass
                 else:
                     os.fsync(parent)
             try:
-                fd = os.open(_STATE_DIR.name, flags, dir_fd=parent)
+                fd = os.open(path.name, flags, dir_fd=parent)
             except FileNotFoundError:
                 yield None
                 return
             try:
                 info = os.fstat(fd)
-                _trusted(info, _STATE_DIR, directory=True)
+                _trusted(info, path, directory=True)
                 if stat.S_IMODE(info.st_mode) != 0o700:
-                    raise WatchdogError(f"SSH rollback directory must be mode 0700: {_STATE_DIR}")
+                    raise WatchdogError(f"SSH rollback directory must be mode 0700: {path}")
                 yield fd
             finally:
                 os.close(fd)
@@ -192,6 +237,12 @@ def _state_dir(*, create: bool = False) -> Iterator[int | None]:
             os.close(parent)
     except OSError as exc:
         raise WatchdogError(f"cannot access SSH rollback journal: {exc}") from exc
+
+
+def _require_state_dir(fd: int) -> None:
+    with _state_dir() as live:
+        if live is None or not os.path.samestat(os.fstat(fd), os.fstat(live)):
+            raise WatchdogError("SSH rollback directory changed")
 
 
 def _unique_members(pairs: list[tuple[str, object]]) -> dict[str, object]:
@@ -212,15 +263,31 @@ def _check_marker(info: os.stat_result) -> None:
 
 
 def _read(fd: int) -> Pending | None:
-    try:
-        info = os.stat(_STATE, dir_fd=fd, follow_symlinks=False)
-    except FileNotFoundError:
-        return None
-    _check_marker(info)
     flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK
-    with os.fdopen(os.open(_STATE, flags, dir_fd=fd), "rb") as handle:
-        _check_marker(os.fstat(handle.fileno()))
-        raw = handle.read(_MAX_BYTES + 1)
+    for _ in range(3):
+        try:
+            info = os.stat(_STATE, dir_fd=fd, follow_symlinks=False)
+        except FileNotFoundError:
+            return None
+        if info.st_nlink == 0:
+            continue
+        _check_marker(info)
+        try:
+            handle_fd = os.open(_STATE, flags, dir_fd=fd)
+        except FileNotFoundError:
+            continue
+        with os.fdopen(handle_fd, "rb") as handle:
+            opened = os.fstat(handle.fileno())
+            if opened.st_nlink == 0 or not os.path.samestat(info, opened):
+                continue  # A lock-free reader can race an atomic update or unlink.
+            _check_marker(opened)
+            raw = handle.read(_MAX_BYTES + 1)
+            after = os.fstat(handle.fileno())
+            if after.st_nlink:
+                _check_marker(after)
+                break
+    else:
+        raise OSError(errno.EAGAIN, "SSH rollback marker changed during read")
     if len(raw) > _MAX_BYTES:
         raise WatchdogError("SSH rollback state is too large")
     try:
@@ -276,12 +343,18 @@ def _unit(pending: Pending) -> str:
     return f"lhm-ssh-rollback-{pending.id}"
 
 
-def _invoke(runner: Runner, argv: list[str], description: str) -> str:
+def _invoke(
+    runner: Runner, argv: list[str], description: str, *, retry_timeout: bool = False
+) -> str:
     try:
         redact = frozenset(i for i, arg in enumerate(argv) if arg == _BOOTSTRAP)
         result = runner.run(argv, check=False, timeout=_TIMEOUT, redact=redact)
     except (OSError, ValueError) as exc:
         raise WatchdogError(f"{description} failed: {exc}") from exc
+    if retry_timeout and result.returncode == 124:
+        raise WatchdogError(f"{description} timed out") from TimeoutError(
+            errno.ETIMEDOUT, description
+        )
     if not result.ok:
         raise WatchdogError(f"{description} failed (exit {result.returncode})")
     return result.stdout
@@ -385,6 +458,7 @@ def arm(runner: Runner, data: dict[str, object]) -> Pending:
     with _state_dir(create=True) as fd:
         if fd is None or _read(fd) is not None:
             raise WatchdogError("cannot prepare SSH rollback marker")
+        _require_no_receipt(fd, txid)
         _store(fd, prepared)
     unit = _unit(prepared)
     timer = f"{unit}.timer"
@@ -522,6 +596,345 @@ def clear(runner: Runner, pending: Pending) -> None:
         )
     except WatchdogError as exc:
         logger.warning("SSH rollback marker cleared, but %s", exc)
+
+
+def ticket_for(pending: Pending) -> WaitTicket:
+    """Capture the identity of the awaiting marker under the SSH drop-in lock."""
+    if pending.phase != "awaiting-confirm" or current() != pending:
+        raise WatchdogError("no matching SSH watchdog marker awaiting confirmation")
+    return WaitTicket(pending.id, _boot_id(), pending.deadline)
+
+
+def _receipt_name(txid: str) -> str:
+    return f"outcome-{txid}.json"
+
+
+def _receipt_stage(txid: str) -> str:
+    return f".outcome-{txid}.tmp"
+
+
+def _require_no_receipt(fd: int, txid: str) -> None:
+    try:
+        os.stat(_receipt_name(txid), dir_fd=fd, follow_symlinks=False)
+    except FileNotFoundError:
+        return
+    raise WatchdogError("SSH watchdog receipt already exists")
+
+
+def _check_receipt(info: os.stat_result, name: str, *, links: int = 1) -> None:
+    _trusted(info, _STATE_DIR / name, directory=False)
+    if (
+        stat.S_IMODE(info.st_mode) != 0o600
+        or info.st_nlink != links
+        or not 0 < info.st_size <= _RECEIPT_MAX_BYTES
+    ):
+        raise WatchdogError("invalid SSH watchdog receipt metadata")
+
+
+def _decode_receipt(raw: bytes, ticket: WaitTicket) -> str:
+    try:
+        if len(raw) > _RECEIPT_MAX_BYTES:
+            raise ValueError("receipt is too large")
+        obj = json.loads(raw.decode("utf-8"), object_pairs_hook=_unique_members)
+        if (
+            type(obj) is not dict
+            or set(obj) != {"version", "txid", "boot_id", "deadline", "outcome"}
+            or type(obj["version"]) is not int
+            or obj["version"] != _RECEIPT_VERSION
+            or type(obj["deadline"]) not in (int, float)
+            or obj["txid"] != ticket.txid
+            or obj["boot_id"] != ticket.boot_id
+            or obj["deadline"] != ticket.deadline
+            or obj["outcome"] not in ("confirmed", "rolled_back")
+        ):
+            raise ValueError("invalid receipt fields or transaction identity")
+        return obj["outcome"]
+    except (ValueError, RecursionError) as exc:
+        raise WatchdogError("invalid SSH watchdog receipt") from exc
+
+
+def _check_receipt_path(
+    fd: int, ticket: WaitTicket, opened: os.stat_result, *, recover: bool = False
+) -> None:
+    name = _receipt_name(ticket.txid)
+    info = os.stat(name, dir_fd=fd, follow_symlinks=False)
+    if not os.path.samestat(info, opened):
+        raise WatchdogError("SSH watchdog receipt path changed")
+    if recover and info.st_nlink == 2:
+        # A publisher killed between link and unlink can leave exactly its own staging link.
+        stage = _receipt_stage(ticket.txid)
+        try:
+            staged = os.stat(stage, dir_fd=fd, follow_symlinks=False)
+        except FileNotFoundError:
+            raise WatchdogError("SSH watchdog receipt has an unexpected hard link") from None
+        _check_receipt(staged, stage, links=2)
+        if not os.path.samestat(info, staged):
+            raise WatchdogError("SSH watchdog receipt has an unexpected hard link")
+        _check_receipt(info, name, links=2)
+    else:
+        _check_receipt(info, name)
+
+
+@contextmanager
+def _open_receipt(
+    fd: int, ticket: WaitTicket, *, recover: bool = False
+) -> Iterator[tuple[BinaryIO, str] | None]:
+    name = _receipt_name(ticket.txid)
+    try:
+        info = os.stat(name, dir_fd=fd, follow_symlinks=False)
+    except FileNotFoundError:
+        yield None
+        return
+    _trusted(info, _STATE_DIR / name, directory=False)
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK
+    with os.fdopen(os.open(name, flags, dir_fd=fd), "rb") as handle:
+        lock = fcntl.LOCK_EX if recover else fcntl.LOCK_SH
+        try:
+            fcntl.flock(handle.fileno(), lock | fcntl.LOCK_NB)
+        except BlockingIOError:
+            if recover:
+                raise
+            yield None
+            return
+        opened = os.fstat(handle.fileno())
+        if not os.path.samestat(info, opened):
+            raise WatchdogError("SSH watchdog receipt changed")
+        _check_receipt_path(fd, ticket, opened, recover=recover)
+        outcome = _decode_receipt(handle.read(_RECEIPT_MAX_BYTES + 1), ticket)
+        _check_receipt_path(fd, ticket, opened, recover=recover)
+        yield handle, outcome
+
+
+def _timer_inactive(runner: Runner, timer: str) -> bool:
+    raw = _invoke(
+        runner,
+        [
+            "/usr/bin/systemctl",
+            "--system",
+            "show",
+            "--property=Id,LoadState,ActiveState,SubState",
+            "--",
+            timer,
+        ],
+        "verify SSH rollback timer state",
+        retry_timeout=True,
+    )
+    rows = [line.partition("=") for line in raw.splitlines()]
+    props = {key: value for key, sep, value in rows if sep}
+    if (
+        len(rows) != 4
+        or set(props) != {"Id", "LoadState", "ActiveState", "SubState"}
+        or props["Id"] != timer
+        or props["LoadState"] not in {"loaded", "not-found"}
+    ):
+        raise WatchdogError("ambiguous SSH rollback timer state")
+    return props["ActiveState"] == "inactive" and props["SubState"] == "dead"
+
+
+def _require_exact_marker(fd: int, pending: Pending) -> None:
+    _require_state_dir(fd)
+    if _read(fd) != pending:
+        raise WatchdogError("SSH rollback marker changed")
+
+
+def _commit_receipt(fd: int, pending: Pending, ticket: WaitTicket, handle: BinaryIO) -> None:
+    """Keep the full recovery manifest until the receipt is durable; hold its inode lock."""
+    _require_exact_marker(fd, pending)
+    opened = os.fstat(handle.fileno())
+    _check_receipt_path(fd, ticket, opened, recover=True)
+    if opened.st_nlink == 2:
+        os.unlink(_receipt_stage(ticket.txid), dir_fd=fd)
+    _check_receipt_path(fd, ticket, opened)
+    os.fsync(handle.fileno())
+    os.fsync(fd)
+    _require_exact_marker(fd, pending)
+    _check_receipt_path(fd, ticket, opened)
+    try:
+        os.unlink(_STATE, dir_fd=fd)
+        os.fsync(fd)
+        _require_state_dir(fd)
+    except OSError, WatchdogError, KeyboardInterrupt:
+        # On failure to sync removal, restore the recoverable marker while still locked.
+        try:
+            _require_state_dir(fd)
+            if _read(fd) is None:
+                _store(fd, pending)
+        except (OSError, WatchdogError) as exc:
+            logger.warning("could not retain SSH watchdog marker %s: %s", pending.id, exc)
+        raise
+
+
+def _discard_unlinked_stage(fd: int, temp: str) -> None:
+    try:
+        info = os.stat(temp, dir_fd=fd, follow_symlinks=False)
+    except FileNotFoundError:
+        return
+    _trusted(info, _STATE_DIR / temp, directory=False)
+    if stat.S_IMODE(info.st_mode) & ~0o600 or info.st_nlink != 1:
+        raise WatchdogError("untrusted incomplete SSH watchdog receipt")
+    os.unlink(temp, dir_fd=fd)
+
+
+def _publish_outcome(fd: int, pending: Pending, ticket: WaitTicket, outcome: str) -> None:
+    _require_exact_marker(fd, pending)
+    _require_no_receipt(fd, ticket.txid)
+    name = _receipt_name(ticket.txid)
+    temp = _receipt_stage(ticket.txid)
+    _discard_unlinked_stage(fd, temp)
+    raw = _encode(
+        dict(
+            version=_RECEIPT_VERSION,
+            txid=ticket.txid,
+            boot_id=ticket.boot_id,
+            deadline=ticket.deadline,
+            outcome=outcome,
+        )
+    )
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC
+    with os.fdopen(os.open(temp, flags, 0o600, dir_fd=fd), "wb") as handle:
+        # Take the lock before linking, and keep it until marker removal is complete.
+        fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+        os.fchmod(handle.fileno(), 0o600)
+        handle.write(raw)
+        handle.flush()
+        os.fsync(handle.fileno())
+        _require_exact_marker(fd, pending)
+        os.link(temp, name, src_dir_fd=fd, dst_dir_fd=fd, follow_symlinks=False)
+        _commit_receipt(fd, pending, ticket, handle)
+
+
+def _finish(runner: Runner, pending: Pending, *, confirm: bool) -> None:
+    if runner.dry_run or not mutations_allowed() or os.geteuid() != _ROOT_UID:
+        raise WatchdogError("finishing SSH rollback requires a live root run")
+    with _state_dir() as fd:
+        phase = "awaiting-confirm" if confirm else "failed"
+        if fd is None or pending.phase != phase or _read(fd) != pending:
+            raise WatchdogError("no exact matching SSH rollback marker")
+        if confirm and time.monotonic() >= pending.deadline:
+            raise WatchdogError("SSH watchdog deadline reached; rollback is required")
+        ticket = WaitTicket(pending.id, _boot_id(), pending.deadline)
+        _require_no_receipt(fd, ticket.txid)
+
+        if confirm:
+            # A stopped timer must never leave an awaiting-confirm journal, even on SIGKILL.
+            pending = Pending(pending.id, pending.deadline, "failed", pending.data)
+            _store(fd, pending)
+            _require_exact_marker(fd, pending)
+            if time.monotonic() >= pending.deadline:
+                raise WatchdogError("SSH watchdog deadline reached; rollback is required")
+        timer = f"{_unit(pending)}.timer"
+        # An elapsed timer may already have been collected when recovery runs.
+        if confirm or not _timer_inactive(runner, timer):
+            _invoke(
+                runner,
+                ["/usr/bin/systemctl", "--system", "stop", timer],
+                "stop SSH rollback timer",
+                retry_timeout=not confirm,
+            )
+            if not _timer_inactive(runner, timer):
+                raise WatchdogError("SSH rollback timer is not verified inactive")
+        if confirm and time.monotonic() >= pending.deadline:
+            raise WatchdogError("SSH watchdog deadline reached during disarm; recovery required")
+        _publish_outcome(fd, pending, ticket, "confirmed" if confirm else "rolled_back")
+
+
+def finish_confirm(runner: Runner, pending: Pending) -> None:
+    """Disarm the exact live marker and persist confirmation under the caller's lock."""
+    _finish(runner, pending, confirm=True)
+
+
+def finish_rollback(runner: Runner, pending: Pending) -> None:
+    """Finalize only after the caller has verified restoration under the lock."""
+    _finish(runner, pending, confirm=False)
+
+
+def finish_recorded_outcome(runner: Runner, pending: Pending) -> str | None:
+    """Under the SSH lock, resume cleanup of a published receipt before any restoration."""
+    if runner.dry_run or not mutations_allowed() or os.geteuid() != _ROOT_UID:
+        raise WatchdogError("finishing an SSH watchdog outcome requires a live root run")
+    with _state_dir() as fd:
+        if fd is None:
+            raise WatchdogError("no exact matching SSH rollback marker")
+        _require_exact_marker(fd, pending)
+        if pending.phase != "failed":
+            return None
+        ticket = WaitTicket(pending.id, _boot_id(), pending.deadline)
+        with _open_receipt(fd, ticket, recover=True) as recorded:
+            if recorded is None:
+                return None
+            handle, outcome = recorded
+            if not _timer_inactive(runner, f"{_unit(pending)}.timer"):
+                raise WatchdogError("cannot clean up SSH watchdog: timer not verified inactive")
+            _commit_receipt(fd, pending, ticket, handle)
+            return outcome
+
+
+def _matching_marker(fd: int, ticket: WaitTicket) -> Pending | None:
+    marker = _read(fd)
+    if marker is None or marker.id != ticket.txid:
+        return None
+    if marker.deadline != ticket.deadline:
+        raise WatchdogError("SSH watchdog marker deadline changed")
+    return marker
+
+
+def _observe_outcome(ticket: WaitTicket) -> tuple[str | None, bool]:
+    if _boot_id() != ticket.boot_id:
+        raise WatchdogError("SSH watchdog boot ID changed")
+    with _state_dir() as fd:
+        if fd is None:
+            return None, False
+        marker = _matching_marker(fd, ticket)
+        if marker is not None:
+            _require_state_dir(fd)
+            return None, marker.phase == "failed"
+        with _open_receipt(fd, ticket) as recorded:
+            # A marker may have been restored after a failed removal sync.
+            marker = _matching_marker(fd, ticket)
+            _require_state_dir(fd)
+            if marker is not None:
+                return None, marker.phase == "failed"
+            return None if recorded is None else recorded[1], False
+
+
+def wait_for_outcome(
+    ticket: WaitTicket,
+    *,
+    clock: Callable[[], float] | None = None,
+    sleep: Callable[[float], None] | None = None,
+) -> StepResult:
+    """Observe this boot's receipt without acquiring the SSH drop-in lock or writing."""
+    if clock is None:
+        clock = time.monotonic
+    if sleep is None:
+        sleep = time.sleep
+    step = "wait for SSH watchdog"
+    end = min(ticket.deadline, clock() + _WINDOW + _TIMEOUT) + _OUTCOME_GRACE
+    while True:
+        try:
+            outcome, failed = _observe_outcome(ticket)
+        except WatchdogError as exc:
+            if not isinstance(exc.__cause__, OSError) or exc.__cause__.errno != errno.EAGAIN:
+                return StepResult(step, Status.FAIL, f"{ticket.txid}: outcome unverified: {exc}")
+            outcome, failed = None, False
+        if outcome == "confirmed":
+            return StepResult(step, Status.OK, f"confirmed {ticket.txid}")
+        if outcome == "rolled_back":
+            return StepResult(
+                step, Status.FAIL, f"{ticket.txid}: rolled back; restoration verified"
+            )
+        remaining = end - clock()
+        if remaining <= 0:
+            if failed:
+                return StepResult(
+                    step,
+                    Status.FAIL,
+                    f"{ticket.txid}: watchdog failed; recovery required "
+                    f"(check the watchdog journal and run `lhm ssh-recover {ticket.txid}` "
+                    "from the local console once blockers are resolved)",
+                )
+            return StepResult(step, Status.FAIL, f"{ticket.txid}: watchdog outcome unverified")
+        sleep(min(_OUTCOME_POLL, remaining))
 
 
 def main(op: str, txid: str) -> int:

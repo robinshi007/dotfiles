@@ -1,0 +1,246 @@
+--- a/appsec/appsec.go
++++ b/appsec/appsec.go
+@@ -37 +37 @@
+-	httpcaddyfile.RegisterHandlerDirective("appsec", parseCaddyfileHandlerDirective)
++	httpcaddyfile.RegisterHandlerDirective("lhm_appsec_strict", parseCaddyfileHandlerDirective)
+@@ -50 +50 @@
+-		ID:  "http.handlers.appsec",
++		ID:  "http.handlers.lhm_appsec_strict",
+@@ -102,24 +102,7 @@
+-		a := &core.AppSecError{}
+-		if !errors.As(err, &a) {
+-			return err
+-		}
+-
+-		switch a.Action {
+-		case "allow":
+-			// nothing to do
+-			h.crowdsec.IncrementBlockedRequests(server, module, "bypass", ip.Is6()) // TODO: properly set the action that was performed
+-		case "log":
+-			h.logger.Info("appsec rule triggered", zap.String("ip", ip.String()), zap.String("action", a.Action))
+-			h.crowdsec.IncrementBlockedRequests(server, module, "log", ip.Is6()) // TODO: properly set the action that was performed
+-		default:
+-			// AppSec blocks have no CrowdSec decision behind them, so the module
+-			// doubles as the origin, matching how they're counted in the metrics.
+-			httputils.SetBlockVars(ctx, module, a.Action, module, a.Duration)
+-
+-			if err := httputils.WriteResponse(w, h.logger, a.Action, ip.String(), a.Duration, a.StatusCode, h.crowdsec.EnableCaddyError); err != nil {
+-				h.crowdsec.IncrementBlockedRequests(server, module, a.Action, ip.Is6()) // TODO: properly set the action that was performed
+-				return err
+-			}
+-
+-			h.crowdsec.IncrementBlockedRequests(server, module, a.Action, ip.Is6()) // TODO: properly set the action that was performed
+-			return nil
++		var denial *core.AppSecError
++		if errors.As(err, &denial) {
++			httputils.SetBlockVars(ctx, module, denial.Action, module, denial.Duration)
++			h.crowdsec.IncrementBlockedRequests(server, module, denial.Action, ip.Is6())
++			w.WriteHeader(http.StatusForbidden)
++		} else {
++			w.WriteHeader(http.StatusServiceUnavailable)
+@@ -126,0 +110,5 @@
++		return nil
++	}
++	if ctx.Err() != nil {
++		w.WriteHeader(http.StatusServiceUnavailable)
++		return nil
+--- a/internal/core/appsec.go
++++ b/internal/core/appsec.go
+@@ -4 +3,0 @@
+-	"bytes"
+@@ -6 +4,0 @@
+-	"encoding/json"
+@@ -9,2 +6,0 @@
+-	"io"
+-	"net"
+@@ -17,0 +14 @@
++	"github.com/hslatman/caddy-crowdsec-bouncer/internal/lhmappsecstrict"
+@@ -20,0 +18,2 @@
++var errStrictAppSec = errors.New("no validated AppSec decision")
++
+@@ -24 +22,0 @@
+-	maxBodySize     int
+@@ -31 +29 @@
+-func newAppSec(apiURL, apiKey string, maxBodySize int, timeout time.Duration, failOpen bool, logger *zap.Logger, metricsProvider *metrics.Provider) *appsec {
++func newAppSec(apiURL, apiKey string, _ int, timeout time.Duration, failOpen bool, logger *zap.Logger, metricsProvider *metrics.Provider) *appsec {
+@@ -33,20 +31,5 @@
+-		apiURL:      apiURL,
+-		apiKey:      apiKey,
+-		maxBodySize: maxBodySize,
+-		failOpen:    failOpen,
+-		logger:      logger,
+-		client: &http.Client{
+-			Timeout: timeout,
+-			Transport: &http.Transport{
+-				Proxy: http.ProxyFromEnvironment,
+-				DialContext: (&net.Dialer{
+-					Timeout:   timeout,
+-					KeepAlive: 30 * time.Second,
+-				}).DialContext,
+-				ForceAttemptHTTP2:     true,
+-				MaxIdleConns:          100,
+-				IdleConnTimeout:       60 * time.Second,
+-				TLSHandshakeTimeout:   timeout,
+-				ExpectContinueTimeout: 1 * time.Second,
+-			},
+-		},
++		apiURL:          apiURL,
++		apiKey:          apiKey,
++		failOpen:        failOpen,
++		logger:          logger,
++		client:          strict.Client(timeout),
+@@ -57,5 +39,0 @@
+-type appsecResponse struct {
+-	Action     string `json:"action"`
+-	StatusCode int    `json:"http_status"`
+-}
+-
+@@ -80,2 +58,6 @@
+-	if a.apiURL == "" {
+-		return nil // AppSec component not enabled; skip check
++	// This trial never forwards requests the bouncer might only partially inspect.
++	// Caddy wraps even http.NoBody, so use net/http's HTTP/1 framing metadata.
++	if !strict.LocalEndpoint(a.apiURL) || a.failOpen || a.apiKey == "" ||
++		r.ProtoMajor != 1 || r.Method != http.MethodGet ||
++		r.ContentLength != 0 || len(r.TransferEncoding) != 0 || !strict.DirectHeadersOK(r.Header) {
++		return errStrictAppSec
+@@ -85,2 +67,2 @@
+-	if !ok {
+-		return errors.New("could not retrieve netip.Addr from context")
++	if !ok || !originalIP.IsValid() {
++		return errStrictAppSec
+@@ -89,27 +71 @@
+-	var method = http.MethodGet
+-	var body io.ReadCloser = http.NoBody
+-	var contentLength = 0
+-	switch {
+-	case isBodyUnreadable(r):
+-		a.logger.Warn("dropping request body from AppSec check as it can't be buffered")
+-	case r.Body != nil && r.Body != http.NoBody && r.ContentLength != 0:
+-		// a non-positive maxBodySize means no limit; only cap the read when set
+-		bodyReader := io.Reader(r.Body)
+-		if a.maxBodySize > 0 {
+-			bodyReader = io.LimitReader(r.Body, int64(a.maxBodySize))
+-		}
+-
+-		data, err := io.ReadAll(bodyReader)
+-		if err != nil {
+-			return err
+-		}
+-
+-		method = http.MethodPost
+-		body = io.NopCloser(bytes.NewReader(data))
+-		contentLength = len(data)
+-
+-		// reset the original request body: buffered prefix + unread remainder
+-		r.Body = io.NopCloser(io.MultiReader(bytes.NewReader(data), r.Body))
+-	}
+-
+-	req, err := http.NewRequestWithContext(ctx, method, a.apiURL, body)
++	req, err := http.NewRequestWithContext(ctx, http.MethodGet, a.apiURL, nil)
+@@ -117 +73 @@
+-		return err
++		return errStrictAppSec
+@@ -131,0 +88,4 @@
++		if strings.HasPrefix(strings.ToLower(key), "x-crowdsec-appsec-") {
++			delete(r.Header, key)
++			continue
++		}
+@@ -143 +103 @@
+-	req.Header.Set("X-Crowdsec-Appsec-Uri", r.URL.String())
++	req.Header.Set("X-Crowdsec-Appsec-Uri", r.URL.RequestURI())
+@@ -147,0 +108 @@
++	req.Header.Set("X-Crowdsec-Appsec-Http-Version", fmt.Sprintf("%d%d", r.ProtoMajor, r.ProtoMinor))
+@@ -150,8 +110,0 @@
+-	// explicitly setting the content length results in CrowdSec (1.6.4) properly
+-	// accepting the request body. Without this the Content-Length header won't be
+-	// set to the correct value, resulting in CrowdSec skipping its evaluation. The
+-	// PR at https://github.com/crowdsecurity/crowdsec/pull/3342 makes it work, but
+-	// that's not merged yet, and will thus require the release of CrowdSec that
+-	// includes the patch.
+-	req.ContentLength = int64(contentLength)
+-
+@@ -159,34 +112,2 @@
+-	resp, err := a.client.Do(req)
+-	if err != nil {
+-		// A canceled request context means the downstream client went away
+-		// before the AppSec check completed. This is not considered an error.
+-		if errors.Is(err, context.Canceled) {
+-			return nil
+-		}
+-
+-		a.metricsProvider.IncrementTotalAppSecErrors()
+-		a.logger.Error("appsec component unavailable", zap.Error(err), zap.String("appsec_url", a.apiURL))
+-		return a.failOpenOrErr(err)
+-	}
+-	defer func() { _, _ = io.Copy(io.Discard, resp.Body); _ = resp.Body.Close() }()
+-
+-	switch resp.StatusCode {
+-	case 200:
+-		return nil
+-	case 401:
+-		a.logger.Error("appsec component not authenticated", zap.String("code", resp.Status), zap.String("appsec_url", a.apiURL))
+-		return a.failOpenOrErr(fmt.Errorf("appsec component not authenticated: %s", resp.Status))
+-	case 403:
+-		responseBody, err := io.ReadAll(resp.Body)
+-		if err != nil {
+-			return err
+-		}
+-
+-		var r appsecResponse
+-		if err := json.Unmarshal(responseBody, &r); err != nil {
+-			return err
+-		}
+-
+-		return &AppSecError{Err: errors.New("appsec rule triggered"), Action: r.Action, Duration: "", StatusCode: r.StatusCode}
+-	case 404:
+-		a.logger.Error("appsec component endpoint not found", zap.String("code", resp.Status), zap.String("appsec_url", a.apiURL))
++	switch strict.Status(a.client, req) {
++	case http.StatusOK:
+@@ -194,3 +115,2 @@
+-	case 500:
+-		a.logger.Error("appsec component internal error", zap.String("code", resp.Status), zap.String("appsec_url", a.apiURL))
+-		return a.failOpenOrErr(fmt.Errorf("appsec component internal error: %s", resp.Status))
++	case http.StatusForbidden:
++		return &AppSecError{Err: errors.New("appsec rule triggered"), Action: "ban", StatusCode: http.StatusForbidden}
+@@ -198,21 +118,2 @@
+-		a.logger.Error("appsec component returned unsupported status", zap.String("code", resp.Status), zap.String("appsec_url", a.apiURL))
+-		return nil
+-	}
+-}
+-
+-// isBodyUnreadable reports whether the request body cannot be buffered before
+-// forwarding it to the Appsec component. An HTTP/2 or HTTP/3 request without a
+-// Content-Length (typically a bidirectional gRPC stream) keeps its body open
+-// for the whole life of the stream and never reaches EOF, so reading it with
+-// io.ReadAll would block until the request times out and is wrongly turned into
+-// a 403. This mirrors the reference lua-cs-bouncer behavior, which refuses to
+-// read the body of an HTTP/2+ request that has no Content-Length.
+-//
+-// This function was taken from https://github.com/maxlerebourg/crowdsec-bouncer-traefik-plugin/blob/main/bouncer.go#L735
+-func isBodyUnreadable(httpReq *http.Request) bool {
+-	return httpReq.Body != nil && httpReq.Body != http.NoBody && httpReq.ProtoMajor >= 2 && httpReq.ContentLength < 0
+-}
+-
+-func (a *appsec) failOpenOrErr(err error) error {
+-	if a.failOpen {
+-		return nil
++		a.metricsProvider.IncrementTotalAppSecErrors()
++		return errStrictAppSec
+@@ -220,2 +120,0 @@
+-
+-	return err
+--- a/crowdsec/crowdsec.go
++++ b/crowdsec/crowdsec.go
+@@ -195 +195 @@
+-	appSecHandlerName = "http.handlers.appsec"
++	appSecHandlerName = "http.handlers.lhm_appsec_strict"
+--- a/go.mod
++++ b/go.mod
+@@ -146,0 +147 @@
++	github.com/pires/go-proxyproto v0.15.0 // indirect
+--- a/go.sum
++++ b/go.sum
+@@ -379,0 +380,2 @@
++github.com/pires/go-proxyproto v0.15.0 h1:dTshmNbFm/D+0+sbrxUuddPOZ5Y0B7c5NhtsBkm6LqI=
++github.com/pires/go-proxyproto v0.15.0/go.mod h1:OXsCrKwrK2tXS9YrI5tkHx5xaQlO8FH3lFW76orFh24=

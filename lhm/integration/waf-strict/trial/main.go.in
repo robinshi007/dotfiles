@@ -1,0 +1,14 @@
+package main
+
+import (
+	_ "time/tzdata"
+
+	caddycmd "github.com/caddyserver/caddy/v2/cmd"
+	_ "github.com/caddyserver/caddy/v2/modules/caddyhttp/reverseproxy"
+	_ "github.com/caddyserver/caddy/v2/modules/filestorage"
+	_ "github.com/hslatman/caddy-crowdsec-bouncer/appsec"
+)
+
+func main() {
+	caddycmd.Main()
+}

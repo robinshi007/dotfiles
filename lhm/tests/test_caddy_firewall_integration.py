@@ -257,15 +257,21 @@ def test_apply_firewall_uses_live_managed_caddy(
     monkeypatch.setattr(ssh, "SSHD_DROPIN", ssh_config / "99-lhm.conf")
     watchdog_state = tmp_path / "lhm-ssh-rollback"
     watchdog_state.mkdir(mode=0o700)
+    python_root = tmp_path / "watchdog-python"
     monkeypatch.setattr(ssh_watchdog, "_STATE_DIR", watchdog_state)
+    monkeypatch.setattr(ssh_watchdog, "_PYTHON_ROOT", python_root)
+    monkeypatch.setattr(ssh_watchdog, "_PYTHON", python_root / "bin/python3.15")
+    monkeypatch.setattr(ssh_watchdog, "_PACKAGE", tmp_path / "watchdog-src")
+    monkeypatch.setattr(ssh_watchdog, "_BOOT_ID_PATH", tmp_path / "boot_id")
     monkeypatch.setattr(ssh_watchdog, "_ROOT_UID", os.geteuid())
+    trusted = ssh_watchdog._trusted
 
-    def trust_watchdog_parent(path: Path, *, directory: bool) -> None:
-        # pytest's ancestors do not have the ownership and permissions of /run.
-        assert path == tmp_path and directory
-        ssh_watchdog._trusted(path.lstat(), path, directory=directory)
+    def trust_tmp_ancestors(info: os.stat_result, path: Path, *, directory: bool) -> None:
+        # Keep permission checks in the private tree and fd-based traversal everywhere.
+        if not (directory and path in tmp_path.parents):
+            trusted(info, path, directory=directory)
 
-    monkeypatch.setattr(ssh_watchdog, "_trusted_path", trust_watchdog_parent)
+    monkeypatch.setattr(ssh_watchdog, "_trusted", trust_tmp_ancestors)
     monkeypatch.setenv(BYPASS_ENV, "1")
     monkeypatch.setattr(cli, "is_root", lambda: True)
     host = Host(ipv6=ipv6, vendor_unit=vendor_unit)

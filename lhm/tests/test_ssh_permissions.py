@@ -5,12 +5,14 @@ import pwd
 import select
 import stat
 import subprocess
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 
 import pytest
 
 from lhm.core.files import locked_target
-from lhm.core.report import Status
+from lhm.core.report import Status, StepResult
 from lhm.core.runner import Runner
 from lhm.core.userkeys import Account
 from lhm.modules import ssh, ssh_permissions, ssh_watchdog
@@ -52,6 +54,21 @@ class Watchdog:
         assert self.pending == pending
         self.pending = None
 
+    def finish_confirm(self, runner: Runner, pending: ssh_watchdog.Pending) -> None:
+        assert pending.phase == "awaiting-confirm" and self.now < pending.deadline
+        self.clear(runner, pending)
+
+    def finish_rollback(self, runner: Runner, pending: ssh_watchdog.Pending) -> None:
+        assert pending.phase == "failed"
+        self.clear(runner, pending)
+
+    def finish_recorded_outcome(self, _runner: Runner, pending: ssh_watchdog.Pending) -> None:
+        assert pending == self.pending and pending.phase == "failed"
+
+    def wait_for_outcome(self, _ticket: ssh_watchdog.WaitTicket) -> StepResult:
+        assert self.pending is not None and self.pending.phase == "awaiting-confirm"
+        return StepResult("SSH watchdog", Status.OK, "simulated confirmation")
+
 
 def mode(path: Path) -> int:
     return stat.S_IMODE(path.stat().st_mode)
@@ -90,7 +107,16 @@ def account(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Account:
 @pytest.fixture(autouse=True)
 def watchdog(monkeypatch: pytest.MonkeyPatch) -> Watchdog:
     fake = Watchdog()
-    for name in ("current", "arm", "update", "clear"):
+    for name in (
+        "current",
+        "arm",
+        "update",
+        "clear",
+        "finish_confirm",
+        "finish_rollback",
+        "finish_recorded_outcome",
+        "wait_for_outcome",
+    ):
         monkeypatch.setattr(ssh_watchdog, name, getattr(fake, name))
     monkeypatch.setattr(ssh, "monotonic", lambda: fake.now)
     monkeypatch.setattr(ssh.ssh_session, "freshness_cutoff", lambda: (fake.boot_id, 1000))
@@ -140,15 +166,51 @@ def test_modes_only_uses_sudo_nss_home_with_one_confirmation(
     runner: Runner,
     monkeypatch: pytest.MonkeyPatch,
     watchdog: Watchdog,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
     plans: list[list[str]] = []
+    transports: list[tuple[str, int, Account]] = []
+    inspect = ssh_permissions.inspect
+    open_inspections = 0
+
+    @contextmanager
+    def track_inspect(account: Account) -> Iterator[ssh_permissions.Plan]:
+        nonlocal open_inspections
+        with inspect(account) as plan:
+            open_inspections += 1
+            try:
+                yield plan
+            finally:
+                open_inspections -= 1
 
     def confirm(plan: list[str], *, allow_bypass: bool) -> bool:
         assert not allow_bypass
         plans.append(plan)
         return True
 
+    def fresh(boot: str, tick: int, *, account: Account) -> None:
+        transports.append((boot, tick, account))
+
+    def wait(ticket: ssh_watchdog.WaitTicket) -> StepResult:
+        assert open_inspections == 0
+        pending = watchdog.pending
+        assert pending is not None and pending.phase == "awaiting-confirm"
+        assert ticket == ssh_watchdog.ticket_for(pending)
+        assert pending.data["action"] == "none"
+        assert pending.data["write_attempted"] is False
+        hint = capsys.readouterr().err
+        assert "\nssh -tt -o ControlPath=none " in hint
+        assert "operator@HOST 'sudo --preserve-env=SSH_CONNECTION " in hint
+        assert f"/opt/lhm/bin/lhm ssh-confirm {pending.id}'" in hint
+        assert ssh.confirm_watchdog(runner, pending.id)[0].status is Status.FAIL  # No connection.
+        monkeypatch.setenv("SSH_CONNECTION", "127.0.0.1 43210 127.0.0.1 22345")
+        assert ssh.confirm_watchdog(runner, pending.id)[-1].status is Status.CHANGED
+        return StepResult("SSH watchdog", Status.OK, "confirmed")
+
     monkeypatch.setattr(ssh, "confirm_once", confirm)
+    monkeypatch.setattr(ssh_permissions, "inspect", track_inspect)
+    monkeypatch.setattr(ssh_watchdog, "wait_for_outcome", wait)
+    monkeypatch.setattr(ssh.ssh_session, "require_fresh_ssh", fresh)
     keys = account.home / ".ssh" / "authorized_keys"
     inode = keys.stat().st_ino
     result = ssh.apply_hardening(runner)
@@ -156,28 +218,16 @@ def test_modes_only_uses_sudo_nss_home_with_one_confirmation(
         Status.CHANGED,
         Status.CHANGED,
         Status.SKIPPED,
-        Status.CHANGED,
+        Status.OK,
         Status.OK,
     ]
     assert len(plans) == 1
     assert any(str(account.home) in line and "NSS home" in line for line in plans[0])
     assert any("console" in line and "without SSH" in line for line in plans[0])
+    assert any("apply waits for confirmation" in line for line in plans[0])
     assert (mode(keys.parent), mode(keys)) == (0o700, 0o600)
     assert keys.stat().st_ino == inode and keys.read_text() == KEY
-    assert watchdog.pending is not None and watchdog.pending.phase == "awaiting-confirm"
-    assert watchdog.pending.data["action"] == "none"
-    assert watchdog.pending.data["write_attempted"] is False
     assert not any(item.cmd[1:2] == ["reload"] for item in runner.history)
-    txid = watchdog.pending.id
-    assert ssh.confirm_watchdog(runner, txid)[0].status is Status.FAIL  # No SSH connection.
-    monkeypatch.setenv("SSH_CONNECTION", "127.0.0.1 43210 127.0.0.1 22345")
-    transports: list[tuple[str, int, Account]] = []
-
-    def fresh(boot: str, tick: int, *, account: Account) -> None:
-        transports.append((boot, tick, account))
-
-    monkeypatch.setattr(ssh.ssh_session, "require_fresh_ssh", fresh)
-    assert ssh.confirm_watchdog(runner, txid)[-1].status is Status.CHANGED
     assert transports == [(watchdog.boot_id, 1000, account)]
     assert watchdog.pending is None
     assert ssh.apply_hardening(runner)[0].status is Status.SKIPPED

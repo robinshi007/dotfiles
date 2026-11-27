@@ -1,0 +1,241 @@
+package main
+
+import (
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/caddyserver/caddy/v2"
+	"github.com/caddyserver/caddy/v2/caddyconfig"
+)
+
+func TestCaddyStrictRoute(t *testing.T) {
+	// This marker is not a credential. No LAPI is needed: this trial tests
+	// only AppSec, with streaming disabled and no IP-decision handler.
+	const marker = "synthetic-test-marker"
+	t.Setenv("LHM_TRIAL_APPSEC_KEY", marker)
+	var forwarded, inspected, followed atomic.Int32
+	lapi := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		t.Error("AppSec-only trial contacted LAPI")
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	defer lapi.Close()
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		forwarded.Add(1)
+		if r.URL.RequestURI() != "/p%2Fq?x=%26" {
+			t.Error("origin did not receive the inspected URI")
+		}
+		for key := range r.Header {
+			if strings.HasPrefix(strings.ToLower(key), "x-crowdsec-appsec-") {
+				t.Error("AppSec metadata leaked to the origin")
+			}
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer backend.Close()
+	redirect := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		followed.Add(1)
+		_, _ = io.WriteString(w, `{"action":"allow"}`)
+	}))
+	defer redirect.Close()
+	appsec := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		inspected.Add(1)
+		uri := r.Header.Get("X-Crowdsec-Appsec-Uri")
+		for name, want := range map[string]string{
+			"Ip":           "127.0.0.1",
+			"Host":         "127.0.0.1",
+			"Verb":         http.MethodGet,
+			"Api-Key":      marker,
+			"User-Agent":   "waf-strict-test",
+			"Http-Version": "11",
+		} {
+			got := r.Header.Values("X-Crowdsec-Appsec-" + name)
+			if len(got) != 1 || got[0] != want {
+				t.Errorf("incorrect AppSec %s metadata", name)
+			}
+		}
+		if r.URL.Path != "/" || r.Method != http.MethodGet || r.Header.Get("X-Lhm-Diagnostic") != "preserved" {
+			t.Error("incorrect AppSec inspection request")
+		}
+		switch uri {
+		case "/p%2Fq?x=%26":
+			// v1.8.1 writes JSON after its HTTP status without setting a
+			// Content-Type, so do not add one here either.
+			w.WriteHeader(http.StatusOK)
+			_, _ = io.WriteString(w, `{"action":"allow","http_status":200}`)
+		case "/deny":
+			w.Header().Set("X-Trial-Do-Not-Relay", marker)
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = io.WriteString(w, `{"action":"ban","http_status":403}`)
+		case "/not-found":
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = io.WriteString(w, `{"action":"allow"}`)
+		case "/unknown":
+			w.WriteHeader(http.StatusAccepted)
+			_, _ = io.WriteString(w, `{"action":"allow"}`)
+		case "/malformed":
+			_, _ = io.WriteString(w, `{"action":"allow"`)
+		case "/redirect":
+			http.Redirect(w, r, redirect.URL, http.StatusFound)
+		case "/timeout":
+			_, _ = io.WriteString(w, `{"action":"allow"}`)
+			w.(http.Flusher).Flush()
+			<-r.Context().Done()
+		default:
+			t.Error("AppSec got an unexpected URI")
+		}
+	}))
+	defer appsec.Close()
+
+	// Reserve a numeric loopback port; Caddy takes over after Close.
+	l, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	edge := l.Addr().String()
+	if err := l.Close(); err != nil {
+		t.Fatal(err)
+	}
+	config, err := os.ReadFile("Caddyfile")
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := strings.NewReplacer(
+		"admin off", fmt.Sprintf("admin off\n\tstorage file_system {\n\t\troot %q\n\t}", filepath.Join(t.TempDir(), "storage")),
+		"127.0.0.1:18880", edge,
+		"http://127.0.0.1:18081", lapi.URL,
+		"http://127.0.0.1:17422", appsec.URL,
+		"127.0.0.1:18882", strings.TrimPrefix(backend.URL, "http://"),
+		"appsec_timeout 2s", "appsec_timeout 500ms",
+	).Replace(string(config))
+	adapted, warnings, err := caddyconfig.GetAdapter("caddyfile").Adapt([]byte(text), nil)
+	if err != nil || len(warnings) != 0 {
+		t.Fatalf("Caddyfile adaptation: %v; warnings: %v", err, warnings)
+	}
+	if err := caddy.Load(adapted, true); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := caddy.Stop(); err != nil {
+			t.Error(err)
+		}
+	})
+	transport := &http.Transport{}
+	defer transport.CloseIdleConnections()
+	client := &http.Client{Transport: transport, Timeout: 3 * time.Second}
+	metadata := []struct {
+		name   string
+		header http.Header
+	}{
+		{"empty upgrade", http.Header{"Upgrade": {""}}},
+		{"upgrade after empty field", http.Header{"Upgrade": {"", "websocket"}}},
+		{"connection upgrade token", http.Header{"Connection": {"keep-alive", "close, UpGrAdE"}}},
+		{"HTTP2 settings", http.Header{"HTTP2-Settings": {""}}},
+		{"websocket metadata", http.Header{"Sec-WebSocket-Version": {"13"}}},
+		{"empty forwarded", http.Header{"Forwarded": {""}}},
+		{"real IP", http.Header{"X-Real-IP": {"127.0.0.1"}}},
+		{"forwarded identity", http.Header{"X-Forwarded-For": {"127.0.0.1"}}},
+		{"forwarded host", http.Header{"X-Forwarded-Host": {"example.test"}}},
+		{"proxy identity alias", http.Header{"True-Client-IP": {"127.0.0.1"}}},
+	}
+	for _, tc := range metadata {
+		t.Run(tc.name, func(t *testing.T) {
+			originBefore, appsecBefore := forwarded.Load(), inspected.Load()
+			req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, "http://"+edge+"/p%2Fq?x=%26", nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			req.Host = "127.0.0.1"
+			req.Header = tc.header.Clone()
+			req.Header.Set("User-Agent", "waf-strict-test")
+			req.Header.Set("X-Lhm-Diagnostic", "preserved")
+			resp, err := client.Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = resp.Body.Close() }()
+			if resp.StatusCode != http.StatusServiceUnavailable {
+				t.Errorf("status = %d, want 503", resp.StatusCode)
+			}
+			if appsecHits, originHits := inspected.Load()-appsecBefore, forwarded.Load()-originBefore; appsecHits != 0 || originHits != 0 {
+				t.Errorf("AppSec hits = %d, origin hits = %d; want zero for both", appsecHits, originHits)
+			}
+		})
+	}
+	tests := []struct {
+		path   string
+		method string
+		body   string
+		want   int
+	}{
+		{"/p%2Fq?x=%26", http.MethodGet, "", 204},
+		{"/deny", http.MethodGet, "", 403},
+		{"/not-found", http.MethodGet, "", 503},
+		{"/unknown", http.MethodGet, "", 503},
+		{"/malformed", http.MethodGet, "", 503},
+		{"/redirect", http.MethodGet, "", 503},
+		{"/timeout", http.MethodGet, "", 503},
+		{"/unchecked", http.MethodGet, "not inspected", 503},
+		{"/unchecked", http.MethodPost, "", 503},
+		{"/chunked", http.MethodGet, "not inspected", 503},
+		{"/upgrade", http.MethodGet, "", 503},
+		{"/offline", http.MethodGet, "", 503},
+	}
+	for _, tc := range tests {
+		t.Run(tc.method+" "+tc.path, func(t *testing.T) {
+			if tc.path == "/offline" {
+				appsec.Close()
+			}
+			before := forwarded.Load()
+			req, err := http.NewRequestWithContext(t.Context(), tc.method, "http://"+edge+tc.path, strings.NewReader(tc.body))
+			if err != nil {
+				t.Fatal(err)
+			}
+			req.Host = "127.0.0.1"
+			req.Header.Set("User-Agent", "waf-strict-test")
+			req.Header.Set("X-Lhm-Diagnostic", "preserved")
+			req.Header.Set("X-Crowdsec-Appsec-Api-Key", "forged-input")
+			switch tc.path {
+			case "/chunked":
+				req.ContentLength = -1
+				req.TransferEncoding = []string{"chunked"}
+			case "/upgrade":
+				req.Header.Set("Connection", "Upgrade")
+				req.Header.Set("Upgrade", "websocket")
+			}
+			resp, err := client.Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = resp.Body.Close() }()
+			data, err := io.ReadAll(resp.Body)
+			if err != nil || strings.Contains(string(data), marker) || resp.Header.Get("X-Trial-Do-Not-Relay") != "" {
+				t.Fatal("reply read failed or AppSec data leaked")
+			}
+			if resp.StatusCode != tc.want {
+				t.Errorf("status = %d, want %d", resp.StatusCode, tc.want)
+			}
+			wantForwarded := int32(0)
+			if tc.want == http.StatusNoContent {
+				wantForwarded = 1
+			}
+			if got := forwarded.Load() - before; got != wantForwarded {
+				t.Errorf("origin hits = %d, want %d", got, wantForwarded)
+			}
+		})
+	}
+	if got := inspected.Load(); got != 7 {
+		t.Errorf("AppSec hits = %d, want 7", got)
+	}
+	if followed.Load() != 0 {
+		t.Error("AppSec redirect was followed")
+	}
+}

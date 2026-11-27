@@ -1,0 +1,23 @@
+{
+	admin off
+	persist_config off
+	auto_https off
+	servers {
+		protocols h1
+	}
+	crowdsec {
+		disable_streaming
+		api_url http://127.0.0.1:18081/
+		api_key {env.LHM_TRIAL_APPSEC_KEY}
+		appsec_url http://127.0.0.1:17422/
+		appsec_timeout 2s
+	}
+}
+
+http://127.0.0.1:18880 {
+	bind 127.0.0.1
+	route {
+		lhm_appsec_strict
+		reverse_proxy 127.0.0.1:18882
+	}
+}

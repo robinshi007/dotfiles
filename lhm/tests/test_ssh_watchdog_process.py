@@ -13,6 +13,7 @@ from tempfile import TemporaryDirectory
 import pytest
 
 from lhm.core import colors
+from lhm.core.report import Status
 from lhm.core.runner import Runner
 from lhm.modules import ssh
 from lhm.modules import ssh_watchdog as watchdog
@@ -91,14 +92,25 @@ def _child(directory: Path) -> None:
             sys.stdin.buffer.read(1)  # Stay inside the lock until killed (or parent exits).
 
 
+@pytest.mark.parametrize("stop_rc", [0, 124], ids=["stop-ok", "stop-timeout"])
 def test_expiry_restores_dropin_after_lock_holder_is_sigkilled(
-    workdir: Path, monkeypatch: pytest.MonkeyPatch
+    workdir: Path, monkeypatch: pytest.MonkeyPatch, stop_rc: int
 ) -> None:
     target = _configure_paths(monkeypatch, workdir)
     target.write_bytes(ORIGINAL)
     target.chmod(0o600)
     marker = workdir / "state/pending.json"
-    stop = ["/usr/bin/systemctl", "--system", "stop", f"lhm-ssh-rollback-{TXID}.timer"]
+    timer = f"lhm-ssh-rollback-{TXID}.timer"
+    stop = ["/usr/bin/systemctl", "--system", "stop", timer]
+    show = [
+        "/usr/bin/systemctl",
+        "--system",
+        "show",
+        "--property=Id,LoadState,ActiveState,SubState",
+        "--",
+        timer,
+    ]
+    stopped = False
     reload = ["systemctl", "reload", "--job-mode=fail", "ssh.service"]
     replies = {
         ("systemctl", "show", "--property=Id", "--property=LoadState", "ssh.service"): (
@@ -113,10 +125,19 @@ def test_expiry_restores_dropin_after_lock_holder_is_sigkilled(
     }
 
     def execute(cmd: list[str], timeout: float) -> subprocess.CompletedProcess[str]:
-        if cmd == stop:
-            assert not marker.exists()
-            return subprocess.CompletedProcess(cmd, 0, "", "")
+        nonlocal stopped
         assert marker.exists() and target.read_bytes() == ORIGINAL
+        if cmd == stop:
+            stopped = True
+            return subprocess.CompletedProcess(cmd, stop_rc, "", "")
+        if cmd == show:
+            state = (
+                "ActiveState=inactive\nSubState=dead"
+                if stopped
+                else "ActiveState=active\nSubState=waiting"
+            )
+            report = f"Id={timer}\nLoadState=loaded\n{state}\n"
+            return subprocess.CompletedProcess(cmd, 0, report, "")
         assert tuple(cmd) in replies
         if cmd in (["sshd", "-t"], reload):
             assert ssh.PRIVSEP_DIR.is_dir()
@@ -165,14 +186,21 @@ def test_expiry_restores_dropin_after_lock_holder_is_sigkilled(
         assert ssh.expire_watchdog(TXID) == ssh._RETRY
     assert marker.exists() and target.read_bytes() == CANDIDATE.encode() and not runner.history
 
+    ticket = watchdog.WaitTicket(TXID, watchdog._boot_id(), pending.deadline)
+    if stop_rc == 124:
+        assert ssh.expire_watchdog(TXID) == 75
+        recovering = watchdog.current()
+        assert recovering is not None and recovering.phase == "failed"
+        assert target.read_bytes() == ORIGINAL
+        assert list(marker.parent.iterdir()) == [marker]
     assert ssh.expire_watchdog(TXID) == 0
     assert target.read_bytes() == ORIGINAL
     assert stat.S_IMODE(target.stat().st_mode) == 0o600
     assert watchdog.current() is None and not marker.exists()
-    assert [result.cmd for result in runner.history if result.cmd in (reload, stop)] == [
-        reload,
-        stop,
-    ]
+    outcome = watchdog.wait_for_outcome(ticket, sleep=lambda _: pytest.fail("missing receipt"))
+    assert outcome.status is Status.FAIL and "rolled back; restoration verified" in outcome.detail
+    expected = [reload, show, stop] + ([reload] if stop_rc == 124 else []) + [show]
+    assert [result.cmd for result in runner.history if result.cmd in expected] == expected
 
 
 if __name__ == "__main__":

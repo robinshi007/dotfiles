@@ -15,7 +15,9 @@ import pytest
 from lhm import cli
 from lhm.core import apt_security, apt_view
 from lhm.core.distro import DistroError
+from lhm.core.maintenance import MaintenancePolicy, PolicyError, parse_policy
 from lhm.core.report import Status
+from lhm.core.restart_policy import RestartReport
 from lhm.core.runner import Runner
 from lhm.modules import updates
 
@@ -32,6 +34,9 @@ POLICY = "o=Debian,l=Debian-Security,n=bookworm-security,site=security.debian.or
 DEBIAN_RELEASE = "Origin: Debian\nLabel: Debian-Security\nCodename: bookworm-security\n"
 INDEX_DATA = b"Package: contested\nVersion: 1.0\n\n"
 FIXTURES = Path(__file__).parent / "fixtures" / "apt"
+WINDOW = "Sun 03:00-04:00"
+OPEN = datetime(2026, 11, 29, 3, 0, tzinfo=UTC)
+CLOSED = OPEN + timedelta(hours=1)
 
 
 def signed_release(
@@ -60,6 +65,8 @@ class AptFixture:
         self.private_error = ""
         self.bootstrap_actions: str | None = None
         self.views: dict[Path, str] = {}
+        self.policy_file: MaintenancePolicy | None = None
+        self.timer_pending = False
         self.conf = root / "apt.conf.d" / "51-lhm"
         self.conf.parent.mkdir()
         self.parts = root / "sources.list.d"
@@ -84,6 +91,7 @@ class AptFixture:
         monkeypatch.setattr(apt_security, "OS_RELEASE", self.os_release)
         monkeypatch.setattr(apt_view, "RUN", root)
         monkeypatch.setattr(apt_view, "_assert_run", lambda: None)
+        monkeypatch.setattr(updates, "_assert_run", lambda: None)
 
         def require_keyring(apt: apt_security.AptSecurity) -> None:
             if not apt.release.keyring.is_file():
@@ -91,10 +99,45 @@ class AptFixture:
 
         monkeypatch.setattr(apt_security.AptSecurity, "require_keyring", require_keyring)
         monkeypatch.setattr(updates, "APT_CONF", self.conf)
+        monkeypatch.setattr(updates, "CONTROL_PATH", root / "apt-control")
+        monkeypatch.setattr(updates, "OUTCOME_PATH", root / "apt-outcome.json")
+        monkeypatch.setattr(updates, "_ROOT_UID", os.getuid())
+        monkeypatch.setattr(updates, "read_policy", lambda: self.policy_file)
+        monkeypatch.setattr(updates, "maintenance_timer_guarded", lambda: False)
+        monkeypatch.setattr(updates, "maintenance_timer_pending", lambda: self.timer_pending)
+        monkeypatch.setattr(updates, "_now", lambda: OPEN)
+
+        def write_policy(policy: MaintenancePolicy) -> str:
+            if self.policy_file == policy:
+                return "skipped"
+            assert self.policy_file is None
+            self.policy_file = policy
+            return "written"
+
+        monkeypatch.setattr(updates, "write_policy", write_policy)
         monkeypatch.setattr(updates, "confirm_once", lambda plan: True)
         monkeypatch.setattr(updates, "configure_timer", lambda runner: False)
         monkeypatch.setattr(updates, "preflight_timer", lambda runner: None)
         monkeypatch.setattr(updates, "verify_timer", lambda runner: None)
+        monkeypatch.setattr(updates, "verify_maintenance_timer", lambda runner, calendar: None)
+
+        def configure(runner: Runner, calendar: str, *, policy_present: bool) -> bool:
+            if not policy_present:
+                self.timer_pending = True
+            return False
+
+        monkeypatch.setattr(updates, "configure_maintenance_timer", configure)
+
+        def commit(runner: Runner, calendar: str) -> None:
+            assert self.policy_file is not None and self.policy_file.calendar == calendar
+            self.timer_pending = False
+
+        monkeypatch.setattr(updates, "complete_maintenance_timer", commit)
+
+        def durable(policy: MaintenancePolicy) -> None:
+            assert self.policy_file == policy
+
+        monkeypatch.setattr(updates, "ensure_policy_durable", durable)
         fake_exec.responses.extend(
             [
                 ("apt-get --version", 0, "apt 2.6.1 (amd64)\n", ""),
@@ -197,7 +240,7 @@ class AptFixture:
             )
         return "\n".join(targets)
 
-    def _execute(self, cmd: list[str], timeout: float) -> subprocess.CompletedProcess[str]:
+    def _execute(self, cmd: list[str], timeout: float | None) -> subprocess.CompletedProcess[str]:
         config = next(
             (arg.removeprefix("APT_CONFIG=") for arg in cmd if arg.startswith("APT_CONFIG=")), None
         )
@@ -265,6 +308,285 @@ def test_dry_run_plans_without_commands(apt: AptFixture) -> None:
     assert all(r.status is Status.PLANNED for r in results)
     assert any("isolated apt-get security upgrade" in r.name for r in results)
     assert not apt.conf.exists()
+
+
+def test_configure_only_commits_policy_and_timer_then_refuses_bypasses(
+    apt: AptFixture,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calendars = []
+
+    def bind(runner: Runner, calendar: str, *, policy_present: bool) -> bool:
+        calendars.append((policy_present, calendar))
+        if not policy_present:
+            apt.timer_pending = True
+        return False
+
+    monkeypatch.setattr(updates, "Runner", apt.runner)
+    monkeypatch.setattr(updates, "configure_maintenance_timer", bind)
+    module = updates.UpdatesModule()
+    options = {"maintenance_window": WINDOW, "timezone": "UTC"}
+    planned = module.apply(Runner(dry_run=True), **options)
+    assert [step.status for step in planned] == [Status.PLANNED]
+    assert apt.exec.calls == [] and apt.policy_file is None
+    assert [step.status for step in module.apply(apt.runner(), **options)] == [Status.CHANGED]
+    assert calendars == [(False, "Sun *-*-* 03:00:00 UTC")]
+    assert apt.policy_file is not None and not apt.timer_pending
+    assert [step.status for step in module.apply(apt.runner(), **options)] == [Status.OK]
+    assert calendars[-1] == (True, "Sun *-*-* 03:00:00 UTC")
+    call_count = len(apt.exec.calls)
+    assert apt.apply() == apt.apply(security_only=True) == {"updates": Status.FAIL}
+    conflict = module.apply(apt.runner(), maintenance_window="Mon 03:00-04:00", timezone="UTC")
+    assert conflict[0].status == Status.FAIL and "conflict" in conflict[0].detail
+    assert updates.automatic_main() == 1
+    assert len(apt.exec.calls) == call_count
+    assert not any({"update", "upgrade", "install"}.intersection(cmd) for cmd in apt.exec.calls)
+
+
+def test_configure_rejects_unsupported_automatic_restart_before_mutation(apt: AptFixture) -> None:
+    result = updates.UpdatesModule().apply(
+        apt.runner(), maintenance_window=WINDOW, timezone="UTC", restart_services=("foo.service",)
+    )
+    assert result[0].status is Status.FAIL
+    assert "report-only" in result[0].detail
+    assert not apt.exec.calls and apt.policy_file is None
+
+
+def test_setup_refuses_to_publish_without_pending_gate(
+    apt: AptFixture,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(updates, "configure_maintenance_timer", lambda *a, **kw: False)
+    result = updates.UpdatesModule().apply(apt.runner(), maintenance_window=WINDOW, timezone="UTC")
+    assert result[0].status is Status.FAIL
+    assert "pending timer marker" in result[0].detail
+    assert apt.policy_file is None
+
+
+def test_windowed_entry_refuses_missing_or_unknown_policy_and_busy_control(
+    apt: AptFixture,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(updates, "Runner", apt.runner)
+    assert updates.automatic_main(windowed=True) == 1
+    with updates.locked_target(updates.CONTROL_PATH):
+        assert updates.automatic_main(windowed=True) == 1
+        assert apt.apply() == {"updates": Status.FAIL}
+
+    def unreadable() -> MaintenancePolicy:
+        raise PolicyError("untrusted maintenance policy")
+
+    monkeypatch.setattr(updates, "read_policy", unreadable)
+    assert updates.automatic_main(windowed=True) == 1
+    assert updates.automatic_main() == 1
+    assert apt.apply() == {"updates": Status.FAIL}
+    state = updates.inspect(apt.runner(), probe_package=False)
+    assert state["maintenance_policy"] == {
+        "status": "unknown",
+        "error": "untrusted maintenance policy",
+    }
+    assert not apt.exec.calls
+
+
+@pytest.mark.parametrize("crash_on", ["write_policy", "complete_maintenance_timer"])
+def test_pending_timer_survives_crash_and_blocks_all_entrypoints(
+    apt: AptFixture,
+    monkeypatch: pytest.MonkeyPatch,
+    crash_on: str,
+) -> None:
+    options = {"maintenance_window": WINDOW, "timezone": "UTC"}
+    module = updates.UpdatesModule()
+
+    def crash(*args: object) -> str:
+        assert apt.timer_pending
+        raise KeyboardInterrupt
+
+    def bind(runner: Runner, calendar: str, *, policy_present: bool) -> bool:
+        apt.timer_pending = True
+        return True
+
+    monkeypatch.setattr(updates, "configure_maintenance_timer", bind)
+    monkeypatch.setattr(updates, "Runner", apt.runner)
+    with monkeypatch.context() as patch:
+        patch.setattr(updates, crash_on, crash)
+        with pytest.raises(KeyboardInterrupt):
+            module.apply(apt.runner(), **options)
+
+    assert (apt.policy_file is not None) == (crash_on == "complete_maintenance_timer")
+    assert apt.apply() == apt.apply(security_only=True) == {"updates": Status.FAIL}
+    assert updates.automatic_main() == updates.automatic_main(windowed=True) == 1
+    state = updates.inspect(apt.runner())
+    assert state["apt_conf_current"] is None
+    assert state["maintenance_policy"] == {
+        "status": "unknown",
+        "error": updates.PENDING_MAINTENANCE,
+    }
+    assert not any({"update", "upgrade", "install"}.intersection(cmd) for cmd in apt.exec.calls)
+
+    assert module.apply(apt.runner(), **options)[0].status is Status.CHANGED
+    assert not apt.timer_pending
+    monkeypatch.setattr(updates, "_now", lambda: CLOSED)
+    assert apt.apply(security_only=True) == {"updates": Status.SKIPPED}
+    assert not any({"update", "upgrade", "install"}.intersection(cmd) for cmd in apt.exec.calls)
+
+
+@pytest.mark.parametrize("startup_clock", [OPEN - timedelta(seconds=1), CLOSED])
+def test_windowed_entry_outside_window_is_read_only_except_outcome(
+    apt: AptFixture,
+    monkeypatch: pytest.MonkeyPatch,
+    startup_clock: datetime,
+) -> None:
+    monkeypatch.setattr(updates, "Runner", apt.runner)
+    monkeypatch.setattr(updates, "_now", lambda: startup_clock)
+    apt.policy_file = parse_policy(WINDOW, "UTC")
+    assert updates.automatic_main(windowed=True) == 0
+    assert not apt.exec.calls
+    assert updates.inspect(apt.runner(), probe_package=False)["last_outcome"] == {
+        "status": "window-closed",
+        "finished_at": startup_clock.isoformat(),
+    }
+
+
+def _simulate_admission(
+    cmd: list[str],
+    hook_name: str,
+    now: datetime,
+    *,
+    locked: bool = True,
+    version: int = 2,
+) -> subprocess.CompletedProcess[str]:
+    config = next(arg.removeprefix("APT_CONFIG=") for arg in cmd if arg.startswith("APT_CONFIG="))
+    path = Path(config)
+    hook = path.parent / hook_name
+    effective = path.read_text(encoding="utf-8")
+    sources = (path.parent / "lhm.sources").read_text(encoding="utf-8")
+    assert "Suites: bookworm-security\n" in sources
+    assert ("Suites: bookworm\n" in sources) == (hook_name == "missing-only.py")
+    hook_command = f"/usr/bin/python3 -I {hook}"
+    assert f'DPkg::Pre-Install-Pkgs:: "{hook_command}";' in effective
+    assert 'DPkg::Tools::Options::/usr/bin/python3::Version "2";' in effective
+    assert stat.S_IMODE(hook.stat().st_mode) == 0o600
+    assert f'DPkg::Lock::Timeout "{apt_view.DPKG_LOCK_TIMEOUT}";' in effective
+    assert "NEEDRESTART_SUSPEND=1" in cmd
+    script = hook.read_text(encoding="utf-8").replace(apt_view.DPKG_AUDIT, "import sys\n")
+    script = script.replace("from time import time", f"def time(): return {now.timestamp()!r}")
+    hook.write_text(script, encoding="utf-8")
+    payload = "VERSION 2\n\nneedrestart - < 1.0 /tmp/needrestart.deb\n"
+    return subprocess.run(
+        ["/bin/sh", "-c", hook_command],
+        env={"DPKG_FRONTEND_LOCKED": "true"} if locked else {},
+        input=payload if version == 2 else "/tmp/needrestart.deb\n",
+        capture_output=True,
+        text=True,
+        timeout=5,
+    )
+
+
+@pytest.mark.parametrize(
+    ("locked", "version", "gate_clock", "status"),
+    [
+        (False, 2, CLOSED, "failed"),
+        (True, 2, CLOSED, "window-closed"),
+        (True, 1, OPEN, "failed"),
+    ],
+)
+def test_windowed_apt_checks_admission_after_lock_wait(
+    apt: AptFixture,
+    monkeypatch: pytest.MonkeyPatch,
+    locked: bool,
+    version: int,
+    gate_clock: datetime,
+    status: str,
+) -> None:
+    apt.policy_file = parse_policy(WINDOW, "UTC")
+    mutating_calls = []
+
+    def execute(cmd: list[str], timeout: float | None) -> subprocess.CompletedProcess[str]:
+        if "upgrade" in cmd:
+            mutating_calls.append(cmd)
+            assert timeout is None
+            return _simulate_admission(
+                cmd, "window-admission.py", gate_clock, locked=locked, version=version
+            )
+        return apt._execute(cmd, timeout)
+
+    monkeypatch.setattr(updates, "Runner", lambda: Runner(exec_fn=execute))
+    monkeypatch.setattr(updates, "collect_restart_report", lambda _: pytest.fail("no scan"))
+    assert updates.automatic_main(windowed=True) == (0 if status == "window-closed" else 1)
+    assert len(mutating_calls) == 1
+    state = updates.inspect(apt.runner(), probe_package=False)
+    assert state["last_outcome"] == {
+        "status": status,
+        "finished_at": OPEN.isoformat(),
+    }
+
+
+def test_admitted_upgrade_finishes_past_deadline_without_timeout_and_reports_only(
+    apt: AptFixture,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    apt.policy_file = parse_policy(WINDOW, "UTC", ("foo.service",))
+    apt.respond("dpkg-query -W -f=${db:Status-Status} needrestart", rc=1)
+    now = OPEN
+    steps = []
+
+    def execute(cmd: list[str], timeout: float | None) -> subprocess.CompletedProcess[str]:
+        nonlocal now
+        if "install" in cmd:
+            assert cmd[-1] == "needrestart"
+            assert timeout is None
+            result = _simulate_admission(cmd, "missing-only.py", now)
+            assert result.returncode == 0
+            apt.respond("dpkg-query -W -f=${db:Status-Status} needrestart", "installed")
+            steps.append("bootstrap admitted")
+            return result
+        if "upgrade" in cmd:
+            assert timeout is None
+            result = _simulate_admission(cmd, "window-admission.py", now)
+            assert result.returncode == 0
+            steps.append("upgrade admitted")
+            now = CLOSED
+            # APT does not run the admission hook again for dpkg configure/triggers.
+            steps.append("dpkg configure and triggers completed")
+            return result
+        return apt._execute(cmd, timeout)
+
+    def report(runner: Runner) -> RestartReport:
+        assert now == CLOSED
+        steps.append("report only")
+        return RestartReport("ok", ("foo.service",), "current", "not-required")
+
+    monkeypatch.setattr(updates, "Runner", lambda: Runner(exec_fn=execute))
+    monkeypatch.setattr(updates, "_now", lambda: now)
+    monkeypatch.setattr(updates, "collect_restart_report", report)
+    assert updates.automatic_main(windowed=True) == 0
+    assert steps == [
+        "bootstrap admitted",
+        "upgrade admitted",
+        "dpkg configure and triggers completed",
+        "report only",
+    ]
+    state = updates.inspect(apt.runner(), probe_package=False)
+    assert state["last_outcome"] == {
+        "status": "completed",
+        "finished_at": CLOSED.isoformat(),
+        "report": {
+            "scan_status": "ok",
+            "stale_services": ["foo.service"],
+            "kernel_hint": "current",
+            "reboot_required": "not-required",
+        },
+        "restart_mode": "report-only",
+        "restart_services": ["foo.service"],
+    }
+
+
+def test_windowed_view_refuses_unexpected_post_invoke_hook(apt: AptFixture) -> None:
+    apt.private_policy_override = 'DPkg::Post-Invoke:: "/unsafe-needrestart";\n'
+    security = apt_security.AptSecurity(apt.runner())
+    with apt_view.isolated_view(security, security.sources(), window=(OPEN, CLOSED)) as view:
+        with pytest.raises(DistroError, match="unexpected effective APT hooks"):
+            view.verify_config()
 
 
 def test_normal_upgrade_remains_full_and_missing_tools_are_bootstrapped(apt: AptFixture) -> None:
@@ -355,9 +677,34 @@ def test_second_run_does_not_rewrite_current_config_or_install(apt: AptFixture) 
 
 def test_refusal_makes_no_changes(apt: AptFixture, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(updates, "confirm_once", lambda plan: False)
+    monkeypatch.setattr(
+        updates, "_assert_run", lambda: pytest.fail("validated mutation before consent")
+    )
     assert apt.apply() == {"updates": Status.ABORTED}
+    assert not (apt.root / ".apt-control.lhm.lock").exists()
     assert not apt.conf.exists()
     assert apt.commands() == []
+
+
+@pytest.mark.parametrize("changed", ["policy", "pending", "guard"])
+def test_legacy_apply_rechecks_gate_after_confirmation(
+    apt: AptFixture,
+    monkeypatch: pytest.MonkeyPatch,
+    changed: str,
+) -> None:
+    def confirm(plan: list[str]) -> bool:
+        assert not (apt.root / ".apt-control.lhm.lock").exists()
+        if changed == "policy":
+            apt.policy_file = parse_policy(WINDOW, "UTC")
+        elif changed == "pending":
+            apt.timer_pending = True
+        else:
+            monkeypatch.setattr(updates, "maintenance_timer_guarded", lambda: True)
+        return True
+
+    monkeypatch.setattr(updates, "confirm_once", confirm)
+    assert apt.apply() == {"updates": Status.FAIL}
+    assert not apt.exec.calls
 
 
 def test_query_reports_private_runtime_as_unknown(
