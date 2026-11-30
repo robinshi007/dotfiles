@@ -9,7 +9,7 @@ import pytest
 from conftest import FakeExec
 
 from lhm import cli
-from lhm.core import apt_timer, apt_view
+from lhm.core import apt_timer, apt_view, resources
 from lhm.core.confirm import BYPASS_ENV
 from lhm.core.report import Status, StepResult
 from lhm.core.runner import Runner
@@ -30,6 +30,16 @@ def test_query_system_has_local_info_without_public_ip(
     assert list(data)[:7] == [*text_identity, "root"]
     assert all(isinstance(data[key], str) and data[key] for key in text_identity)
     assert isinstance(data["root"], bool)
+    assert set(data["resources"]) == {"cpu", "memory", "disk", "swap"}
+    assert set(data["resources"]["cpu"]) == {"model", "logical_cpus", "busy_pct"}
+    assert set(data["resources"]["memory"]) == {
+        "total_bytes",
+        "available_bytes",
+        "used_bytes",
+        "used_pct",
+    }
+    assert set(data["resources"]["disk"]) == {"devices", "root_fs"}
+    assert set(data["resources"]["swap"]) == {"total_bytes", "free_bytes", "used_bytes", "used_pct"}
     assert "public_ip" not in data["network"]
     assert all(cmd[0] != "curl" for cmd in fake_exec.calls)
 
@@ -899,6 +909,11 @@ def test_query_all_prints_sections_with_separators(
         "caddy",
     ):
         assert f"== {name} ==" in out
+    system_section = out.split("== system ==\n", 1)[1].split("\n\n", 1)[0]
+    for key in ("CPU model", "logical CPUs", "CPU busy", "memory", "root filesystem", "swap"):
+        assert key in system_section
+    assert "public IP" not in system_section
+    assert all(cmd[0] != "curl" for cmd in fake_exec.calls)
     assert out.index("== system ==") < out.index("== updates ==")
     # sections are separated by a blank line
     assert "\n\n== ssh ==" in out
@@ -914,6 +929,14 @@ def test_query_all_json_emits_pure_json(
 
     monkeypatch.setattr(caddy, "CADDYFILE", tmp_path / "Caddyfile")
     monkeypatch.setattr(caddy, "INSTALL_HOLD", tmp_path / "caddy-install-hold.conf")
+    snapshot = {
+        "cpu": {"model": "Example CPU", "logical_cpus": 4, "busy_pct": 20.0},
+        "memory": dict.fromkeys(("total_bytes", "available_bytes", "used_bytes", "used_pct")),
+        "disk": {"devices": [], "root_fs": None},
+        "swap": {"total_bytes": 0, "free_bytes": 0, "used_bytes": 0, "used_pct": None},
+    }
+    inspect = Mock(return_value=snapshot)
+    monkeypatch.setattr(resources, "inspect", inspect)
     fake_exec.responses.extend(
         [
             ("dpkg-query -W -f=${Status} caddy", 1, "", "no packages found matching caddy"),
@@ -929,8 +952,10 @@ def test_query_all_json_emits_pure_json(
     monkeypatch.setattr(cli, "Runner", _runner_factory(fake_exec))
     assert cli.main(["query", "system", "--json"]) == cli.EXIT_OK
     system = json.loads(capsys.readouterr().out)
+    assert inspect.call_count == 1
     assert cli.main(["query", "all", "--json"]) == 0
     data = json.loads(capsys.readouterr().out)
+    assert inspect.call_count == 2
     assert set(data) == {
         "system",
         "ssh",
@@ -949,6 +974,7 @@ def test_query_all_json_emits_pure_json(
     assert data["caddy"]["managed"] is False
     for key in ("hostname", "distro", "kernel", "arch", "python", "user", "root"):
         assert data["system"][key] == system[key]
+    assert data["system"]["resources"] == system["resources"] == snapshot
     assert "public_ip" not in data["system"]["network"]
     assert all(cmd[0] != "curl" for cmd in fake_exec.calls)
 

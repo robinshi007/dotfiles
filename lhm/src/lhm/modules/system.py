@@ -1,4 +1,4 @@
-"""Read-only system identity, network and clock query."""
+"""Read-only system identity, network, clock and resource query."""
 
 import os
 import platform
@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import TypedDict
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from lhm.core import network
+from lhm.core import network, resources
 from lhm.core.confirm import is_root
 from lhm.core.report import RowColor
 from lhm.core.runner import Runner
@@ -84,6 +84,81 @@ def _inspect_clock(runner: Runner) -> ClockState:
     }
 
 
+def _format_bytes(value: int | None) -> str:
+    if value is None:
+        return "unknown"
+    for power, suffix in reversed(list(enumerate(("KiB", "MiB", "GiB", "TiB", "PiB", "EiB"), 1))):
+        scale = 1024**power
+        if value >= scale:
+            return f"{value / scale:.1f} {suffix}"
+    return f"{value} B"
+
+
+def _format_pct(value: float | None) -> str:
+    return "unknown" if value is None else f"{value:.1f}%"
+
+
+def _usage(
+    used: int | None, total: int | None, pct: float | None, remaining: int | None, label: str
+) -> str:
+    return (
+        f"{_format_bytes(used)} / {_format_bytes(total)} used ({_format_pct(pct)}), "
+        f"{_format_bytes(remaining)} {label}"
+    )
+
+
+def _resource_rows(snapshot: resources.ResourceState) -> list[list[str]]:
+    cpu = snapshot["cpu"]
+    count = cpu["logical_cpus"]
+    memory = snapshot["memory"]
+    mem_usage = _usage(
+        memory["used_bytes"],
+        memory["total_bytes"],
+        memory["used_pct"],
+        memory["available_bytes"],
+        "available",
+    )
+    rows = [
+        ["CPU model", cpu["model"] or "unknown"],
+        ["logical CPUs", "unknown" if count is None else str(count)],
+        ["CPU busy", _format_pct(cpu["busy_pct"])],
+        ["memory", mem_usage],
+    ]
+
+    disk = snapshot["disk"]
+    devices = disk["devices"]
+    if not devices:
+        rows.append(["disk devices", "unknown" if devices is None else "none"])
+    else:
+        for device in devices:
+            model = device["model"] or "unknown model"
+            size = _format_bytes(device["size_bytes"])
+            rows.append(["disk device", f"{device['name']} ({model}), {size}"])
+    root = disk["root_fs"]
+    filesystem = "unknown"
+    if root is not None:
+        usage = _usage(
+            root["used_bytes"],
+            root["total_bytes"],
+            root["used_pct"],
+            root["available_bytes"],
+            "available",
+        )
+        filesystem = f"{root['mountpoint']} ({root['fs_type']}): {usage}"
+    rows.append(["root filesystem", filesystem])
+
+    swap = snapshot["swap"]
+    swap_usage = (
+        "n/a (no swap)"
+        if swap["total_bytes"] == 0
+        else _usage(
+            swap["used_bytes"], swap["total_bytes"], swap["used_pct"], swap["free_bytes"], "free"
+        )
+    )
+    rows.append(["swap", swap_usage])
+    return rows
+
+
 def query(
     runner: Runner, *, public_ip: bool = False
 ) -> tuple[list[str], list[list[str]], dict[str, object], list[RowColor]]:
@@ -147,4 +222,7 @@ def query(
             ["NTP synchronized", synced],
         ]
     )
-    return ["key", "value"], rows, {**identity, "network": net, "time": clock}, []
+    snapshot = resources.inspect(runner)
+    rows.extend(_resource_rows(snapshot))
+    payload = {**identity, "network": net, "time": clock, "resources": snapshot}
+    return ["key", "value"], rows, payload, []

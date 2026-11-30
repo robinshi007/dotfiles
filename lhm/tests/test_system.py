@@ -1,11 +1,12 @@
 import json
 from datetime import datetime, timedelta
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 from conftest import FakeExec
 
-from lhm.core import network
+from lhm.core import network, resources
 from lhm.core.runner import Runner
 from lhm.modules import system
 
@@ -15,6 +16,7 @@ def _isolate_files(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(network, "IPV4_CONF", tmp_path / "ipv4" / "all")
     monkeypatch.setattr(network, "IPV6_CONF", tmp_path / "ipv6")
     monkeypatch.setattr(network, "IPV6_MODULE_DISABLE", tmp_path / "ipv6-module-disable")
+    monkeypatch.setattr(resources, "PROC_ROOT", tmp_path / "proc")
     monkeypatch.setattr(system, "OS_RELEASE", tmp_path / "os-release")
 
 
@@ -77,6 +79,9 @@ def test_system_query_preserves_identity_and_reports_local_network_time() -> Non
     system.OS_RELEASE.write_text('PRETTY_NAME="Test Linux"\n', encoding="utf-8")
     network.IPV4_CONF.mkdir(parents=True)
     _ipv6_flag("eth0", "0")
+    mountinfo = resources.PROC_ROOT / "self" / "mountinfo"
+    mountinfo.parent.mkdir(parents=True)
+    mountinfo.write_text("42 1 8:1 / / rw - ext4 /dev/vda1 rw\n", encoding="ascii")
     addresses = [
         {
             "ifname": "eth0",
@@ -98,6 +103,13 @@ def test_system_query_preserves_identity_and_reports_local_network_time() -> Non
             ("ip -j -4 route show default", 0, json.dumps(ipv4_routes), ""),
             ("ip -j -6 route show default", 0, json.dumps(ipv6_routes), ""),
             ("timedatectl show", 0, "Timezone=Asia/Tokyo\nNTPSynchronized=yes\n", ""),
+            (
+                "lsblk -b -d -J -o NAME,TYPE,SIZE,MODEL",
+                0,
+                '{"blockdevices":[{"name":"vda","type":"disk","size":819200,"model":null}]}',
+                "",
+            ),
+            ("stat -f -c %S %b %f %a -- /", 0, "4096 100 70 60\n", ""),
         ]
     )
 
@@ -141,7 +153,27 @@ def test_system_query_preserves_identity_and_reports_local_network_time() -> Non
     assert utc == local
     assert utc.utcoffset() == timedelta(0)
     assert local.utcoffset() == timedelta(hours=9)
-    assert [call[0] for call in fake.calls] == ["ip", "ip", "ip", "timedatectl"]
+    assert data["resources"]["disk"] == {
+        "devices": [{"name": "vda", "model": None, "size_bytes": 819200}],
+        "root_fs": {
+            "mountpoint": "/",
+            "fs_type": "ext4",
+            "total_bytes": 409600,
+            "used_bytes": 122880,
+            "available_bytes": 245760,
+            "used_pct": 34,
+        },
+    }
+    assert fake.calls == [
+        ["ip", "-j", "address", "show"],
+        ["ip", "-j", "-4", "route", "show", "default"],
+        ["ip", "-j", "-6", "route", "show", "default"],
+        ["timedatectl", "show", "--property=Timezone", "--property=NTPSynchronized"],
+        ["lsblk", "-b", "-d", "-J", "-o", "NAME,TYPE,SIZE,MODEL"],
+        ["stat", "-f", "-c", "%S %b %f %a", "--", "/"],
+    ]
+    for timeout in fake.timeouts[-2:]:
+        assert timeout is not None and 0 < timeout <= 2.0
 
 
 def test_no_default_route_differs_from_unavailable_probe() -> None:
@@ -167,6 +199,77 @@ def test_no_default_route_differs_from_unavailable_probe() -> None:
     assert ["NTP synchronized", "unknown"] in rows
     assert data["time"]["ntp_synchronized"] is None
     assert data["time"]["sync_source"] is None
+
+
+@pytest.mark.parametrize("state", ["observed", "empty", "unknown"])
+def test_system_resources_use_one_snapshot_for_rows_and_json(
+    state: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    gib = 1024**3
+    snapshot: resources.ResourceState = {
+        "cpu": {"model": "Example CPU", "logical_cpus": 4, "busy_pct": 0.0},
+        "memory": {
+            "total_bytes": 8 * gib,
+            "available_bytes": 6 * gib,
+            "used_bytes": 2 * gib,
+            "used_pct": 25.0,
+        },
+        "disk": {
+            "devices": [{"name": "vda", "model": None, "size_bytes": 100 * gib}],
+            "root_fs": {
+                "mountpoint": "/",
+                "fs_type": "ext4",
+                "total_bytes": 96 * gib,
+                "used_bytes": 30 * gib,
+                "available_bytes": 60 * gib,
+                "used_pct": 34,
+            },
+        },
+        "swap": {"total_bytes": 0, "free_bytes": 0, "used_bytes": 0, "used_pct": None},
+    }
+    if state == "empty":
+        snapshot["disk"]["devices"] = []
+        snapshot["swap"] = {"total_bytes": gib, "free_bytes": gib, "used_bytes": 0, "used_pct": 0.0}
+    elif state == "unknown":
+        snapshot = {
+            "cpu": {"model": None, "logical_cpus": None, "busy_pct": None},
+            "memory": {
+                "total_bytes": None,
+                "available_bytes": None,
+                "used_bytes": None,
+                "used_pct": None,
+            },
+            "disk": {"devices": None, "root_fs": None},
+            "swap": {"total_bytes": None, "free_bytes": None, "used_bytes": None, "used_pct": None},
+        }
+    inspect = Mock(return_value=snapshot)
+    monkeypatch.setattr(resources, "inspect", inspect)
+    runner = Runner(exec_fn=FakeExec())
+
+    _, rows, payload, _ = system.query(runner)
+    inspect.assert_called_once_with(runner)
+    assert json.loads(json.dumps(payload))["resources"] == snapshot
+
+    if state == "observed":
+        assert ["CPU model", "Example CPU"] in rows
+        assert ["logical CPUs", "4"] in rows
+        assert ["CPU busy", "0.0%"] in rows
+        assert ["memory", "2.0 GiB / 8.0 GiB used (25.0%), 6.0 GiB available"] in rows
+        assert ["disk device", "vda (unknown model), 100.0 GiB"] in rows
+        assert [
+            "root filesystem",
+            "/ (ext4): 30.0 GiB / 96.0 GiB used (34.0%), 60.0 GiB available",
+        ] in rows
+        assert ["swap", "n/a (no swap)"] in rows
+    elif state == "empty":
+        assert ["disk devices", "none"] in rows
+        assert ["swap", "0 B / 1.0 GiB used (0.0%), 1.0 GiB free"] in rows
+    else:
+        assert ["CPU busy", "unknown"] in rows
+        assert ["memory", "unknown / unknown used (unknown), unknown available"] in rows
+        assert ["disk devices", "unknown"] in rows
+        assert ["root filesystem", "unknown"] in rows
+        assert ["swap", "unknown / unknown used (unknown), unknown free"] in rows
 
 
 @pytest.mark.parametrize("via_key", ["host", "addr"])

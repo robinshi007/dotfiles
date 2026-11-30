@@ -488,7 +488,7 @@ Caddy module and services, including benign traffic, AppSec blocking, client
 identity, outages and recovery. A successful preview or offline test is not
 that evidence.
 
-### Network and time
+### System identity, network, time and resources
 
 `lhm query system` reports local interface addresses, IPv4/IPv6 default routes,
 UTC and local time, timezone and clock synchronization when available. It does
@@ -496,6 +496,21 @@ not contact an external IP service by default. `--public-ip` explicitly sends
 separate IPv4 and IPv6 HTTPS requests to `api64.ipify.org` via `curl` and exposes
 the corresponding egress addresses to that service. It cannot be used with
 `--dry-run`. An unavailable lookup is not proof that the address family is disabled.
+
+The same query (including its section in `query all`) reports the CPU, memory,
+disks and swap currently visible to Linux, not cgroup quotas or limits. CPU
+busy percentage is a short sample of CPU time, not a load average. `disk.devices`
+lists visible disks and their capacity, not filesystem usage. `disk.root_fs`
+shows usage for `/` only, and only when its filesystem is recognized as an
+approved local type. Available space excludes reserved blocks, so used plus
+available space can be less than total capacity. Root usage percentage divides
+used space by used plus available space and rounds up.
+
+In JSON these readings are under `resources`, with sizes in bytes and
+unavailable values as `null`. The text table uses readable units and
+distinguishes `unknown` from zero and `n/a (no swap)`. Dry-run skips the timed
+CPU sample and does not execute the disk commands, but still reads local procfs
+data. A skipped probe is not evidence that a resource is absent.
 
 ### Supported entry point
 
