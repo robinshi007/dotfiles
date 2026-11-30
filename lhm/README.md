@@ -161,6 +161,12 @@ lhm query app-service myapp.service [--json]
 lhm query all [--json]          # standard sections; no public IP lookup
 lhm check                       # idempotency audit across all 11 areas
 
+lhm install sing-box [--type client|service]
+lhm install sing-box --type service --config ABSOLUTE_CONFIG_PATH
+lhm install sing-box --type service --vless-domain FQDN --trojan-domain FQDN
+lhm update sing-box [--type client|service] [--rollback]
+lhm uninstall sing-box [--type client|service]
+
 lhm apply updates [--security-only]
 lhm apply updates --maintenance-window 'Sun 03:00-04:00' --timezone UTC
 lhm apply ssh-user NAME --key FILE [--sudo]
@@ -205,6 +211,102 @@ is complete. For `check`, `needs-change` means non-compliant; ordinary drift
 does not fail the check, but a confirmed logging conflict (such as an
 overridden journal budget) exits **1**. `UNKNOWN` means the state could not
 be verified and also exits **1**.
+
+### Manage sing-box
+
+`lhm install sing-box` defaults to **client**: install the CLI at
+`/usr/local/bin/sing-box` without a service or managed client config. **Service**
+mode uses a separate binary at `/usr/local/libexec/lhm/sing-box/sing-box`; install
+it with `lhm install sing-box --type service --config /root/sing-box-config.json`.
+`--config` is accepted only for service installation and requires a normalized
+absolute file path. The supplied file must be owned by `root:root` with no
+group or other access (for example, mode `0600`), unless
+it is the canonical file of an already verified managed service. Omit
+`--config` to reuse `/etc/sing-box/config.json`; an unmanaged file at that path
+must also be root-only. LHM
+won't replace a different config already at that path. The unit is
+`sing-box.service` and runs as the dedicated `singbox` nologin user. Before
+`systemctl enable --now sing-box.service`, LHM validates the config as that
+user in a temporary unit with the same filesystem sandbox.
+Dedicated account verification requires files-only NSS for account and group
+databases.
+
+For the automatic Caddy HTTPS profile, supply both distinct hostnames instead
+of `--config`:
+
+```bash
+lhm install sing-box --type service \
+  --vless-domain vless.example.org --trojan-domain trojan.example.org
+```
+
+Before confirming, point both DNS A records (and any AAAA records) at this host
+and make TCP 80/443 reachable for Caddy and ACME. LHM does not change DNS or
+firewall rules. VLESS and Trojan each get a separate random UUIDv4 WebSocket
+path, with exact hostname and path routing to `127.0.0.1:10001` and
+`127.0.0.1:10002`, respectively. The paths are not authentication credentials.
+LHM checks both names for collisions, refuses unmanaged Caddy configurations,
+and preserves unrelated managed sites. Trusted HTTPS may still be pending ACME;
+local verification does not prove public reachability.
+
+An initial, committed profile install can offer to reveal the new credentials
+on the same foreground terminal with a separate `y` confirmation. JSON,
+redirected, bypassed and non-interactive runs never reveal them. Repeating the
+install or updating keeps both hostnames, paths and credentials. Uninstall
+removes only the profile routes before stopping sing-box and keeps its config.
+Reinstall with the same two hostnames to reuse the retained profile.
+
+The config directory and file are `root:singbox`, modes `0750` and `0640`.
+LHM rejects extended POSIX ACLs on checked service files and extended or
+default POSIX ACLs on their checked directories. Before changing an existing
+config directory's permissions or group, LHM requires it to contain only
+`config.json` (or be empty).
+Service stdout/stderr go to the journal. If `log.output` selects a file,
+it must be directly under `/var/log/sing-box` (`root:singbox`, `0750`).
+The log file is `singbox:singbox` with mode `0640`. LHM does not rotate it.
+For file logging, the sandbox allows writes to that file, not its directory.
+If rotation replaces the file, create the replacement with the same ownership
+and mode and promptly run `sudo timeout 35s systemctl restart sing-box.service`.
+A running service can still see the old inode, and LHM refuses to proceed when
+it detects that mismatch. Check the restart result before deleting the old log.
+
+Startup verification checks a stable process and invocation with no foreign
+supplementary groups. Within one deadline it verifies configured listener
+sockets and, for journald mode, an invocation-scoped INFO completion line.
+In file-log mode, verified listeners can substitute for the journal completion
+line. A listener-free service normally needs journald logging. LHM rejects
+errors observed in the invocation's journal, but never uses shared file text
+as evidence of startup success or failure.
+Supported proof covers HTTP, SOCKS, and mixed TCP inbounds, direct TCP/UDP
+inbounds using literal IPs and unprivileged ports, and the loopback WebSocket
+profile. Unsupported listener types,
+APIs, or ambiguous wildcard bindings fail closed. This is local startup
+evidence, not a proxy protocol test or proof that upstreams are reachable.
+
+Initial installation uses the repository-pinned bootstrap (1.14.5 for Linux
+amd64 and arm64) and verifies the archive against its pinned SHA-256. The pin
+does not indicate which upstream release is latest or establish live validation.
+An ordinary `lhm update sing-box` discovers the latest official stable release
+once and verifies the selected artifact before replacing the binary.
+`lhm update sing-box --rollback` restores the previous verified local generation
+without network access. Client and service can coexist: use `--type`
+on update, rollback or uninstall if both are managed;
+if exactly one mode is managed, LHM infers it. With neither mode installed,
+there is nothing to infer. LHM refuses to take ownership of unmanaged binaries
+or units. A service update restarts only an already-active unit. Uninstall
+removes the mode's managed binary, ownership receipt, and version history, so
+no old high-water mark blocks a later pinned install. Service uninstall also
+stops, disables, and removes the unit, but keeps the config (including
+credentials), logs, and account. A failed operation exits **1**
+and can leave files behind. On failure after switching binaries, update
+attempts to restore the previous binary and service state. Inspect the
+reported step and, for service mode, check `systemctl status sing-box.service`.
+An unresolved transaction blocks changes to that mode until resolved.
+
+Mutating runs require root and use the usual single confirmation
+(`LHM_CONFIRM_BYPASS=1` for unattended runs, no `--yes`); `--dry-run` plans
+without applying. sing-box is not part of `apply all`. The managed service has
+no extra Linux capabilities: configurations needing TUN devices, transparent
+proxying, routing/firewall changes, or privileged binds are not supported.
 
 ### Verify an existing managed application service
 

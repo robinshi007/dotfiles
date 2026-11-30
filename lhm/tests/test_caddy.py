@@ -3,8 +3,10 @@
 import hashlib
 import json
 import os
+import re
 import subprocess
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import pytest
 
@@ -13,9 +15,12 @@ from lhm.core.files import locked_target
 from lhm.core.mutations import mutation_mode
 from lhm.core.report import Status
 from lhm.core.runner import Runner
-from lhm.modules import caddy, fail2ban
+from lhm.modules import caddy, fail2ban, singbox_caddy
 
 SITE = "app.example.com"
+DOMAINS = ("vless.example.com", "trojan.example.com")
+PATHS = ("/1b57ee97-c80d-461a-8b82-0ac0dc939b24", "/e0e37895-9dea-4b00-b2de-47d12f9c4325")
+UNASSIGNED = "/94cb9553-4897-48c8-ac74-cfff56238ecd"
 UPSTREAM = "127.0.0.1:8080"
 DEFAULT = ":80 {\n\tfile_server\n}\n"
 INVOCATION = "1234567890abcdef" * 2
@@ -35,6 +40,9 @@ class Host:
         self.install_default = DEFAULT
         self.runtime_override: str | None = None
         self.route_ok = self.backend_ok = True
+        self.https_ready = False
+        self.ws_ok = True
+        self.sni_gate = True
         self.interrupt_on: str | None = None
         self.exec_override: str | None = None
         self.unit_override = ""
@@ -68,6 +76,25 @@ class Host:
         return self.runtime_override or json.dumps(
             {"apps": {"fixture": caddy.CADDYFILE.read_text()}}
         )
+
+    def https_site(self, domain: str) -> str:
+        return caddy.CADDYFILE.read_text().partition(f"\n{domain} {{\n")[2].partition("\n}\n")[0]
+
+    def matches_ws(self, domain: str, url: str) -> bool:
+        request = urlsplit(url)
+        if request.scheme == "http":
+            start = f"\nhttp://{domain} {{\n"
+            site = caddy.CADDYFILE.read_text().partition(start)[2].partition("\n}\n")[0]
+        else:
+            site = self.https_site(domain)
+        path = re.search(r'@ws expression `\(\{http.request.uri} == "([^"]+)"', site)
+        return path is not None and request.path == path[1]
+
+    def run_bounded(
+        self, cmd: list[str], timeout: float | None
+    ) -> subprocess.CompletedProcess[str]:
+        assert timeout is not None
+        return self(cmd, timeout)
 
     def __call__(self, cmd: list[str], timeout: float) -> subprocess.CompletedProcess[str]:
         self.commands.append(cmd)
@@ -162,28 +189,64 @@ class Host:
                 "-u",
                 "caddy",
                 "--",
-                "caddy",
+                binary,
                 "validate",
                 "--config",
                 staged,
                 "--adapter",
                 "caddyfile",
             ]:
+                assert binary == str(caddy.CADDY_BINARY)
                 candidate = Path(staged)
                 assert candidate != caddy.CADDYFILE
                 assert candidate.parent == caddy.CADDYFILE.parent
                 assert candidate.stat().st_mode & 0o777 == 0o644
-                assert not list(candidate.parent.glob("Caddyfile.bak*"))
+                if not self.validated:
+                    assert not list(candidate.parent.glob("Caddyfile.bak*"))
                 self.validated.append(candidate.read_text())
                 code = 0 if self.validate_ok else 1
-            case ["caddy", "adapt", "--config", text, "--adapter", "caddyfile"]:
+            case [binary, "adapt", "--config", text, "--adapter", "caddyfile"]:
+                assert binary == str(caddy.CADDY_BINARY)
                 out = json.dumps({"apps": {"fixture": Path(text).read_text()}}, sort_keys=True)
+            case ["curl", *options, url] if urlsplit(url).hostname in DOMAINS:
+                domain = urlsplit(url).hostname
+                assert domain is not None
+                assert options[0] == "--disable" and "--noproxy" in options
+                assert f"{domain}:443:127.0.0.1" in options
+                assert "--insecure" not in options and "-k" not in options
+                assert "--cacert" in options and "--capath" in options
+                host = next(
+                    (arg.removeprefix("Host: ") for arg in options if arg.startswith("Host: ")),
+                    domain,
+                )
+                if not self.https_ready:
+                    code, out = 60, "000"
+                elif (
+                    host != domain
+                    and self.sni_gate
+                    and "respond @wrong_sni 421" in (self.https_site(host))
+                ):
+                    out = "421"
+                elif not self.matches_ws(host, url):
+                    out = "404"
+                else:
+                    assert "Upgrade: websocket" in options
+                    code, out = (28, "101") if self.ws_ok else (0, "502")
             case ["curl", *options, url] if url.startswith("http://127.0.0.1/"):
                 assert options[: len(caddy._CURL) - 1] == list(caddy._CURL[1:])
                 assert "--path-as-is" in options and "--ipv4" in options
-                assert url == f"http://127.0.0.1{caddy._ROUTE_PROBE}"
-                out = f"308\nhttps://{SITE}{caddy._ROUTE_PROBE}" if self.route_ok else "200\n"
-            case ["curl", *options, url] if url.startswith("http://127.0.0.1:"):
+                domain = options[options.index("--header") + 1].removeprefix("Host: ")
+                if domain in DOMAINS:
+                    suffix = url.removeprefix("http://127.0.0.1")
+                    out = (
+                        f"308\nhttps://{domain}{suffix}"
+                        if self.matches_ws(domain, url)
+                        else "404\n"
+                    )
+                else:
+                    assert url == f"http://127.0.0.1{caddy._ROUTE_PROBE}"
+                    out = f"308\nhttps://{SITE}{caddy._ROUTE_PROBE}" if self.route_ok else "200\n"
+            case ["curl", *options, url] if url.startswith(("http://127.", "http://[::1]:")):
                 assert "--head" in options
                 code, out = (0, "401") if self.backend_ok else (7, "000")
             case ["systemctl", "start", "caddy.service"]:
@@ -264,6 +327,265 @@ def _seed(*, upstream: str = UPSTREAM) -> str:
     caddy.CADDYFILE.write_text(text)
     caddy.CADDYFILE.chmod(0o644)
     return text
+
+
+def _apply_routes(host: Host, *, present: bool) -> singbox_caddy.CaddyProof:
+    runner = Runner(exec_fn=host.run_bounded)
+    with singbox_caddy.singbox_lock():
+        prior = singbox_caddy.inspect_singbox_route(
+            runner, DOMAINS, present=not present, paths=PATHS
+        )
+        return singbox_caddy.apply_singbox_route(
+            runner, DOMAINS, present=present, prior=prior, paths=PATHS
+        )
+
+
+def test_singbox_installs_under_hold_and_proves_both_exact_routes(host: Host) -> None:
+    host.https_ready = True
+    assert _apply_routes(host, present=True).https_ready
+    loaded = caddy.CADDYFILE.read_text()
+    assert host.installed and host.active and host.enabled
+    assert not host.masked and not caddy.INSTALL_HOLD.exists()
+    assert loaded != DEFAULT and len(host.validated) == 1
+    for domain, path, other, port in (
+        (DOMAINS[0], PATHS[0], PATHS[1], 10001),
+        (DOMAINS[1], PATHS[1], PATHS[0], 10002),
+    ):
+        https_site = host.https_site(domain)
+        assert "tls {\n\t\tprotocols tls1.2 tls1.3\n\t}" in https_site
+        assert f'{{http.request.uri}} == "{path}"' in https_site
+        assert f'{{http.request.uri}}.startsWith("{path}?")' in https_site
+        assert f'{{http.request.tls.server_name}} != "{domain}"' in https_site
+        assert "respond @wrong_sni 421" in https_site
+        assert f"reverse_proxy @ws 127.0.0.1:{port}\n\t\trespond 404" in https_site
+        other_domain = DOMAINS[1] if domain == DOMAINS[0] else DOMAINS[0]
+        assert any(
+            command[-1] == f"https://{domain}{other}"
+            and f"Host: {other_domain}" in command
+            and f"{domain}:443:127.0.0.1" in command
+            and "Upgrade: websocket" in command
+            for command in host.commands
+        )
+        for wrong in (other, "/vless-ws", "/trojan-ws", UNASSIGNED, f"{path}/suffix", path.upper()):
+            assert not host.matches_ws(domain, f"https://{domain}{wrong}")
+    _apply_routes(host, present=False)
+    assert caddy.CADDYFILE.read_text() == caddy._ManagedConfig(None, None).render()
+    assert host.active and all(domain not in caddy.CADDYFILE.read_text() for domain in DOMAINS)
+
+
+def test_singbox_retains_base_on_reapply_and_receipt_owned_removal(host: Host) -> None:
+    base = _seed()
+    host.installed = host.active = host.enabled = True
+    assert not _apply_routes(host, present=True).https_ready
+    overlay = caddy.CADDYFILE.read_text().removeprefix(base)
+    new_upstream = "127.0.0.1:9090"
+    runner = Runner(exec_fn=host.run_bounded)
+    steps = caddy.apply_caddy(runner, site=SITE, upstream=new_upstream)
+    assert all(step.status != Status.FAIL for step in steps)
+    new_base = caddy.desired_conf(site=SITE, upstream=new_upstream)
+    assert caddy.CADDYFILE.read_text() == new_base + overlay
+    collision = caddy.apply_caddy(runner, site=DOMAINS[1], upstream=new_upstream)
+    assert collision[0].status == Status.FAIL
+    alias = caddy.apply_caddy(runner, site=SITE, upstream="localhost:10001")
+    assert alias[0].status == Status.FAIL and "reserved sing-box" in alias[0].detail
+    _apply_routes(host, present=False)
+    assert caddy.CADDYFILE.read_text() == new_base
+
+
+@pytest.mark.parametrize("which", (0, 1))
+def test_singbox_refuses_either_base_site_collision_before_commands(host: Host, which: int) -> None:
+    text = caddy.desired_conf(site=DOMAINS[which].upper(), upstream=UPSTREAM)
+    caddy.CADDYFILE.parent.mkdir(mode=0o755)
+    caddy.CADDYFILE.write_text(text)
+    caddy.CADDYFILE.chmod(0o644)
+    with pytest.raises(caddy.CaddyError, match="collides"):
+        singbox_caddy.inspect_singbox_route(
+            Runner(exec_fn=host.run_bounded), DOMAINS, present=False
+        )
+    assert not host.commands and caddy.CADDYFILE.read_text() == text
+
+
+@pytest.mark.parametrize(
+    "alias", ("HTTP://LOCALHOST:10001", "127.12.3.4:10002", "http://[0:0:0:0:0:0:0:1]:10001")
+)
+def test_singbox_reserved_ports_refuse_base_proxy_aliases(host: Host, alias: str) -> None:
+    runner = Runner(exec_fn=host.run_bounded)
+    result = caddy.apply_caddy(runner, site=SITE, upstream=alias)
+    assert all(step.status != Status.FAIL for step in result)
+    base = caddy.desired_conf(site=SITE, upstream=alias)
+    host.commands.clear()
+    with pytest.raises(caddy.CaddyError, match="reserved sing-box"):
+        singbox_caddy.inspect_singbox_route(runner, DOMAINS, present=False)
+    assert not host.commands and caddy.CADDYFILE.read_text() == base
+
+
+@pytest.mark.parametrize(
+    ("domains", "paths"),
+    [
+        (DOMAINS[::-1], PATHS),
+        (DOMAINS, PATHS[::-1]),
+        (DOMAINS, (PATHS[0], UNASSIGNED)),
+        (DOMAINS, (PATHS[0], PATHS[0])),
+        ((DOMAINS[0], DOMAINS[0].upper()), PATHS),
+    ],
+)
+def test_singbox_refuses_receipt_drift(
+    host: Host, domains: tuple[str, str], paths: tuple[str, str]
+) -> None:
+    _apply_routes(host, present=True)
+    text = caddy.CADDYFILE.read_text()
+    host.commands.clear()
+    with pytest.raises(caddy.CaddyError):
+        singbox_caddy.inspect_singbox_route(
+            Runner(exec_fn=host.run_bounded), domains, present=True, paths=paths
+        )
+    assert not host.commands and caddy.CADDYFILE.read_text() == text
+
+
+def test_singbox_refuses_foreign_edits_after_preflight(host: Host) -> None:
+    _apply_routes(host, present=True)
+    runner = Runner(exec_fn=host.run_bounded)
+    with singbox_caddy.singbox_lock():
+        prior = singbox_caddy.inspect_singbox_route(runner, DOMAINS, present=True, paths=PATHS)
+        text = caddy.CADDYFILE.read_text() + "\nforeign.example.com { respond 200 }\n"
+        caddy.CADDYFILE.write_text(text)
+        with pytest.raises(caddy.CaddyError, match="missing or has changed"):
+            singbox_caddy.apply_singbox_route(runner, DOMAINS, present=False, prior=prior)
+    assert caddy.CADDYFILE.read_text() == text
+    assert not host.reloads
+
+
+@pytest.mark.parametrize("drift", ("backup", "current"))
+def test_singbox_refuses_late_publish_drift(
+    host: Host, monkeypatch: pytest.MonkeyPatch, drift: str
+) -> None:
+    base = _seed()
+    host.installed = host.active = host.enabled = True
+    foreign = base + "\nexternal.example.com { respond 200 }\n"
+    off_scope = caddy.CADDYFILE.with_name("external.conf")
+    off_scope.write_text("leave untouched")
+    original_backup = singbox_caddy.backup_file
+
+    def back_up(path: Path) -> Path:
+        backup = original_backup(path)
+        (backup if drift == "backup" else path).write_text(foreign)
+        return backup
+
+    monkeypatch.setattr(singbox_caddy, "backup_file", back_up)
+    with pytest.raises(caddy.CaddyError, match="refusing publish"):
+        _apply_routes(host, present=True)
+    assert caddy.CADDYFILE.read_text() == (foreign if drift == "current" else base)
+    assert off_scope.read_text() == "leave untouched"
+    assert not host.reloads
+
+
+def test_singbox_mixed_sni_and_host_probe_fails_closed(host: Host) -> None:
+    base = _seed()
+    host.installed = host.active = host.enabled = host.https_ready = True
+    host.sni_gate = False
+    with pytest.raises(caddy.CaddyError, match="accepted mismatched Host and SNI"):
+        _apply_routes(host, present=True)
+    assert caddy.CADDYFILE.read_text() == base
+
+
+def test_singbox_enables_service_and_can_detect_boot_drift(host: Host) -> None:
+    _seed()
+    host.installed = host.active = True
+    _apply_routes(host, present=True)
+    assert host.enabled and ["systemctl", "enable", "--no-reload", caddy.UNIT] in host.commands
+    host.boot_link.unlink()
+    runner = Runner(exec_fn=host.run_bounded)
+    with singbox_caddy.singbox_lock():
+        prior = singbox_caddy.inspect_singbox_route(runner, DOMAINS, present=True, paths=PATHS)
+        with pytest.raises(caddy.CaddyError, match="enabled boot state"):
+            singbox_caddy.apply_singbox_route(
+                runner, DOMAINS, present=True, prior=prior, paths=PATHS
+            )
+
+
+@pytest.mark.parametrize("active", (True, False))
+@pytest.mark.parametrize("enable", ("disabled", "enabled-runtime"))
+def test_singbox_removal_preserves_shared_caddy_state(
+    host: Host, active: bool, enable: str
+) -> None:
+    base = _seed()
+    host.installed = host.active = host.enabled = True
+    _apply_routes(host, present=True)
+    host.active = active
+    host.enable_state = enable
+    runner = Runner(exec_fn=host.run_bounded)
+    prior = singbox_caddy.inspect_singbox_route(runner, DOMAINS, present=True, paths=PATHS)
+    host.commands.clear()
+
+    _apply_routes(host, present=False)
+    current = singbox_caddy.inspect_singbox_route(runner, DOMAINS, present=False)
+    singbox_caddy.verify_singbox_transition(prior, current)
+
+    assert host.active == active and host.current_boot_state == enable
+    assert caddy.CADDYFILE.read_text() == base
+    mutations = [cmd[1] for cmd in host.commands if cmd[0] == "systemctl" and cmd[1] != "show"]
+    assert mutations == (["reload"] if active else [])
+
+
+def test_singbox_transition_refuses_changed_base_before_commit(host: Host) -> None:
+    _seed()
+    host.installed = host.active = host.enabled = True
+    runner = Runner(exec_fn=host.run_bounded)
+    prior = singbox_caddy.inspect_singbox_route(runner, DOMAINS, present=False)
+    _apply_routes(host, present=True)
+    current = singbox_caddy.inspect_singbox_route(runner, DOMAINS, present=True, paths=PATHS)
+    singbox_caddy.verify_singbox_transition(prior, current)
+
+    steps = caddy.apply_caddy(runner, site=SITE, upstream="127.0.0.1:9090")
+    assert all(step.status != Status.FAIL for step in steps)
+    changed = singbox_caddy.inspect_singbox_route(runner, DOMAINS, present=True, paths=PATHS)
+    with pytest.raises(caddy.CaddyError, match="outside the owned route pair"):
+        singbox_caddy.verify_singbox_transition(prior, changed)
+
+
+def test_singbox_removal_rollback_does_not_restart_shared_caddy(host: Host) -> None:
+    _seed()
+    host.installed = host.active = host.enabled = True
+    _apply_routes(host, present=True)
+    managed = caddy.CADDYFILE.read_text()
+    host.enabled = False
+    host.commands.clear()
+
+    def execute(cmd: list[str], timeout: float | None) -> subprocess.CompletedProcess[str]:
+        result = host.run_bounded(cmd, timeout)
+        if cmd == ["systemctl", "reload", caddy.UNIT]:
+            host.active = False
+        return result
+
+    runner = Runner(exec_fn=execute)
+    with singbox_caddy.singbox_lock():
+        prior = singbox_caddy.inspect_singbox_route(runner, DOMAINS, present=True, paths=PATHS)
+        with pytest.raises(caddy.CaddyError, match="leaving its service state alone"):
+            singbox_caddy.apply_singbox_route(runner, DOMAINS, present=False, prior=prior)
+    assert not host.active and not host.enabled
+    assert caddy.CADDYFILE.read_text() == managed
+    mutations = [cmd[1] for cmd in host.commands if cmd[0] == "systemctl" and cmd[1] != "show"]
+    assert mutations == ["reload"]
+
+
+def test_singbox_rolls_back_full_pair_on_trusted_websocket_failure(host: Host) -> None:
+    base = _seed()
+    host.installed = host.active = host.enabled = host.https_ready = True
+    host.ws_ok = False
+    with pytest.raises(caddy.CaddyError, match="prior Caddy configuration restored"):
+        _apply_routes(host, present=True)
+    assert host.active and host.enabled and caddy.CADDYFILE.read_text() == base
+    assert len(host.reloads) == 2
+    assert all(domain in host.reloads[0] for domain in DOMAINS)
+    assert host.reloads[-1] == base
+
+
+def test_singbox_failed_fresh_start_never_leaves_packaged_default_active(host: Host) -> None:
+    host.start_ok = False
+    with pytest.raises(caddy.CaddyError, match="prior Caddy configuration restored"):
+        _apply_routes(host, present=True)
+    assert caddy.CADDYFILE.read_text() == DEFAULT
+    assert host.masked and caddy.INSTALL_HOLD.exists() and not host.active
 
 
 def _apply(host: Host) -> list[Status]:

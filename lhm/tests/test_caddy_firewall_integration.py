@@ -81,7 +81,8 @@ class Host:
                     f'users:(("caddy",pid={CADDY_PID},fd={fd})) ino:{inode}{flags}'
                     for port, fd, inode in ((80, 7, 401), (443, 8, 402))
                 )
-            case ["caddy", "adapt", "--config", config, "--adapter", "caddyfile"]:
+            case [binary, "adapt", "--config", config, "--adapter", "caddyfile"]:
+                assert binary == str(caddy.CADDY_BINARY)
                 assert Path(config) == caddy.CADDYFILE
                 out = ADAPTED
             case ["curl", *options, url] if url.startswith("http://127.0.0.1/"):

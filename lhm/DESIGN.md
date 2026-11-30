@@ -22,6 +22,11 @@ lhm query ssh|firewall|fail2ban|services|ports|sysctl|audit|updates|caddy|loggin
 lhm query ports --view exposure [--json]
 lhm query firewall --view exposure [--json]
 lhm check                                    # OK / needs-change / UNKNOWN; cleanup is manual
+lhm install sing-box [--type client|service]
+lhm install sing-box --type service --config ABSOLUTE_CONFIG_PATH
+lhm install sing-box --type service --vless-domain FQDN --trojan-domain FQDN
+lhm update sing-box [--type client|service] [--rollback]
+lhm uninstall sing-box [--type client|service]
 lhm apply updates [--security-only]
 lhm apply updates --maintenance-window 'Sun 03:00-04:00' --timezone UTC
 lhm apply ssh-user NAME --key FILE [--sudo]
@@ -124,6 +129,94 @@ must exercise the actual policy renderer
 with the exact Caddy module and services, including benign traffic, AppSec
 blocking, client identity, outage behavior, and recovery without affecting
 other sites. Unit tests and generated plans are not that evidence.
+
+### sing-box lifecycle
+
+The CLI exposes only the canonical `sing-box` target under `install`, `update`
+and `uninstall`, outside `apply all`. Install defaults to `client`; `--config`
+or the pair `--vless-domain` and `--trojan-domain` are only valid with
+`install --type service` and cannot be combined. Update and uninstall infer a
+single owned installation, but require `--type client|service` when both modes
+are installed; no installed mode is also ambiguous without an explicit type.
+Root is required for mutations, and the lifecycle owns the activation
+confirmation. Dry-run does not download, generate credentials or run the service.
+
+Initial install verifies the archive against the repository bootstrap pin
+(1.14.5 for Linux amd64/arm64). Ordinary update discovers the latest official
+stable release once and verifies the selected artifact before switching.
+Explicit `update --rollback` uses the previous verified local generation
+without network access. This is lifecycle design, not a claim about current
+upstream release status or live validation. Client and service binaries have
+independent paths and ownership receipts. The unit is
+`/etc/systemd/system/sing-box.service`; it uses the dedicated `singbox` user and
+group and a nologin shell. PID 1 runs the candidate's `sing-box check`
+directly as that identity in a bounded transient unit with no capabilities.
+LHM verifies that NSS adds no groups other than the private primary group.
+The check shares the managed unit's filesystem sandbox, including any
+single-file log write exception. Install then enables and starts the managed
+unit (`systemctl enable --now sing-box.service`) and verifies systemd state.
+After each actual start or restart it requires a stable nonzero invocation
+and process identity with no foreign supplementary groups. It waits for
+process-owned configured sockets and the required invocation-scoped INFO
+completion record under one monotonic deadline. In file-log mode, verified
+configured sockets can substitute for that record; no shared file text is
+read as startup evidence. The file-log checkpoint detects rotation and
+truncation only. Errors observed in the scoped journal fail either mode.
+This does not prove protocol or upstream readiness.
+
+`/etc/sing-box` is `root:singbox` mode `0750`, with `config.json` at `0640`
+under the same ownership. `--config` requires a normalized absolute file path.
+External and unmanaged config inputs must be `root:root` without group or other
+access. An explicit repeat at the canonical path may instead verify the
+managed target. LHM
+does not overwrite differing canonical content. Checked service files and
+directories reject extended POSIX access ACLs; checked directories also
+reject default ACLs. If LHM cannot verify the ACLs, it refuses the path.
+LHM refuses to change an existing config directory's group or mode when it
+contains entries other than `config.json`.
+
+stdout and stderr go to the journal; optional `log.output` must name a direct
+child of `/var/log/sing-box`. The log directory is `root:singbox` mode `0750`
+and the file is `singbox:singbox` mode `0640`. `ReadWritePaths` exposes the
+file, not the directory. LHM does not rotate logs. Rename-and-recreate
+requires an administrator to set the required ownership and mode and restart
+the service with a timeout. LHM compares the live service's mounted log inode
+to the host file and refuses a mismatch. With no capabilities granted, TUN,
+transparent proxying, network administration, and privileged listeners are unsupported;
+LHM does not configure the firewall or routing.
+
+Install and update validate service config with the staged replacement binary
+before switching the fixed executable. Update preserves active and enabled
+states and restarts only an
+already-active unit. If an update fails after switching binaries, attempt to
+restore the previous binary and verify the prior runtime state. Uninstall
+removes the mode's version history with its ownership receipt, leaving no
+high-water mark to block a later pinned install. Service uninstall stops and
+disables the unit before removing managed files; it retains config (including
+credentials), logs, and account.
+
+Ownership receipts match binary and unit digests before modification. Reject
+unmanaged targets and never switch modes to work around a failure. The
+lifecycle rechecks the reviewed state under a shared lock before changing it.
+If recovery cannot complete, the pending transaction blocks subsequent changes
+to that mode; the operator must inspect it rather than blindly retry.
+
+The Caddy profile binds two distinct exact hostnames and independently generated
+UUIDv4 WebSocket paths to VLESS on `127.0.0.1:10001` and Trojan on
+`127.0.0.1:10002`. The profile receipt binds those pairs to the canonical
+configuration digest; neither receipt nor journal stores authentication
+credentials. Under the lifecycle lock and then the Caddy lock, one durable
+pending transaction covers backend activation and both routes. Caddy is
+published only after local backend readiness and loses just the owned routes
+before backend removal, without starting an inactive Caddy or changing its boot
+state. The Caddy locks serialize cooperating LHM writers;
+checks immediately before publication detect drift but are not a file
+compare-and-swap. Do not edit the Caddyfile directly during a transaction.
+A failure or uncertain rollback reports failure and
+leaves unresolved state for inspection. A confirmed local configuration may
+still have trusted HTTPS pending ACME; no DNS or firewall rules are changed.
+On a freshly committed profile, a separate foreground terminal opt-in can
+display credentials without passing them through the normal report.
 
 ## Execution model
 

@@ -28,6 +28,7 @@ from lhm.modules import firewall as firewall_module
 from lhm.modules import logging as logging_module
 from lhm.modules import sandbox as sandbox_module
 from lhm.modules import services as services_module
+from lhm.modules import singbox as singbox_module
 from lhm.modules import ssh as ssh_module
 from lhm.modules import sysctl as sysctl_module
 from lhm.modules import updates as updates_module
@@ -43,6 +44,7 @@ EXIT_ABORT = 3
 
 _SSH_CONFIRM_HINT = "Run only after an independent, non-multiplexed SSH key login."
 _SSH_RECOVER_HINT = "Run from the console: your SSH connection may drop."
+_SINGBOX_ACTIONS = ("install", "update", "uninstall")
 
 QueryTable = tuple[list[str], list[list[str]], dict[str, Any], list[RowColor]]
 
@@ -88,7 +90,9 @@ def _add_global_flags(parser: argparse.ArgumentParser, *, suppress: bool = False
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(prog="lhm", description="Linux hardening and management")
+    parser = argparse.ArgumentParser(
+        prog="lhm", description="Linux hardening and management", allow_abbrev=False
+    )
     _add_global_flags(parser)
     commands = parser.add_subparsers(dest="command", required=True)
 
@@ -139,6 +143,34 @@ def build_parser() -> argparse.ArgumentParser:
     )
     ssh_recover.add_argument("txid", metavar="ID", help="failed or interrupted transaction ID")
     _add_global_flags(ssh_recover, suppress=True)
+
+    for action in _SINGBOX_ACTIONS:
+        lifecycle = commands.add_parser(
+            action, help=f"{action} managed software", allow_abbrev=False
+        )
+        targets = lifecycle.add_subparsers(dest="software", required=True)
+        leaf = targets.add_parser("sing-box", help=f"{action} sing-box", allow_abbrev=False)
+        _add_global_flags(leaf, suppress=True)
+        mode_help = (
+            "default: client" if action == "install" else "default: infer the installed mode"
+        )
+        leaf.add_argument("--type", dest="mode", choices=("client", "service"), help=mode_help)
+        if action == "install":
+            leaf.add_argument("--config", type=Path, metavar="FILE", help="service config file")
+            leaf.add_argument(
+                "--vless-domain",
+                metavar="FQDN",
+                help="Caddy HTTPS hostname for VLESS (requires --trojan-domain; not with --config)",
+            )
+            leaf.add_argument(
+                "--trojan-domain",
+                metavar="FQDN",
+                help="Caddy HTTPS hostname for Trojan (requires --vless-domain; not with --config)",
+            )
+        elif action == "update":
+            leaf.add_argument(
+                "--rollback", action="store_true", help="restore the prior release offline"
+            )
 
     apply_parser = commands.add_parser("apply", help="apply one module or all of them")
     apply_targets = apply_parser.add_subparsers(dest="module", required=True)
@@ -1515,9 +1547,61 @@ def _handle_waf_preview(path: Path, as_json: bool) -> int:
     return EXIT_OK
 
 
+def _handle_singbox(args: argparse.Namespace, runner: Runner, as_json: bool) -> int:
+    if not runner.dry_run and not is_root():
+        print(
+            f"lhm: {args.command} requires root (refusing; use --dry-run to plan)", file=sys.stderr
+        )
+        return EXIT_FAIL
+    with redirect_stdout(sys.stderr) if as_json else nullcontext():
+        if runner.dry_run:
+            print("dry-run: no changes will be made")
+        if getattr(args, "rollback", False):
+            results = singbox_module.lifecycle(
+                runner, action="update", mode=args.mode, rollback=True
+            )
+        else:
+            domains = getattr(args, "domains", None)
+            display = (
+                domains is not None
+                and not as_json
+                and not runner.dry_run
+                and not runner.verbose
+                and all(
+                    stream is not None and stream.isatty()
+                    for stream in (sys.stdin, sys.stdout, sys.stderr)
+                )
+            )
+            results = singbox_module.lifecycle(
+                runner,
+                action=args.command,
+                mode=args.mode,
+                config=getattr(args, "config", None),
+                domains=domains,
+                display_credentials=display,
+            )
+    print_steps(results, as_json=as_json)
+    if any(result.status is Status.ABORTED for result in results):
+        return EXIT_ABORT
+    return EXIT_FAIL if any(result.status is Status.FAIL for result in results) else EXIT_OK
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+    if args.command == "install":
+        vless, trojan = args.vless_domain, args.trojan_domain
+        if (vless is None) != (trojan is None):
+            parser.error("--vless-domain and --trojan-domain must be supplied together")
+        if args.config is not None and args.mode != "service":
+            parser.error("--config requires --type service")
+        if vless is not None and trojan is not None:
+            if args.mode != "service" or args.config is not None:
+                parser.error("domain flags require --type service and cannot be used with --config")
+            try:
+                args.domains = singbox_module.validate_domains((vless, trojan))
+            except singbox_module.SingboxError as exc:
+                parser.error(str(exc))
     waf_preview = args.command == "apply" and args.module == "waf"
     if waf_preview and not args.dry_run:
         parser.error("apply waf requires --dry-run; live WAF changes are unavailable")
@@ -1572,6 +1656,8 @@ def main(argv: list[str] | None = None) -> int:
                 return _handle_rollback(args, runner)
             if args.command in ("ssh-confirm", "ssh-recover"):
                 return _handle_ssh_watchdog(args, runner, as_json)
+            if args.command in _SINGBOX_ACTIONS:
+                return _handle_singbox(args, runner, as_json)
             return _handle_apply(args, runner, as_json)
     except NotImplementedError as exc:
         print(f"lhm: module '{exc}' not yet implemented", file=sys.stderr)

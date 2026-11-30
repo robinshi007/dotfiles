@@ -1,4 +1,4 @@
-"""Install and manage a single Caddy HTTPS reverse proxy."""
+"""Install and manage Caddy's LHM-owned HTTPS sites."""
 
 import hashlib
 import ipaddress
@@ -42,6 +42,10 @@ ACCESS_LOG = Path("/var/log/caddy/access.log")
 ROLL_SIZE = "100MiB"
 ROLL_KEEP = 10
 MARKER = "# lhm-managed Caddyfile"
+_EMPTY_MARKER = "# lhm-managed Caddyfile (no base site)"
+_SINGBOX_MARKER = "# lhm-managed sing-box route: "
+_SINGBOX_UPSTREAMS = ("127.0.0.1:10001", "127.0.0.1:10002")
+_WS_PATH = re.compile(r"/[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}")
 ROOT_UID = 0
 _SERVICE_FIELDS = "ActiveState,UnitFileState,LoadState,InvocationID,MainPID"
 _NO_UNIT_OVERRIDES = (
@@ -137,6 +141,12 @@ def _upstream(value: str) -> str:
     raise CaddyError("upstream must be a loopback host:port (e.g. 127.0.0.1:8080 or [::1]:8080)")
 
 
+def _check_base_upstream(upstream: str) -> None:
+    port = _upstream(upstream).rsplit(":", 1)[1]
+    if any(port == reserved.rsplit(":", 1)[1] for reserved in _SINGBOX_UPSTREAMS):
+        raise CaddyError("Caddy base upstream uses a reserved sing-box loopback port")
+
+
 def desired_conf(*, site: str, upstream: str) -> str:
     return render_template(
         "Caddyfile.tmpl",
@@ -147,6 +157,77 @@ def desired_conf(*, site: str, upstream: str) -> str:
         roll_size=ROLL_SIZE,
         roll_keep=str(ROLL_KEEP),
     )
+
+
+def _singbox_paths(paths: tuple[str, str] | None) -> tuple[str, str]:
+    if (
+        paths is None
+        or len(paths) != 2
+        or paths[0] == paths[1]
+        or not all(_WS_PATH.fullmatch(path) for path in paths)
+    ):
+        raise CaddyError("sing-box route requires two distinct canonical /UUIDv4 paths")
+    return paths
+
+
+def _singbox_domains(domains: tuple[str, str]) -> tuple[str, str]:
+    if len(domains) != 2:
+        raise CaddyError("sing-box requires VLESS and Trojan domains")
+    vless, trojan = map(_site, domains)
+    if vless == trojan:
+        raise CaddyError("VLESS and Trojan domains must be distinct")
+    return vless, trojan
+
+
+def _singbox_site(domain: str, path: str, upstream: str) -> str:
+    # Match the original request URI, not Caddy's normalized path. Do not
+    # strip the prefix or rewrite the query before proxying.
+    match = f'({{http.request.uri}} == "{path}" || {{http.request.uri}}.startsWith("{path}?"))'
+    return (
+        f"\nhttp://{domain} {{\n\t@ws expression `{match}`\n\theader -Server\n"
+        f"\troute {{\n\t\tredir @ws https://{domain}{{uri}} 308\n\t\trespond 404\n\t}}\n}}\n\n"
+        f"{domain} {{\n"
+        "\ttls {\n\t\tprotocols tls1.2 tls1.3\n\t}\n"
+        f'\t@wrong_sni expression `{{http.request.tls.server_name}} != "{domain}"`\n'
+        f"\t@ws expression `{match}`\n"
+        "\theader -Server\n"
+        "\trequest_header -Forwarded\n\trequest_header -X-Real-IP\n"
+        "\trequest_header -X-Forwarded-*\n"
+        "\troute {\n\t\trespond @wrong_sni 421\n"
+        f"\t\treverse_proxy @ws {upstream}\n\t\trespond 404\n\t}}\n}}\n"
+    )
+
+
+@dataclass(frozen=True)
+class _ManagedConfig:
+    base: tuple[str, str] | None
+    singbox_domains: tuple[str, str] | None
+    singbox_paths: tuple[str, str] | None = None
+
+    def render(self) -> str:
+        if self.base is None:
+            base = (
+                f"{_EMPTY_MARKER}\n{{\n\tadmin unix/{ADMIN_SOCKET}\n"
+                "\tauto_https disable_redirects\n}\n\n"
+                "http:// {\n\theader -Server\n\trespond 404\n}\n\n"
+                "https:// {\n\theader -Server\n\trespond 404\n}\n"
+            )
+        else:
+            site, upstream = self.base
+            base = desired_conf(site=site, upstream=upstream)
+        if self.singbox_domains is None:
+            return base
+        domains = _singbox_domains(self.singbox_domains)
+        paths = _singbox_paths(self.singbox_paths)
+        if self.base is not None:
+            if _site(self.base[0]) in domains:
+                raise CaddyError("Caddy base site collides with a managed sing-box domain")
+            _check_base_upstream(self.base[1])
+        sites = "".join(
+            _singbox_site(domain, path, upstream)
+            for domain, path, upstream in zip(domains, paths, _SINGBOX_UPSTREAMS, strict=True)
+        )
+        return f"{base}\n{_SINGBOX_MARKER}{' '.join((*domains, *paths))}\n{sites}"
 
 
 @contextmanager
@@ -188,18 +269,38 @@ def _sync_dir(directory: Path) -> None:
         os.fsync(fd)
 
 
-def _managed_settings(text: str | None) -> tuple[str, str] | None:
-    if text is not None:
-        lines = text.splitlines()
-        if len(lines) >= 3 and lines[0] == MARKER:
-            site = lines[1].removeprefix("# site: ")
-            upstream = lines[2].removeprefix("# upstream: ")
-            try:
-                if text == desired_conf(site=site, upstream=upstream):
-                    return site, upstream
-            except CaddyError:
-                pass
+def _managed_config(text: str | None) -> _ManagedConfig | None:
+    if not text:
+        return None
+    lines = text.splitlines()
+    if lines[0] == _EMPTY_MARKER:
+        base = None
+    elif len(lines) >= 3 and lines[0] == MARKER:
+        base = (lines[1].removeprefix("# site: "), lines[2].removeprefix("# upstream: "))
+    else:
+        return None
+    route = next(
+        (line.removeprefix(_SINGBOX_MARKER) for line in lines if line.startswith(_SINGBOX_MARKER)),
+        None,
+    )
+    if route is None:
+        config = _ManagedConfig(base, None)
+    else:
+        parts = route.split()
+        if len(parts) != 4:
+            return None
+        config = _ManagedConfig(base, (parts[0], parts[1]), (parts[2], parts[3]))
+    try:
+        if config.render() == text:
+            return config
+    except CaddyError:
+        pass
     return None
+
+
+def _managed_settings(text: str | None) -> tuple[str, str] | None:
+    config = _managed_config(text)
+    return config.base if config is not None else None
 
 
 def _read_managed() -> tuple[str, str] | None:
@@ -251,8 +352,7 @@ def _mask_on_disk() -> bool:
             return False
 
 
-def _verify_exec(runner: Runner) -> Path:
-    _check_unit_dropins(runner)
+def _verify_binary() -> None:
     with _trusted_dir(CADDY_BINARY.parent) as parent:
         binary = os.stat(CADDY_BINARY.name, dir_fd=parent, follow_symlinks=False)
         if (
@@ -262,6 +362,11 @@ def _verify_exec(runner: Runner) -> Path:
             or not binary.st_mode & stat.S_IXUSR
         ):
             raise CaddyError(f"unsafe Caddy service executable: {CADDY_BINARY}")
+
+
+def _verify_exec(runner: Runner) -> Path:
+    _check_unit_dropins(runner)
+    _verify_binary()
     output = runner.capture(["systemctl", "show", "--all", f"--property={_EXEC_FIELDS}", UNIT])
     fields = dict(line.split("=", 1) for line in output.splitlines() if "=" in line)
     if fields.get("NeedDaemonReload") != "no":
@@ -484,7 +589,9 @@ def _fingerprint(text: str) -> str:
 
 def _expected(runner: Runner, config: Path) -> str:
     return _fingerprint(
-        runner.capture(["caddy", "adapt", "--config", str(config), "--adapter", "caddyfile"])
+        runner.capture(
+            [str(CADDY_BINARY), "adapt", "--config", str(config), "--adapter", "caddyfile"]
+        )
     )
 
 
@@ -517,8 +624,12 @@ def _runtime_json(pid: int) -> str:
     raise CaddyError("Caddy admin response exceeded the size limit")
 
 
-def _verify_runtime(runner: Runner, expected: str) -> tuple[str, str]:
+def _verify_runtime(
+    runner: Runner, expected: str, *, require_enabled: bool = False
+) -> tuple[str, str]:
     before = _service(runner)
+    if require_enabled and before.enable != "enabled":
+        raise CaddyError(f"could not verify enabled boot state of {UNIT}")
     if (
         not before.active
         or before.load != "loaded"
@@ -537,6 +648,8 @@ def _verify_runtime(runner: Runner, expected: str) -> tuple[str, str]:
     if _fingerprint(runtime) != expected:
         raise CaddyError("running Caddy config differs from the validated config")
     after = _service(runner)
+    if require_enabled and after.enable != "enabled":
+        raise CaddyError(f"could not verify enabled boot state of {UNIT}")
     if (
         not after.active
         or after.load != "loaded"
@@ -545,6 +658,17 @@ def _verify_runtime(runner: Runner, expected: str) -> tuple[str, str]:
     ):
         raise CaddyError(f"{UNIT} changed invocation during verification")
     return after.invocation_id, hashlib.sha256(runtime.rstrip("\n").encode("utf-8")).hexdigest()
+
+
+def _checked_runtime(runner: Runner, before: _Service) -> str | None:
+    if not before.active:
+        return None
+    _verify_exec(runner)
+    expected = _expected(runner, CADDYFILE)
+    invocation, _ = _verify_runtime(runner, expected)
+    if invocation != before.invocation_id:
+        raise CaddyError("running Caddy invocation changed; refusing to overwrite it")
+    return expected
 
 
 def running_config_fingerprint(runner: Runner) -> RunningConfig | None:
@@ -725,6 +849,27 @@ def _staged(content: str) -> Iterator[Path]:
         path.unlink(missing_ok=True)
 
 
+def _validate_staged(runner: Runner, staged: Path) -> str:
+    # Validation provisions configured files. Use the service account
+    # both to test permissions and to avoid root-owned state.
+    runner.run(
+        [
+            "runuser",
+            "-u",
+            "caddy",
+            "--",
+            str(CADDY_BINARY),
+            "validate",
+            "--config",
+            str(staged),
+            "--adapter",
+            "caddyfile",
+        ],
+        timeout=15,
+    )
+    return _expected(runner, staged)
+
+
 def _restore(
     runner: Runner,
     *,
@@ -735,6 +880,7 @@ def _restore(
     previous_fingerprint: str | None,
     was_held: bool,
     boot_enable: _BootEnable | None,
+    restore_service: bool = True,
 ) -> None:
     errors: list[str] = []
 
@@ -745,14 +891,14 @@ def _restore(
         except (CommandError, OSError, ValueError, KeyboardInterrupt) as exc:
             errors.append(f"{action} failed: {exc or 'interrupted'}")
 
-    if not before.active:
+    if restore_service and not before.active:
         with attempt("stop"):
             if _service(runner).active:
                 _verify_exec(runner)
                 runner.run(["systemctl", "stop", UNIT])
 
     barrier_armed = False
-    if was_held:
+    if restore_service and was_held:
         # Restore boot state while the validated candidate is still on disk.
         # If the mask was never released, keep it: systemd hides the vendor
         # enable symlinks while masked and cannot remove them by unit name.
@@ -765,7 +911,7 @@ def _restore(
         with attempt("persistent start barrier"):
             _set_hold(runner, held=True, require_inactive=False)
             barrier_armed = True
-    else:
+    elif restore_service:
         with attempt("boot-state restore"):
             if boot_enable is not None:
                 boot_enable.restore_without_unit(runner)
@@ -784,19 +930,30 @@ def _restore(
             if backup is None:
                 remove_file(CADDYFILE)
             else:
-                rollback_file(CADDYFILE, backup=backup)
+
+                def check_restore(staged: Path) -> None:
+                    if _read(staged) != previous or _read(CADDYFILE) != desired:
+                        raise CaddyError("Caddyfile or backup changed; refusing rollback")
+
+                rollback_file(CADDYFILE, backup=backup, check_copy=check_restore)
             _sync_dir(CADDYFILE.parent)
         if _read(CADDYFILE) != previous:
             raise CaddyError("rolled-back Caddyfile could not be verified")
         config_restored = True
 
     with attempt("active-state restore"):
+        if not restore_service and _service(runner) != before:
+            raise CaddyError(f"{UNIT} changed during rollback; leaving its service state alone")
         if before.active and previous_fingerprint is not None:
             if config_restored:
                 _verify_exec(runner)
-                runner.run(["systemctl", "reload" if _service(runner).active else "start", UNIT])
+                action = "reload" if not restore_service or _service(runner).active else "start"
+                runner.run(["systemctl", action, UNIT])
             _verify_runtime(runner, previous_fingerprint)
-        if _service(runner).active != before.active:
+        observed = _service(runner)
+        if not restore_service and observed != before:
+            raise CaddyError(f"could not preserve the previous service state of {UNIT}")
+        if observed.active != before.active:
             raise CaddyError(f"could not restore the previous active state of {UNIT}")
     if was_held and barrier_armed and errors:
         errors.append("persistent start barrier verified")
@@ -828,23 +985,7 @@ def _publish(
             _verify_exec(runner)
         _prepare_log(runner)
         with _staged(desired) as staged:
-            # validate provisions the configured log writer. Use the service's
-            # account to check permission and avoid creating a root-owned log.
-            runner.run(
-                [
-                    "runuser",
-                    "-u",
-                    "caddy",
-                    "--",
-                    "caddy",
-                    "validate",
-                    "--config",
-                    staged,
-                    "--adapter",
-                    "caddyfile",
-                ],
-            )
-            expected = _expected(runner, staged)
+            expected = _validate_staged(runner, staged)
             if _read(CADDYFILE) != previous:
                 raise CaddyError(f"{CADDYFILE} changed during validation")
             if changed or not before.active:
@@ -856,6 +997,10 @@ def _publish(
             if changed:
                 if previous is not None:
                     backup = backup_file(CADDYFILE)
+                    if _read(backup) != previous:
+                        raise CaddyError("Caddy backup differs from preflight; refusing publish")
+                if _read(CADDYFILE) != previous:
+                    raise CaddyError("Caddyfile changed after preflight; refusing publish")
                 attempted = True
                 os.replace(staged, CADDYFILE)
                 _sync_dir(CADDYFILE.parent)
@@ -864,6 +1009,7 @@ def _publish(
                     CADDYFILE,
                     old=previous,
                     new=desired,
+                    secret=_SINGBOX_MARKER in desired,
                 )
         attempted = True
         if held:
@@ -938,9 +1084,10 @@ def apply_caddy(
 ) -> list[StepResult]:
     try:
         previous = _read(CADDYFILE)
-        settings = _managed_settings(previous)
+        config = _managed_config(previous)
+        settings = config.base if config is not None else None
         held = _installation_held()
-        if previous is not None and settings is None and not held:
+        if previous is not None and config is None and not held:
             raise CaddyError(f"refusing to overwrite unmanaged {CADDYFILE}")
         if settings is not None:
             site = settings[0] if site is None else site
@@ -948,7 +1095,11 @@ def apply_caddy(
         if site is None or upstream is None:
             raise CaddyError("first apply requires both --site and --upstream")
         selected_site, selected_upstream = _site(site), _upstream(upstream)
-        desired = desired_conf(site=selected_site, upstream=selected_upstream)
+        desired = _ManagedConfig(
+            (selected_site, selected_upstream),
+            config.singbox_domains if config else None,
+            config.singbox_paths if config else None,
+        ).render()
         plan = [
             f"Plan (caddy): {selected_site} -> {selected_upstream}",
             f"  - install {PACKAGE} and curl if needed, holding Caddy during install",
@@ -987,7 +1138,7 @@ def apply_caddy(
             installed = backend.pkg_installed(PACKAGE)
             have_curl = backend.pkg_installed("curl")
             before = _service(runner)
-            if before.active and (settings is None or not installed or held):
+            if before.active and (config is None or not installed or held):
                 raise CaddyError(f"refusing to take over active {UNIT} without a managed config")
             if not installed and not held and before.load != "not-found":
                 raise CaddyError(f"refusing to mask a pre-existing {UNIT}")
@@ -997,11 +1148,7 @@ def apply_caddy(
                 and before.enable not in {"enabled", "enabled-runtime", "disabled"}
             ):
                 raise CaddyError(f"refusing to change unexpected enable state of {UNIT}")
-            if (
-                previous is not None
-                and settings is None
-                and not _packaged_default(runner, previous)
-            ):
+            if previous is not None and config is None and not _packaged_default(runner, previous):
                 raise CaddyError(f"refusing to overwrite unmanaged {CADDYFILE}")
             if held or not installed:
                 _check_unit_dropins(runner)
@@ -1020,14 +1167,7 @@ def apply_caddy(
                 previous = after_install
             elif not have_curl:
                 backend.install(["curl"])
-            previous_fingerprint = None
-            if before.active:
-                verified = running_config_fingerprint(runner)
-                if verified is None or verified.invocation_id != before.invocation_id:
-                    raise CaddyError(
-                        "running Caddy config could not be verified; refusing to overwrite it"
-                    )
-                previous_fingerprint = verified.fingerprint
+            previous_fingerprint = _checked_runtime(runner, before)
             with locked_target(CADDYFILE):
                 return _publish(
                     runner,
@@ -1055,7 +1195,11 @@ def inspect(runner: Runner, *, probe_package: bool = True) -> dict[str, object]:
         service = _service(runner)
     except CommandError, ValueError:
         service = None
-    settings = _read_managed()
+    try:
+        config = _managed_config(_read(CADDYFILE))
+    except OSError, ValueError:
+        config = None
+    settings = config.base if config is not None else None
     try:
         held = _installation_held()
     except OSError, ValueError:
@@ -1067,9 +1211,10 @@ def inspect(runner: Runner, *, probe_package: bool = True) -> dict[str, object]:
         "enabled": service.enable in {"enabled", "enabled-runtime"} if service else None,
         "config": str(CADDYFILE),
         "config_present": CADDYFILE.exists() or CADDYFILE.is_symlink(),
-        "managed": settings is not None,
+        "managed": config is not None,
         "site": settings[0] if settings else None,
         "upstream": settings[1] if settings else None,
+        "singbox_domains": config.singbox_domains if config else None,
         "access_log": str(ACCESS_LOG) if settings else None,
         "access_log_present": ACCESS_LOG.is_file() and not ACCESS_LOG.is_symlink()
         if settings
