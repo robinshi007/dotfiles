@@ -1,8 +1,8 @@
 """Apply modules, with the default modules in DESIGN.md execution order.
 
 ``services`` (``apply cleanup-services``) is interactive, so ``apply all``
-deliberately skips it. Caddy and app-service are resolved only when requested
-explicitly.
+deliberately skips it. Caddy, app-service, and swap are resolved only when
+requested explicitly.
 """
 
 from dataclasses import dataclass
@@ -71,6 +71,17 @@ APPLY_ALL_ORDER: tuple[str, ...] = tuple(
 )
 
 
+class _SwapModule:
+    name = "swap"
+    description = "add swap if below the host target"
+    implemented = True
+
+    def apply(self, runner: Runner) -> list[StepResult]:
+        from lhm.modules import swap
+
+        return swap.apply(runner)
+
+
 def resolve(name: str) -> Module | AppServiceModule | None:
     if name == "caddy":
         from lhm.modules.caddy import CaddyModule
@@ -80,6 +91,8 @@ def resolve(name: str) -> Module | AppServiceModule | None:
         from lhm.modules.app_service import AppServiceModule
 
         return AppServiceModule()
+    if name == "swap":
+        return _SwapModule()
     for module in MODULES:
         if module.name == name:
             return module

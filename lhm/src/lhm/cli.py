@@ -65,7 +65,10 @@ QUERY_TARGETS = (
 def _add_global_flags(parser: argparse.ArgumentParser, *, suppress: bool = False) -> None:
     default = argparse.SUPPRESS if suppress else False
     parser.add_argument(
-        "--dry-run", action="store_true", default=default, help="plan only, no writes or commands"
+        "--dry-run",
+        action="store_true",
+        default=default,
+        help="plan only, no writes or mutating commands",
     )
     parser.add_argument(
         "--json", action="store_true", default=default, help="machine-readable output"
@@ -296,6 +299,8 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="NAME",
         help="expected state directory name (must match unit stem)",
     )
+    swap = apply_targets.add_parser("swap", help="add swap if below the host target")
+    _add_global_flags(swap, suppress=True)
     all_parser = apply_targets.add_parser(
         "all",
         help=(
@@ -303,7 +308,7 @@ def build_parser() -> argparse.ArgumentParser:
             "(updates, ssh, firewall, fail2ban, sysctl, sandbox, logging, audit, "
             "alert, backup); cleanup-services is excluded because it is interactive; "
             "ssh is skipped unless --ssh-user and --key are given; "
-            "Caddy setup and app-service require explicit commands"
+            "Caddy setup, app-service, and swap require explicit commands"
         ),
     )
     _add_global_flags(all_parser, suppress=True)
@@ -1255,7 +1260,7 @@ def _run_module(
     # Keep progress separate from the terminal hardening results.
     hardening = name == "ssh" and options.get("command") == "ssh-hardening"
     redirect_progress = (hardening and (as_json or not runner.dry_run)) or (
-        name == "app-service" and as_json
+        name in {"app-service", "swap"} and as_json
     )
     try:
         with redirect_stdout(sys.stderr) if redirect_progress else nullcontext():

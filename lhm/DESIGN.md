@@ -35,12 +35,13 @@ lhm apply fail2ban [--bantime 8h] [--findtime 30m] [--maxretry 3] [--caddy-maxre
 lhm apply caddy --site HOSTNAME --upstream LOOPBACK:PORT
 lhm apply waf --policy FILE --dry-run [--json]
 lhm apply cleanup-services                   # interactive per-item selection
+lhm apply swap [--dry-run]                    # explicit opt-in; never in apply all
 lhm apply sysctl
 lhm apply sandbox [SERVICE]...               # fixed whitelist only
 lhm apply logging [--profile server]
 lhm apply audit | alert --webhook URL | backup --target PATH
 lhm apply all --webhook URL --target PATH [--ssh-user NAME --key FILE] [--security-only] [--caddy]
-                                              # no ssh-hardening, cleanup-services or Caddy setup
+                                              # no ssh-hardening, cleanup-services, Caddy setup or swap
 lhm rollback FILE                            # restore newest .bak[.N]
 
 Global: --dry-run  --json  --verbose  --color auto|always|never.
@@ -137,7 +138,32 @@ For `apply cleanup-services`, selecting units is input to the plan, not confirma
 where supported for unattended root runs and the integration suite
 (`lhm/integration/`). It is not a CLI flag and never bypasses the idempotency
 check or the dry-run guarantee. `ssh-confirm`, `ssh-recover`,
-`apply cleanup-services` and SSH chmod plans do not honor it.
+`apply cleanup-services`, `apply swap` and SSH chmod plans do not honor it.
+
+### Swap provisioning
+
+Swap is an explicit apply target, outside the default module order and the
+aggregate `check` audit. A live run that needs changes requires root, displays
+the plan before mutating state, and requires a TTY and one exact `y`. Dry-run
+uses local read-only evidence (including the offline systemd `.swap` unit-file
+inventory), never confirms or mutates, and returns `PLANNED`, `SKIPPED` for an
+already-met target, or `FAIL` when evidence or safety checks prevent a plan.
+
+For RAM of up to 2 GiB, the active swap target equals RAM; the next inclusive
+RAM bounds of 8 GiB and 32 GiB target 2 GiB and 4 GiB respectively; larger
+hosts target 8 GiB. Count existing active bytes from `/proc/swaps` and never
+resize or disable existing swap. A positive deficit is rounded up to a page
+and given one header page at `/swapfile.lhm`. The verified writable ext4 or
+XFS root filesystem must retain `max(2 GiB, ceil(total_bytes / 10))` available
+bytes after provisioning. Refuse insufficient space rather than reducing the
+allocation.
+
+Reconcile known boot sources in `/etc/fstab` and systemd `.swap` units with
+active swap; refuse inactive or unverifiable persistent sources. After
+confirmation recheck state under the fstab lock. Verify activation in
+`/proc/swaps` before committing persistence, then atomically replace and
+verify `/etc/fstab` separately, retaining a backup. This checks configuration,
+not actual activation after reboot.
 
 ## Safety rules
 

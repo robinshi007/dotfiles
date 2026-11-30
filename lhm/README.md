@@ -14,13 +14,13 @@ Safety-first design:
   never 0. `LHM_CONFIRM_BYPASS=1`
   (exactly `1`, no padding) skips only the prompt on operations that support
   the bypass for unattended root runs / CI. `ssh-confirm`, `ssh-recover`, and
-  `apply cleanup-services` do not honor it, nor does `ssh-hardening` when
+  `apply cleanup-services` and `apply swap` do not honor it, nor does `ssh-hardening` when
   its plan includes chmod.
 - **Backups before edits** — any modified file is backed up first (`name.ext.bak`,
   then `.bak.1`, `.bak.2`...; existing backups are never overwritten).
 - **Drop-in configs preferred** — sshd/sysctl/systemd/audit use `.d/` drop-ins
   (remove the file to revert); appends to main files use marked comment blocks.
-- **Dry-run everywhere** — `--dry-run` records a plan and executes nothing.
+- **Dry-run everywhere** — `--dry-run` plans without writes or mutating commands.
 - **Verify after apply** — every module validates its result (`sshd -T`,
   `ss -tlnp` actual listen port, `ufw status`, `augenrules --check`, ...) and
   reports PASS/FAIL; sshd writes are gated by `sshd -t` (and `sshd -T`, including
@@ -174,6 +174,7 @@ lhm apply fail2ban [--bantime 8h] [--findtime 30m] [--maxretry 3] [--caddy-maxre
 lhm apply caddy --site example.com --upstream 127.0.0.1:8080
 lhm apply waf --policy FILE --dry-run [--json]
 lhm apply cleanup-services      # interactive: pick services/ports to disable
+lhm apply swap [--dry-run]       # explicit, plan-first swap provisioning
 lhm apply sysctl
 lhm apply sandbox [ssh|nginx|fail2ban]...
 lhm apply app-service myapp.service [--user myapp] [--group myapp] [--state-directory myapp]
@@ -183,7 +184,7 @@ lhm apply logging [--profile server]
 lhm apply alert --webhook URL   # https only
 lhm apply backup --target /var/backups/lhm
 lhm apply all --webhook URL --target PATH [--ssh-user NAME --key FILE] [--security-only] [--caddy]
-                                # no ssh-hardening, cleanup-services, Caddy setup or app-service
+                                # no ssh-hardening, cleanup-services, Caddy setup, app-service or swap
 lhm rollback FILE               # restore LHM's newest .bak[.N] (one prompt)
 
 # globals: --dry-run --json --verbose --color auto|always|never
@@ -511,6 +512,45 @@ unavailable values as `null`. The text table uses readable units and
 distinguishes `unknown` from zero and `n/a (no swap)`. Dry-run skips the timed
 CPU sample and does not execute the disk commands, but still reads local procfs
 data. A skipped probe is not evidence that a resource is absent.
+
+### Swap provisioning
+
+Preview with `lhm apply swap --dry-run`. It reads local state, including a
+read-only systemd unit-file inventory, but does not prompt, allocate, activate
+swap or write files. If the target is already met and the evidence is
+consistent, the command reports `SKIPPED`; if it cannot establish a safe plan,
+it reports `FAIL` rather than guessing. To make changes, run `lhm apply swap`
+as root on a terminal, review the plan, and answer one exact `y`. Without a TTY
+or confirmation, a live run that needs changes aborts (exit 3); the environment
+bypass is not accepted. Swap provisioning is never part of `apply all`.
+
+The target is based on Linux's reported total RAM:
+
+| RAM | Target active swap |
+| --- | --- |
+| Up to 2 GiB | Same as RAM |
+| Over 2 GiB through 8 GiB | 2 GiB |
+| Over 8 GiB through 32 GiB | 4 GiB |
+| Over 32 GiB | 8 GiB |
+
+Existing active swap counts toward the target. `lhm` only allocates enough to
+cover the deficit, plus page rounding and the swap header, at `/swapfile.lhm`
+on a verified writable ext4 or XFS root filesystem. It does not resize or
+disable existing swap. The allocation must leave at least the greater of
+2 GiB and 10% of the filesystem's total capacity available. If there is not
+enough room for the full deficit and that reserve, `lhm` refuses rather than
+provisioning less.
+
+`lhm` verifies activation in `/proc/swaps` and separately checks the updated
+`/etc/fstab` for persistence. Inactive or unverifiable persistent swap is a
+refusal, not capacity credited toward the target. Verifying the boot
+configuration is not a reboot test.
+
+Acceptance on a disposable Ubuntu 24.04 guest with ext4: the observed dry run
+exited 0 and left state unchanged. Separately, the operator reported `SKIPPED`
+for `lhm apply swap` and explicitly marked guest acceptance as passed. No
+post-reboot output or metrics were captured. XFS remains unverified, and no host
+deployment was performed.
 
 ### Supported entry point
 
