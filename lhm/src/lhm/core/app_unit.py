@@ -8,9 +8,10 @@ import re
 import stat
 import struct
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field, replace
 from enum import StrEnum
+from itertools import pairwise
 from pathlib import Path, PurePosixPath
 from typing import Protocol
 
@@ -897,10 +898,16 @@ def _check_status(proc: int, pid: int, owner: tuple[int, int]) -> None:
 
 @dataclass(frozen=True)
 class _Mount:
+    mount_id: str
     device: str
     root: PurePosixPath
     fs: str
-    writable: bool
+    mount_mode: str
+    super_mode: str
+
+    @property
+    def writable(self) -> bool:
+        return self.mount_mode == self.super_mode == "rw"
 
 
 def _mount_path(token: str) -> PurePosixPath:
@@ -908,13 +915,13 @@ def _mount_path(token: str) -> PurePosixPath:
         raise AppUnitError("unverifiable proc mount path")
     name = re.sub(r"\\(040|011|012|134)", lambda match: chr(int(match[1], 8)), token)
     path = PurePosixPath(name)
-    if not path.is_absolute() or str(path) != name or ".." in path.parts or "\x00" in name:
+    if path.root != "/" or str(path) != name or ".." in path.parts or "\x00" in name:
         raise AppUnitError("unverifiable proc mount path")
     return path
 
 
-def _mountinfo(data: bytes) -> dict[PurePosixPath, _Mount]:
-    mounts: dict[PurePosixPath, _Mount] = {}
+def _mountinfo(data: bytes) -> dict[PurePosixPath, list[_Mount]]:
+    mounts: dict[PurePosixPath, list[_Mount]] = {}
     ids: set[str] = set()
     for line in data.decode("utf-8").split("\n"):
         if not line:
@@ -932,26 +939,90 @@ def _mountinfo(data: bytes) -> dict[PurePosixPath, _Mount]:
             raise AppUnitError("unverifiable proc mount table")
         ids.add(fields[0])
         point, root = _mount_path(fields[4]), _mount_path(fields[3])
-        mount_mode = set(fields[5].split(",")) & {"ro", "rw"}
-        fs_mode = set(fields[-1].split(",")) & {"ro", "rw"}
-        if point in mounts or len(mount_mode) != 1 or len(fs_mode) != 1:
-            raise AppUnitError("ambiguous proc mount table")
-        mounts[point] = _Mount(fields[2], root, fields[split + 1], mount_mode == fs_mode == {"rw"})
+        mount_mode = [mode for mode in fields[5].split(",") if mode in ("ro", "rw")]
+        super_mode = [mode for mode in fields[-1].split(",") if mode in ("ro", "rw")]
+        if len(mount_mode) != 1 or len(super_mode) != 1:
+            raise AppUnitError("unverifiable proc mount mode")
+        mounts.setdefault(point, []).append(
+            _Mount(fields[0], fields[2], root, fields[split + 1], mount_mode[0], super_mode[0])
+        )
     if PurePosixPath("/") not in mounts:
         raise AppUnitError("proc mount table has no root")
     return mounts
 
 
-def _root_stat(root_fd: int, path: PurePosixPath) -> os.stat_result:
+@contextmanager
+def _root_fd(root_fd: int, path: PurePosixPath, *, file_ok: bool = False) -> Iterator[int]:
     fd = os.dup(root_fd)
     try:
-        for part in path.parts[1:]:
-            child = os.open(part, _DIR_FLAGS, dir_fd=fd)
+        for index, part in enumerate(path.parts[1:], 1):
+            flags = (
+                os.O_PATH | os.O_NOFOLLOW
+                if file_ok and index == len(path.parts) - 1
+                else _DIR_FLAGS
+            )
+            child = os.open(part, flags, dir_fd=fd)
             os.close(fd)
             fd = child
-        return os.fstat(fd)
+        yield fd
     finally:
         os.close(fd)
+
+
+def _root_stat(root_fd: int, path: PurePosixPath) -> os.stat_result:
+    with _root_fd(root_fd, path) as fd:
+        return os.fstat(fd)
+
+
+def _fd_mount_id(fd: int) -> str:
+    with _fd("/proc/self/fdinfo", _DIR_FLAGS) as fdinfo:
+        fields = [
+            line.partition(b":")[2].strip()
+            for line in _proc_file(fdinfo, str(fd)).splitlines()
+            if line.startswith(b"mnt_id:")
+        ]
+    if len(fields) != 1 or not re.fullmatch(rb"[1-9][0-9]*", fields[0]):
+        raise AppUnitError("unverifiable proc fd mount ID")
+    return fields[0].decode("ascii")
+
+
+def _visible_mounts(
+    root_fd: int, mounts: dict[PurePosixPath, list[_Mount]]
+) -> dict[PurePosixPath, _Mount]:
+    if all(len(rows) == 1 for rows in mounts.values()):
+        return {point: rows[0] for point, rows in mounts.items()}
+
+    # In component order, a point's strict descendants form a block right after it.
+    points = sorted(mounts, key=lambda point: point.parts)
+    for point, successor in pairwise(points):
+        if len(mounts[point]) > 1:
+            parts = point.parts
+            if successor.parts[: len(parts)] == parts:
+                raise AppUnitError("ambiguous proc mount stack covers a mounted subtree")
+
+    visible: dict[PurePosixPath, _Mount] = {}
+    for point, rows in mounts.items():
+        if len(rows) == 1:
+            visible[point] = rows[0]
+            continue
+        # O_PATH pins the lookup without opening a file or device for I/O.
+        with _root_fd(root_fd, point, file_ok=True) as fd:
+            mode = os.fstat(fd).st_mode
+            if not (stat.S_ISDIR(mode) or stat.S_ISREG(mode)):
+                raise AppUnitError("unverifiable visible mount path")
+            mount_id = _fd_mount_id(fd)
+        matching = [row for row in rows if row.mount_id == mount_id]
+        if len(matching) != 1:
+            raise AppUnitError("visible mount ID does not match the expected mountpoint")
+        visible[point] = matching[0]
+    return visible
+
+
+def _same_proc_root(proc: int, pinned: int) -> bool:
+    with _fd("root", os.O_PATH | os.O_DIRECTORY, parent=proc) as current:
+        return os.path.samestat(os.fstat(pinned), os.fstat(current)) and (
+            _fd_mount_id(pinned) == _fd_mount_id(current)
+        )
 
 
 def _check_private_tmp(
@@ -993,35 +1064,40 @@ def _check_private_tmp(
     return private
 
 
+@contextmanager
 def _check_mounts(
     root: Path,
     proc: int,
     unit: str,
     state: os.stat_result,
-    namespace: os.stat_result,
-) -> None:
+) -> Iterator[None]:
     scope = PurePosixPath("/")
     state_path = _STATE_DIR / unit.removesuffix(".service")
     home_paths = tuple(PurePosixPath(p) for p in ("/home", "/root", "/run/user"))
     temp_paths = tuple(PurePosixPath(p) for p in ("/tmp", "/var/tmp"))
     api_paths = tuple(PurePosixPath(p) for p in ("/dev", "/proc", "/sys"))
     read_limit = 1_048_576
-    mount_data = _proc_file(proc, "mountinfo", read_limit)
-    mounts = _mountinfo(mount_data)
-    if mounts[scope].writable or state_path not in mounts or not mounts[state_path].writable:
-        raise AppUnitError("application root is not read-only or state is not mounted writable")
     with (
         _fd(root / "proc/1", _DIR_FLAGS) as host,
+        _fd("ns/mnt", os.O_PATH, parent=host) as host_ns,
+        _fd("ns/mnt", os.O_PATH, parent=proc) as proc_ns,
         _fd("root", os.O_PATH | os.O_DIRECTORY, parent=host) as host_fs,
         _fd("root", os.O_PATH | os.O_DIRECTORY, parent=proc) as proc_fs,
     ):
+        host_namespace, namespace = os.fstat(host_ns), os.fstat(proc_ns)
+        mount_data = _proc_file(proc, "mountinfo", read_limit)
+        host_data = _proc_file(host, "mountinfo", read_limit)
         if (
-            os.path.samestat(namespace, os.stat("ns/mnt", dir_fd=host))
+            os.path.samestat(namespace, host_namespace)
             or not os.path.samestat(root.stat(), os.fstat(host_fs))
             or not os.path.samestat(os.fstat(host_fs), _root_stat(proc_fs, scope))
         ):
             raise AppUnitError("unverifiable private application mount namespace or root")
-        host_mounts = _mountinfo(_proc_file(host, "mountinfo", read_limit))
+        rows, host_rows = _mountinfo(mount_data), _mountinfo(host_data)
+        mounts = _visible_mounts(proc_fs, rows)
+        host_mounts = _visible_mounts(host_fs, host_rows)
+        if mounts[scope].writable or state_path not in mounts or not mounts[state_path].writable:
+            raise AppUnitError("application root is not read-only or state is not mounted writable")
         allowed_writes = (*temp_paths, state_path)
         isolated = (*home_paths, *allowed_writes)
         for point, mount in mounts.items():
@@ -1057,8 +1133,19 @@ def _check_mounts(
             stat.S_IMODE(state.st_mode),
         ) != (actual_state.st_uid, actual_state.st_gid, stat.S_IMODE(actual_state.st_mode)):
             raise AppUnitError("running application state mount has a different identity")
-    if mount_data != _proc_file(proc, "mountinfo", read_limit):
-        raise AppUnitError("application mount evidence changed during inspection")
+        yield
+        if (
+            mounts != _visible_mounts(proc_fs, rows)
+            or host_mounts != _visible_mounts(host_fs, host_rows)
+            or mount_data != _proc_file(proc, "mountinfo", read_limit)
+            or host_data != _proc_file(host, "mountinfo", read_limit)
+            or not _same_proc_root(proc, proc_fs)
+            or not _same_proc_root(host, host_fs)
+            or not os.path.samestat(root.stat(), os.fstat(host_fs))
+            or not os.path.samestat(namespace, os.stat("ns/mnt", dir_fd=proc))
+            or not os.path.samestat(host_namespace, os.stat("ns/mnt", dir_fd=host))
+        ):
+            raise AppUnitError("application mount evidence changed during inspection")
 
 
 def _check_process(
@@ -1073,28 +1160,21 @@ def _check_process(
     state_owner: tuple[int, int] | None,
 ) -> AppProcess:
     path, live, pid, invocation = target
-    with _fd(root / "proc" / str(pid), _DIR_FLAGS) as proc:
+    with _fd(root / "proc" / str(pid), _DIR_FLAGS) as proc, ExitStack() as evidence:
         start = _proc_start(proc, pid)
         if not os.path.samestat(executable, os.stat("exe", dir_fd=proc)):
             raise AppUnitError("running application executable differs from verified ELF")
-        namespace = None
         if hardened:
             if state_owner is None or state is None:
                 raise AppUnitError("running application state ownership is unverifiable")
             _check_status(proc, pid, state_owner)
-            namespace = os.stat("ns/mnt", dir_fd=proc)
-            _check_mounts(root, proc, unit, state, namespace)
+            evidence.enter_context(_check_mounts(root, proc, unit, state))
         final_unit = _properties(runner, path, "Unit", tuple(live))
         _matches(final_unit, live)
         final_service = _properties(runner, path, "Service", ("MainPID", "ControlPID"))
         _matches(final_service, {"MainPID": pid, "ControlPID": 0})
-        if (
-            start != _proc_start(proc, pid)
-            or not os.path.samestat(executable, os.stat("exe", dir_fd=proc))
-            or (
-                namespace is not None
-                and not os.path.samestat(namespace, os.stat("ns/mnt", dir_fd=proc))
-            )
+        if start != _proc_start(proc, pid) or not os.path.samestat(
+            executable, os.stat("exe", dir_fd=proc)
         ):
             raise AppUnitError("application process evidence changed during inspection")
     return AppProcess(pid, start, invocation)
@@ -1486,6 +1566,8 @@ def inspect_app_unit(
     no declared namespace joins; it does not prove host-wide mount exclusivity.
     An unanchored temp mount cannot earn CURRENT; the configuration can still
     be checked separately with verify_app_unit_configuration().
+    Mount stacks with descendant mounts (including a stacked / with submounts)
+    cannot earn CURRENT. The mount checks compare snapshots, not atomic state.
     The dependency evidence is a snapshot; it cannot guarantee isolation from
     concurrent jobs, dynamically loaded units, or future manager transactions.
     """

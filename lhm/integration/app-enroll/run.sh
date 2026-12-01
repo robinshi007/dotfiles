@@ -248,16 +248,6 @@ state_marker() {
     getfattr --absolute-names -n trusted.lhm_app_state -e hex "$state" |
         grep -E '^trusted\.lhm_app_state=0x[0-9a-f]{32}$'
 }
-assert_failure_report() {
-    local report="$1"
-    if grep -Eiq 'may still (run|be running)' <<<"$report"; then
-        return
-    fi
-    grep -Eiq '(MainPID|PID)[[:space:]=:]+[0-9]+' <<<"$report" &&
-        grep -Eiq '(InvocationID|invocation)[[:space:]=:]+[a-f0-9]{32}' <<<"$report" &&
-        grep -Eiq '(ActiveState|SubState|status)[[:space:]=:]+[a-z]|active/running' <<<"$report" ||
-        fail "failure report omitted observed runtime evidence or a warning the service may still run"
-}
 assert_nonroot_failure_config() {
     trusted_file "$fragment" && trusted_file "$dropin" &&
         cmp -s -- "$fragment" <(printf '[Service]\nUser=%s\nGroup=%s\nType=exec\nRestart=no\nExecStart=%s\n' \
@@ -321,11 +311,40 @@ case "$scenario" in
         printf 'Answer y to the enrollment prompt; the real HTTP body should fail verification.\n'
         run_lhm 1 health --enroll
         prompted health
-        report=$(grep -E '^FAIL[[:space:]]+app-enroll:' "$work/health") ||
-            fail "enrollment failure report is missing"
-        [[ "$report" == *'application health response body did not match'* ]] ||
-            fail "enrollment did not reach the expected real HTTP body mismatch"
-        assert_failure_report "$report"
+        # The prompt has no LF when stdout is piped; the console echo is not in tee's log.
+        prompt="Apply this plan? type 'y' to continue: "
+        report_start='FAIL[[:blank:]]+app-enroll:'
+        health_prefix='FAIL     app-enroll: application health response body did not match'
+        active_state='active|reloading|inactive|failed|activating|deactivating|maintenance|refreshing'
+        snapshot="observed ActiveState=($active_state) MainPID=[0-9]{1,10} InvocationID=([a-f0-9]{32}|\(none\)); "
+        warning='the service may still be running; no cancellation or stop attempted'
+        recovery='keep pending, identity, data and non-root unit files for manual recovery; do not retry enrollment or restore a privileged unit'
+        # The outer enrollment handler appends this after publishing the lock.
+        lock_retained='enrollment lock retained'
+        health_record="^$health_prefix; start job /org/freedesktop/systemd1/job/([1-9][0-9]{0,9}); ($snapshot)?$warning; $recovery; $lock_retained$"
+        if IFS= read -r -d '' transcript <"$work/health" || [[ "$transcript" != *$'\n' ]]; then
+            fail "health failure transcript contains a NUL or is incomplete"
+        fi
+        seen_report=0
+        seen_prompt=0
+        while IFS= read -r line; do
+            if (( ! seen_prompt )); then
+                if [[ "$line" != "$prompt"* ]]; then
+                    [[ ! "$line" =~ $report_start ]] ||
+                        fail "enrollment failure report preceded confirmation"
+                    continue
+                fi
+                seen_prompt=1
+                line=${line#"$prompt"}
+                [[ -n "$line" ]] || continue
+            fi
+            [[ "$seen_report" == 0 && "$line" =~ $health_record ]] ||
+                fail "expected one complete HTTP body mismatch report after confirmation"
+            (( BASH_REMATCH[1] <= 4294967295 )) ||
+                fail "enrollment failure report start job ID exceeds uint32"
+            seen_report=1
+        done <<<"${transcript%$'\n'}"
+        (( seen_report )) || fail "enrollment failure report is missing"
         trusted_file "$pending" && trusted_file "$receipt" &&
             absent "$applied" && absent "$applied_proof" ||
             fail "health failure did not retain uncommitted recovery records"

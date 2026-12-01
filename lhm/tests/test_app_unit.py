@@ -4,6 +4,7 @@ import errno
 import json
 import os
 import subprocess
+from collections.abc import Sequence
 from pathlib import Path, PurePosixPath
 
 import pytest
@@ -607,7 +608,18 @@ def test_rejects_unknown_or_nonempty_runtime_caps(
     [
         (" / / ro ", " / / rw ", "root is not read-only"),
         (f" {STATE} rw ", f" {STATE} ro ", "state is not mounted writable"),
+        (
+            f"{STATE} rw - ext4 /dev/root rw",
+            f"{STATE} rw - ext4 /dev/root ro",
+            "state is not mounted writable",
+        ),
         (" /home ro ", " /home rw ", "writable mount"),
+        (" /home ro ", " /home ro,rw ", "unverifiable proc mount mode"),
+        (
+            " /home ro - tmpfs tmpfs rw",
+            " /home ro - tmpfs tmpfs nodev",
+            "unverifiable proc mount mode",
+        ),
         (" /run/user ro ", " /elsewhere ro ", "home paths are not masked"),
         (" /tmp rw ", " /tmp ro ", "not a writable private mount"),
         ("-ABC123/tmp /tmp", "-OTHER1/tmp /tmp", "could not verify"),
@@ -621,6 +633,189 @@ def test_rejects_incomplete_or_unsafe_mounts(
     hardened_host.write(f"/proc/{PID}/mountinfo", _mounts().replace(old, new))
     with pytest.raises(AppUnitError, match=message):
         hardened_host.inspect(OWNER)
+
+
+def _stack_probe(monkeypatch: pytest.MonkeyPatch, point: Path, visible: str) -> None:
+    mount_id = app_unit._fd_mount_id
+    monkeypatch.setattr(
+        app_unit,
+        "_fd_mount_id",
+        lambda fd: visible if os.path.samestat(os.fstat(fd), point.stat()) else mount_id(fd),
+    )
+
+
+@pytest.mark.parametrize(("visible", "hidden"), [("61", "99"), ("99", "61")])
+@pytest.mark.parametrize("reverse", [False, True])
+def test_leaf_stack_uses_visible_mount_not_row_order_or_id(
+    hardened_host: Host, monkeypatch: pytest.MonkeyPatch, visible: str, hidden: str, reverse: bool
+) -> None:
+    host = hardened_host
+    point = host.path("/mock-process-root/etc")
+    host.mkdir(point)
+    rows = [
+        f"{visible} {hidden} 8:1 / /etc rw - ext4 /dev/root ro\n",
+        f"{hidden} 10 8:1 / /etc rw - ext4 /dev/root rw\n",
+    ]
+    if reverse:
+        rows.reverse()
+    host.write(
+        f"/proc/{PID}/mountinfo",
+        _mounts() + "".join(rows) + "41 10 8:1 / /etc-other ro - ext4 /dev/root rw\n",
+    )
+    _stack_probe(monkeypatch, point, visible)
+    assert host.inspect(OWNER).disposition is AppUnitDisposition.CURRENT
+
+
+@pytest.mark.parametrize(
+    ("visible", "extra", "message"),
+    [
+        ("61", "", "unexpected writable mount"),
+        ("99", "41 10 8:1 / /etc-other rw - ext4 /dev/root rw\n", "unexpected writable mount"),
+        ("11", "", "visible mount ID does not match"),
+        ("101", "", "visible mount ID does not match"),
+        (
+            "99",
+            "41 10 8:1 / /etc-other ro - ext4 /dev/root rw\n"
+            "42 61 8:1 / /etc/ssh ro - ext4 /dev/root rw\n",
+            "covers a mounted subtree",
+        ),
+    ],
+)
+def test_leaf_stack_does_not_hide_visible_writes_or_ambiguous_evidence(
+    hardened_host: Host, monkeypatch: pytest.MonkeyPatch, visible: str, extra: str, message: str
+) -> None:
+    host = hardened_host
+    point = host.path("/mock-process-root/etc")
+    host.mkdir(point)
+    host.write(
+        f"/proc/{PID}/mountinfo",
+        _mounts()
+        + "99 61 8:1 / /etc ro - ext4 /dev/root rw\n"
+        + "61 10 8:1 / /etc rw - ext4 /dev/root rw\n"
+        + extra,
+    )
+    _stack_probe(monkeypatch, point, visible)
+    with pytest.raises(AppUnitError, match=message):
+        host.inspect(OWNER)
+
+
+@pytest.mark.parametrize("with_stack", [False, True])
+def test_deep_mount_names_do_not_expand_ancestors(
+    hardened_host: Host, monkeypatch: pytest.MonkeyPatch, with_stack: bool
+) -> None:
+    host = hardened_host
+    parents = PurePosixPath.parents
+
+    def shallow_parents(path: PurePosixPath) -> Sequence[PurePosixPath]:
+        assert path.parts[1:2] != ("deep-mount",), "must not expand deep mount ancestors"
+        return parents.__get__(path)
+
+    monkeypatch.setattr(PurePosixPath, "parents", property(shallow_parents))
+    deep = "/deep-mount" + "/dir" * 128
+    rows = f"61 5 8:1 / {deep} ro - ext4 /dev/root rw\n"
+    if with_stack:
+        point = host.path("/etc")
+        host.mkdir(point)
+        rows += "70 5 8:1 / /etc rw - ext4 /dev/root rw\n"
+        rows += "71 70 8:1 / /etc ro - ext4 /dev/root rw\n"
+        _stack_probe(monkeypatch, point, "71")
+    table = host.path("/proc/1/mountinfo")
+    table.write_text(table.read_text() + rows)
+    assert host.inspect(OWNER).disposition is AppUnitDisposition.CURRENT
+
+
+def test_pid1_api_stack_uses_the_pid1_root(
+    hardened_host: Host, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    host = hardened_host
+    point = host.path("/dev")
+    host.mkdir(point)
+    host.write(
+        "/proc/1/mountinfo",
+        "5 1 8:1 / / rw - ext4 /dev/root rw\n"
+        "6 88 0:3 / /dev rw - tmpfs tmpfs rw\n"
+        "88 5 0:81 / /dev rw - tmpfs tmpfs rw\n",
+    )
+    _stack_probe(monkeypatch, point, "6")
+    assert host.inspect(OWNER).disposition is AppUnitDisposition.CURRENT
+    _stack_probe(monkeypatch, point, "88")
+    with pytest.raises(AppUnitError, match="unexpected writable mount"):
+        host.inspect(OWNER)
+
+
+@pytest.mark.parametrize("pid", [1, PID])
+def test_root_stack_with_submounts_is_not_resolved(hardened_host: Host, pid: int) -> None:
+    table = hardened_host.path(f"/proc/{pid}/mountinfo")
+    table.write_text(table.read_text() + "91 2 8:1 / / ro - ext4 /dev/root rw\n")
+    with pytest.raises(AppUnitError, match="covers a mounted subtree"):
+        hardened_host.inspect(OWNER)
+
+
+@pytest.mark.parametrize("path", ["/etc", "/etc/file"])
+def test_stack_probe_never_follows_symlink_components(hardened_host: Host, path: str) -> None:
+    host = hardened_host
+    host.mkdir(host.path("/outside"))
+    host.write("/outside/file", "")
+    host.path("/mock-process-root/etc").symlink_to(host.path("/outside"))
+    host.write(
+        f"/proc/{PID}/mountinfo",
+        _mounts()
+        + f"61 10 8:1 / {path} ro - ext4 /dev/root rw\n"
+        + f"99 61 8:1 / {path} ro - ext4 /dev/root rw\n",
+    )
+    with pytest.raises(AppUnitError, match="unverifiable visible mount path|could not verify"):
+        host.inspect(OWNER)
+
+
+@pytest.mark.parametrize("pid", [1, PID])
+@pytest.mark.parametrize("change", ["mountinfo", "namespace", "root"])
+def test_hardened_mount_evidence_must_stay_stable_through_final_manager_check(
+    hardened_host: Host, pid: int, change: str
+) -> None:
+    host = hardened_host
+    replacement = host.path("/other")
+    host.mkdir(replacement)
+
+    def execute(cmd: list[str], timeout: float | None) -> subprocess.CompletedProcess[str]:
+        if cmd[6].endswith(".Service") and cmd[7:] == ["MainPID", "ControlPID"]:
+            proc = f"/proc/{pid}"
+            if change == "mountinfo":
+                table = host.path(f"{proc}/mountinfo")
+                table.write_text(table.read_text() + "91 2 8:1 / /other ro - ext4 /dev/root rw\n")
+            elif change == "namespace":
+                host.path(f"{proc}/ns/mnt").unlink()
+                host.write(f"{proc}/ns/mnt", "")
+            else:
+                host.path(f"{proc}/root").unlink()
+                host.path(f"{proc}/root").symlink_to(replacement)
+        return host.execute(cmd, timeout)
+
+    host.runner.exec_fn = execute
+    with pytest.raises(AppUnitError, match="application mount evidence changed"):
+        host.inspect(OWNER)
+
+
+def test_rejects_changed_visible_mount_id_even_with_unchanged_tables(
+    hardened_host: Host, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    host = hardened_host
+    point = host.write("/mock-process-root/file", "")
+    host.write(
+        f"/proc/{PID}/mountinfo",
+        _mounts()
+        + "61 10 8:1 /file /file ro - ext4 /dev/root rw\n"
+        + "99 61 8:1 /file /file ro - ext4 /dev/root rw\n",
+    )
+    _stack_probe(monkeypatch, point, "99")
+
+    def execute(cmd: list[str], timeout: float | None) -> subprocess.CompletedProcess[str]:
+        if cmd[6].endswith(".Service") and cmd[7:] == ["MainPID", "ControlPID"]:
+            _stack_probe(monkeypatch, point, "61")
+        return host.execute(cmd, timeout)
+
+    host.runner.exec_fn = execute
+    with pytest.raises(AppUnitError, match="application mount evidence changed"):
+        host.inspect(OWNER)
 
 
 def test_rejects_shared_mount_namespace_and_missing_proc_evidence(hardened_host: Host) -> None:
