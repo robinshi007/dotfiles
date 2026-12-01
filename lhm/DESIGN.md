@@ -241,15 +241,16 @@ the plan before mutating state, and requires a TTY and one exact `y`. Dry-run
 uses local read-only evidence (including the offline systemd `.swap` unit-file
 inventory), never confirms or mutates, and returns `PLANNED`, `SKIPPED` for an
 already-met target, or `FAIL` when evidence or safety checks prevent a plan.
+Both live and dry-run require a verified writable ext4 root filesystem before
+planning or skipping; XFS and other filesystems are not supported.
 
 For RAM of up to 2 GiB, the active swap target equals RAM; the next inclusive
 RAM bounds of 8 GiB and 32 GiB target 2 GiB and 4 GiB respectively; larger
 hosts target 8 GiB. Count existing active bytes from `/proc/swaps` and never
 resize or disable existing swap. A positive deficit is rounded up to a page
-and given one header page at `/swapfile.lhm`. The verified writable ext4 or
-XFS root filesystem must retain `max(2 GiB, ceil(total_bytes / 10))` available
-bytes after provisioning. Refuse insufficient space rather than reducing the
-allocation.
+and given one header page at `/swapfile.lhm`. The ext4 root filesystem must
+retain `max(2 GiB, ceil(total_bytes / 10))` available bytes after provisioning.
+Refuse insufficient space rather than reducing the allocation.
 
 Reconcile known boot sources in `/etc/fstab` and systemd `.swap` units with
 active swap; refuse inactive or unverifiable persistent sources. After

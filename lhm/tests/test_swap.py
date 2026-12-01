@@ -11,6 +11,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from lhm import cli
 from lhm.core.confirm import BYPASS_ENV
 from lhm.core.mutations import mutation_mode
 from lhm.core.report import Status
@@ -46,9 +47,9 @@ class Host:
     def active(self, entries: bytes) -> None:
         (self.proc / "swaps").write_bytes(_HEADER + entries)
 
-    def filesystem(self, kind: str) -> None:
+    def filesystem(self, kind: str, *, vfs: str = "rw", superblock: str = "rw") -> None:
         dev = self.root.stat().st_dev
-        mount = f"30 1 {os.major(dev)}:{os.minor(dev)} / / rw - {kind} /dev/vda1 rw\n"
+        mount = f"30 1 {os.major(dev)}:{os.minor(dev)} / / {vfs} - {kind} /dev/vda1 {superblock}\n"
         (self.proc / "self" / "mountinfo").write_text(mount)
 
     def fstab_mount(self) -> None:
@@ -212,7 +213,6 @@ def test_active_sufficient_preserves_existing_configuration(
 ) -> None:
     host.active(b"/var/swap\\040file file 32 0 -1\n/dev/zram0 partition 32 0 -2\n")
     host.fstab.write_bytes(b"/var/swap\\040file none swap sw 0 0\n")
-    host.filesystem("btrfs")
     monkeypatch.setattr(
         swap, "confirm_once", lambda *_args, **_kwargs: pytest.fail("unexpected prompt")
     )
@@ -417,12 +417,117 @@ def test_unit_inventory_timeout_before_activation_is_not_retried(host: Host) -> 
     assert host.target.exists()
 
 
-@pytest.mark.parametrize("kind", ["btrfs", "zfs", "nfs4", "tmpfs", "overlay"])
+@pytest.mark.parametrize("kind", ["xfs", "btrfs", "zfs", "nfs4", "tmpfs", "overlay"])
 def test_reject_unsupported_filesystems(host: Host, kind: str) -> None:
     host.filesystem(kind)
     result = host.run(dry_run=True)[0]
     assert result.status is Status.FAIL
-    assert "ext4 or XFS" in result.detail
+    assert "requires a verified writable local ext4 filesystem" in result.detail
+
+
+@pytest.mark.parametrize("dry_run", [False, True])
+@pytest.mark.parametrize("active_kib", [56, 64])
+@pytest.mark.parametrize(
+    ("vfs", "superblock"),
+    [
+        ("ro", "rw"),
+        ("rw", "ro,errors=remount-ro"),
+        ("rw,ro", "rw"),
+        ("rw", "rw,ro"),
+        ("rw,rw", "rw"),
+        ("rw", "rw,rw"),
+        ("relatime", "rw"),
+        ("rw", "errors=remount-ro"),
+        ("", "rw"),
+        ("rw", ""),
+    ],
+)
+def test_ext4_requires_explicit_rw_on_both_mount_layers(
+    host: Host,
+    monkeypatch: pytest.MonkeyPatch,
+    dry_run: bool,
+    active_kib: int,
+    vfs: str,
+    superblock: str,
+) -> None:
+    host.filesystem("ext4", vfs=vfs, superblock=superblock)
+    host.active(f"/dev/zram0 partition {active_kib} 0 -2\n".encode())
+
+    def unexpected(*_: object, **__: object) -> None:
+        pytest.fail("an unverified mount must not prompt or lock")
+
+    monkeypatch.setattr(swap, "confirm_once", unexpected)
+    monkeypatch.setattr(swap, "locked_target", unexpected)
+    assert host.run(dry_run=dry_run)[0].status is Status.FAIL
+    assert host.commands == []
+    assert not host.target.exists()
+    assert host.fstab.read_bytes() == _ORIGINAL
+    assert list(host.fstab.parent.iterdir()) == [host.fstab]
+
+
+def test_ext4_mount_options_rechecked_before_allocation(
+    host: Host, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def confirm(_: str) -> str:
+        host.filesystem("ext4", superblock="ro")
+        return "y"
+
+    monkeypatch.setattr(builtins, "input", confirm)
+    assert host.run()[0].status is Status.FAIL
+    assert host.commands == ["systemctl"]
+    assert not host.target.exists()
+    assert host.fstab.read_bytes() == _ORIGINAL
+
+
+def test_ext4_mount_options_rechecked_before_activation(host: Host) -> None:
+    host.after = lambda program: (
+        host.filesystem("ext4", superblock="ro") if program == "dd" else None
+    )
+    assert host.run()[-1].status is Status.FAIL
+    assert "swapon" not in host.commands
+    assert host.fstab.read_bytes() == _ORIGINAL
+
+
+@pytest.mark.parametrize(("active_kib", "status"), [(56, Status.PLANNED), (64, Status.SKIPPED)])
+def test_trusted_ext4_has_rw_on_both_mount_layers(
+    host: Host, active_kib: int, status: Status
+) -> None:
+    host.filesystem("ext4", vfs="rw,relatime", superblock="rw,errors=remount-ro")
+    host.active(f"/dev/zram0 partition {active_kib} 0 -2\n".encode())
+    assert host.run(dry_run=True)[0].status is status
+
+
+@pytest.mark.parametrize("dry_run", [False, True])
+@pytest.mark.parametrize("active_kib", [56, 64])
+def test_cli_rejects_xfs_before_plan_skip_or_mutation(
+    host: Host,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    dry_run: bool,
+    active_kib: int,
+) -> None:
+    host.filesystem("xfs")
+    entries = f"/dev/zram0 partition {active_kib} 0 -2\n".encode()
+    host.active(entries)
+
+    def unexpected(*_: object, **__: object) -> None:
+        pytest.fail("unsupported filesystem must not prompt or lock")
+
+    monkeypatch.setattr(swap, "locked_target", unexpected)
+    monkeypatch.setattr(swap, "confirm_once", unexpected)
+    monkeypatch.setattr(cli, "is_root", lambda: True)
+    monkeypatch.setattr(cli, "Runner", lambda **kwargs: Runner(exec_fn=host.exec, **kwargs))
+    flags = ["--dry-run"] if dry_run else []
+
+    assert cli.main(["apply", "swap", "--json", *flags]) == cli.EXIT_FAIL
+    captured = capsys.readouterr()
+    assert "requires a verified writable local ext4 filesystem" in captured.out
+    assert "Plan: apply swap" not in captured.err
+    assert host.commands == []
+    assert (host.proc / "swaps").read_bytes() == _HEADER + entries
+    assert host.fstab.read_bytes() == _ORIGINAL
+    assert list(host.fstab.parent.iterdir()) == [host.fstab]
+    assert list(host.root.iterdir()) == [host.fstab.parent]
 
 
 @pytest.mark.parametrize("kind", ["file", "symlink", "hardlink", "fifo"])
@@ -560,7 +665,6 @@ def test_oversize_inventory_fails_before_mutations(
 
 
 def test_apply_preserves_fstab_metadata_bytes_backup_and_other_swap(host: Host) -> None:
-    host.filesystem("xfs")
     host.fstab.chmod(0o640)
     os.setxattr(host.fstab, "user.lhm-test", b"value")
     foreign = host.fstab.with_name("fstab.bak")

@@ -621,7 +621,9 @@ Preview with `lhm apply swap --dry-run`. It reads local state, including a
 read-only systemd unit-file inventory, but does not prompt, allocate, activate
 swap or write files. If the target is already met and the evidence is
 consistent, the command reports `SKIPPED`; if it cannot establish a safe plan,
-it reports `FAIL` rather than guessing. To make changes, run `lhm apply swap`
+it reports `FAIL` rather than guessing. The command only supports a verified
+writable ext4 root filesystem; XFS and other filesystems are rejected even
+if the target is already met. To make changes, run `lhm apply swap`
 as root on a terminal, review the plan, and answer one exact `y`. Without a TTY
 or confirmation, a live run that needs changes aborts (exit 3); the environment
 bypass is not accepted. Swap provisioning is never part of `apply all`.
@@ -636,12 +638,11 @@ The target is based on Linux's reported total RAM:
 | Over 32 GiB | 8 GiB |
 
 Existing active swap counts toward the target. `lhm` only allocates enough to
-cover the deficit, plus page rounding and the swap header, at `/swapfile.lhm`
-on a verified writable ext4 or XFS root filesystem. It does not resize or
-disable existing swap. The allocation must leave at least the greater of
-2 GiB and 10% of the filesystem's total capacity available. If there is not
-enough room for the full deficit and that reserve, `lhm` refuses rather than
-provisioning less.
+cover the deficit, plus page rounding and the swap header, at `/swapfile.lhm`.
+It does not resize or disable existing swap. The allocation must leave at
+least the greater of 2 GiB and 10% of the filesystem's total capacity
+available. If there is not enough room for the full deficit and that reserve,
+`lhm` refuses rather than provisioning less.
 
 `lhm` verifies activation in `/proc/swaps` and separately checks the updated
 `/etc/fstab` for persistence. Inactive or unverifiable persistent swap is a
@@ -651,8 +652,7 @@ configuration is not a reboot test.
 Acceptance on a disposable Ubuntu 24.04 guest with ext4: the observed dry run
 exited 0 and left state unchanged. Separately, the operator reported `SKIPPED`
 for `lhm apply swap` and explicitly marked guest acceptance as passed. No
-post-reboot output or metrics were captured. XFS remains unverified, and no host
-deployment was performed.
+post-reboot output or metrics were captured, and no host deployment was performed.
 
 ### Supported entry point
 

@@ -353,10 +353,16 @@ def _filesystem(root: int) -> bytes:
     info = os.fstat(root)
     device = f"{os.major(info.st_dev)}:{os.minor(info.st_dev)}".encode()
     if len(mounts) == 1 and mounts[0][2] == device:
-        _, _, fs = b" ".join(mounts[0]).partition(b" - ")
-        if fs.split(b" ", 1)[0] in {b"ext4", b"xfs"} and b"rw" in mounts[0][5].split(b","):
-            return fs.split(b" ", 1)[0]
-    raise _Unsafe("swap allocation requires a verified writable local ext4 or XFS filesystem")
+        fields = mounts[0]
+        separator = fields.index(b"-", 6)
+        if len(fields) == separator + 4 and fields[separator + 1] == b"ext4":
+            modes = [
+                [opt for opt in field.split(b",") if opt in {b"rw", b"ro"}]
+                for field in (fields[5], fields[separator + 3])
+            ]
+            if modes == [[b"rw"], [b"rw"]]:
+                return b"ext4"
+    raise _Unsafe("swap provisioning requires a verified writable local ext4 filesystem")
 
 
 def _inspect(runner: Runner, root: int, etc: int) -> _State:
@@ -367,7 +373,8 @@ def _inspect(runner: Runner, root: int, etc: int) -> _State:
     fstab_sources = _fstab_sources(fstab.content)
     deficit = target - sum(active.values())
     size = page = reserve = 0
-    fs = expected_fstab = b""
+    fs = _filesystem(root)
+    expected_fstab = b""
     if deficit > 0:
         separator = b"\n" if fstab.content and not fstab.content.endswith(b"\n") else b""
         expected_fstab = fstab.content + separator + _fstab_entry()
@@ -379,7 +386,6 @@ def _inspect(runner: Runner, root: int, etc: int) -> _State:
             pass
         else:
             raise _Unsafe("the fixed swap path already exists; refusing to adopt or overwrite it")
-        fs = _filesystem(root)
         page = os.sysconf("SC_PAGE_SIZE")
         if page < 1024 or page & (page - 1):
             raise _Unsafe("unsupported system page size")
