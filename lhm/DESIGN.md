@@ -25,6 +25,10 @@ lhm check                                    # OK / needs-change / UNKNOWN; clea
 lhm install sing-box [--type client|service]
 lhm install sing-box --type service --config ABSOLUTE_CONFIG_PATH
 lhm install sing-box --type service --vless-domain FQDN --trojan-domain FQDN
+lhm install sing-box --type service --vless-domain FQDN --trojan-domain FQDN --with-reality \
+  --reality-endpoint HOST:8443 --reality-server-name FQDN --reality-handshake-target FQDN:443
+lhm configure sing-box --add-reality \
+  --reality-endpoint HOST:8443 --reality-server-name FQDN --reality-handshake-target FQDN:443
 lhm update sing-box [--type client|service] [--rollback]
 lhm uninstall sing-box [--type client|service]
 lhm apply updates [--security-only]
@@ -132,8 +136,8 @@ other sites. Unit tests and generated plans are not that evidence.
 
 ### sing-box lifecycle
 
-The CLI exposes only the canonical `sing-box` target under `install`, `update`
-and `uninstall`, outside `apply all`. Install defaults to `client`; `--config`
+The CLI exposes only the canonical `sing-box` target under `install`, `configure`,
+`update` and `uninstall`, outside `apply all`. Install defaults to `client`; `--config`
 or the pair `--vless-domain` and `--trojan-domain` are only valid with
 `install --type service` and cannot be combined. Update and uninstall infer a
 single owned installation, but require `--type client|service` when both modes
@@ -217,6 +221,26 @@ leaves unresolved state for inspection. A confirmed local configuration may
 still have trusted HTTPS pending ACME; no DNS or firewall rules are changed.
 On a freshly committed profile, a separate foreground terminal opt-in can
 display credentials without passing them through the normal report.
+
+REALITY is an optional third inbound, restricted to a fresh managed Caddy
+profile install (`--with-reality`) or an existing managed Caddy profile
+(`configure --add-reality`). Both forms require the client endpoint (IPv4 host
+or DNS name on port `8443`), TLS server name (FQDN), and handshake target
+(FQDN on port `443`); those options do not stand alone. `configure` is a
+profile change only, not a config replacement, domain replacement or
+version switch. Activation verifies trusted TLS 1.3 with the configured server
+name and pins the verified public IPv4 address of the handshake destination.
+The direct VLESS Vision listener is `0.0.0.0:8443` (IPv4
+TCP only), with no WebSocket transport. Caddy HTTPS remains on `443`;
+adding REALITY to an existing profile does not change its Caddy routes, DNS
+or firewall rules. Local listener evidence does not establish upstream
+end-to-end handshake or proxy success.
+
+Only after a committed change and an exact `y` on the same foreground
+controlling terminal can LHM display the new REALITY client endpoint, UUID,
+Vision flow, server name, public key and short ID. It does not display the
+private key or a WebSocket path for REALITY. JSON, verbose, redirected,
+bypassed and non-interactive runs do not reveal credentials.
 
 ## Execution model
 

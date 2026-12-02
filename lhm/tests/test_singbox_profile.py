@@ -1,11 +1,17 @@
 """Exercise generated service configuration without a network or system service."""
 
 import json
+from copy import deepcopy
 from uuid import UUID
 
 import pytest
 
 from lhm.core import singbox_profile, singbox_service
+from lhm.core.singbox_reality import RealityKeypair, RealitySettings
+
+_SETTINGS = RealitySettings("proxy.example:8443", "cover.example", "fallback.example:443")
+_KEYPAIR = RealityKeypair("B" * 42 + "A", "C" * 42 + "A")
+_PINNED = "1.1.1.1"
 
 
 def test_generated_config_has_the_expected_loopback_websocket_endpoints() -> None:
@@ -178,3 +184,148 @@ def test_extractor_rejects_ambiguous_inbounds(key: str) -> None:
     data = f'{{"{key}":[],'.encode() + generated[1:]
     with pytest.raises(ValueError, match="WebSocket configuration"):
         singbox_profile.extract_paths(data)
+
+
+def test_add_reality_preserves_ws_and_uses_only_the_pinned_address() -> None:
+    before = singbox_profile.generate_config()
+    assert singbox_profile.extract_reality(before) is None
+    after = singbox_profile.add_reality(before, _SETTINGS, _PINNED, _KEYPAIR)
+    config = json.loads(after)
+    reality = config["inbounds"].pop()
+    assert config == json.loads(before)
+    assert singbox_profile.extract_paths(after) == singbox_profile.extract_paths(before)
+    parsed = singbox_profile.extract_reality(after, public_key=_KEYPAIR.public_key)
+    assert parsed is not None
+    assert (parsed.server_name, parsed.handshake_ip, parsed.flow) == (
+        _SETTINGS.server_name,
+        _PINNED,
+        "xtls-rprx-vision",
+    )
+    assert UUID(parsed.uuid).version == 4
+    assert len(bytes.fromhex(parsed.short_id)) == 4
+    assert reality == {
+        "type": "vless",
+        "tag": "vless-reality",
+        "listen": "0.0.0.0",
+        "listen_port": 8443,
+        "users": [{"uuid": parsed.uuid, "flow": "xtls-rprx-vision"}],
+        "tls": {
+            "enabled": True,
+            "server_name": _SETTINGS.server_name,
+            "reality": {
+                "enabled": True,
+                "handshake": {"server": _PINNED, "server_port": 443},
+                "private_key": _KEYPAIR.private_key,
+                "short_id": [parsed.short_id],
+            },
+        },
+    }
+    if any(value.encode() in after for value in (_SETTINGS.endpoint, _SETTINGS.handshake_target)):
+        pytest.fail("expected a pinned literal without receipt metadata in the config")
+    if _KEYPAIR.public_key.encode() in after or _KEYPAIR.private_key in repr(parsed):
+        pytest.fail("unexpected key material in config metadata or parsed client fields")
+    with pytest.raises(ValueError, match="already exists"):
+        singbox_profile.add_reality(after, _SETTINGS, _PINNED, _KEYPAIR)
+    with pytest.raises(ValueError, match="public key"):
+        singbox_profile.extract_reality(after, public_key=_KEYPAIR.private_key)
+
+
+def test_reality_credential_generation_resamples_collisions(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    config = json.loads(singbox_profile.generate_config())
+    vless, trojan = config["inbounds"]
+    trojan["users"][0]["password"] = "abcdabcd"
+    fresh_uuid = UUID("01234567-1234-4234-8234-123456789abc")
+    uuid_values = iter(
+        (
+            UUID(vless["users"][0]["uuid"]),
+            UUID(vless["transport"]["path"][1:]),
+            UUID(trojan["transport"]["path"][1:]),
+            fresh_uuid,
+        )
+    )
+    short_ids = iter(("00000000", "abcdabcd", "01020304"))
+    monkeypatch.setattr(singbox_profile, "uuid4", lambda: next(uuid_values))
+    monkeypatch.setattr(singbox_profile, "token_hex", lambda _: next(short_ids))
+    after = singbox_profile.add_reality(json.dumps(config).encode(), _SETTINGS, _PINNED, _KEYPAIR)
+    parsed = singbox_profile.extract_reality(after)
+    assert parsed is not None
+    assert (parsed.uuid, parsed.short_id) == (str(fresh_uuid), "01020304")
+
+
+@pytest.mark.parametrize(
+    "scenario",
+    [
+        "extra",
+        "duplicate_tag",
+        "unknown_tag",
+        "different_listener",
+        "port_collision",
+        "websocket",
+        "wrong_flow",
+        "uuid_collision",
+        "path_collision",
+        "short_id_collision",
+        "unsafe_short_id",
+        "invalid_private_key",
+        "private_key_collision",
+        "disabled_tls",
+        "bad_handshake_port",
+        "unsafe_handshake_target",
+    ],
+)
+def test_whole_profile_parser_rejects_extra_malformed_and_colliding_inbounds(scenario: str) -> None:
+    data = singbox_profile.add_reality(
+        singbox_profile.generate_config(), _SETTINGS, _PINNED, _KEYPAIR
+    )
+    config = json.loads(data)
+    vless, trojan, inbound = config["inbounds"]
+    user = inbound["users"][0]
+    tls = inbound["tls"]
+    reality = tls["reality"]
+    match scenario:
+        case "extra":
+            config["inbounds"].append({"type": "socks"})
+        case "duplicate_tag":
+            config["inbounds"][1] = deepcopy(inbound)
+        case "unknown_tag":
+            inbound["tag"] = "proxy"
+        case "different_listener":
+            inbound["listen"] = "::"
+        case "port_collision":
+            inbound["listen_port"] = vless["listen_port"]
+        case "websocket":
+            inbound["transport"] = vless["transport"]
+        case "wrong_flow":
+            user["flow"] = ""
+        case "uuid_collision":
+            user["uuid"] = vless["users"][0]["uuid"]
+        case "path_collision":
+            user["uuid"] = trojan["transport"]["path"][1:]
+        case "short_id_collision":
+            trojan["users"][0]["password"] = reality["short_id"][0]
+        case "unsafe_short_id":
+            reality["short_id"] = ["00000000"]
+        case "invalid_private_key":
+            reality["private_key"] += "="
+        case "private_key_collision":
+            trojan["users"][0]["password"] = reality["private_key"]
+        case "disabled_tls":
+            tls["enabled"] = 1
+        case "bad_handshake_port":
+            reality["handshake"]["server_port"] = 8443
+        case "unsafe_handshake_target":
+            reality["handshake"]["server"] = "127.0.0.1"
+    for parse in (singbox_profile.extract_paths, singbox_profile.extract_reality):
+        with pytest.raises(ValueError) as exc:
+            parse(json.dumps(config).encode())
+        if _KEYPAIR.private_key in str(exc.value) or exc.value.__context__ is not None:
+            pytest.fail("profile parser disclosed the REALITY private key")
+
+
+def test_ws_only_profile_rejects_an_unrelated_third_inbound() -> None:
+    config = json.loads(singbox_profile.generate_config())
+    config["inbounds"].append({"type": "socks", "listen": "127.0.0.1", "listen_port": 1080})
+    with pytest.raises(ValueError, match="WebSocket"):
+        singbox_profile.extract_paths(json.dumps(config).encode())

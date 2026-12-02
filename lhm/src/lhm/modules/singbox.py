@@ -11,10 +11,14 @@ import tempfile
 from collections.abc import Iterator
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, replace
+from ipaddress import IPv4Address
 from pathlib import Path
+from typing import TypedDict
 
 from lhm.core import singbox_artifact as artifact
 from lhm.core import singbox_display, singbox_profile
+from lhm.core import singbox_reality as reality_config
+from lhm.core import singbox_reality_target as reality_target
 from lhm.core import singbox_service as service
 from lhm.core import singbox_versions as versions
 from lhm.core.confirm import bypass_requested, confirm_once, is_root
@@ -101,10 +105,67 @@ class _Receipt:
 
 
 @dataclass(frozen=True)
+class _RealityReceipt:
+    settings: reality_config.RealitySettings
+    handshake_address: str
+    public_key: str
+
+    def data(self) -> dict[str, str]:
+        return {
+            "endpoint": self.settings.endpoint,
+            "server_name": self.settings.server_name,
+            "handshake_target": self.settings.handshake_target,
+            "handshake_address": self.handshake_address,
+            "public_key": self.public_key,
+        }
+
+    @classmethod
+    def parse(cls, data: object) -> "_RealityReceipt":
+        if not isinstance(data, dict) or data.keys() != {
+            "endpoint",
+            "server_name",
+            "handshake_target",
+            "handshake_address",
+            "public_key",
+        }:
+            raise SingboxError("invalid REALITY profile receipt")
+        endpoint, name, target, address, key = (
+            data[field]
+            for field in (
+                "endpoint",
+                "server_name",
+                "handshake_target",
+                "handshake_address",
+                "public_key",
+            )
+        )
+        if (
+            not isinstance(endpoint, str)
+            or not isinstance(name, str)
+            or not isinstance(target, str)
+            or not isinstance(address, str)
+            or not reality_config.is_reality_key(key)
+        ):
+            raise SingboxError("invalid REALITY profile receipt")
+        try:
+            receipt = cls(
+                reality_config.RealitySettings(endpoint, name, target),
+                reality_config.pinned_handshake_ip(IPv4Address(address)),
+                key,
+            )
+        except ValueError:
+            raise SingboxError("invalid REALITY profile receipt") from None
+        if receipt.data() != data:
+            raise SingboxError("invalid REALITY profile receipt")
+        return receipt
+
+
+@dataclass(frozen=True)
 class _ProfileReceipt:
     domains: tuple[str, str]
     paths: tuple[str, str]
     config_digest: str
+    reality: _RealityReceipt | None = None
 
     def data(self) -> dict[str, object]:
         return {
@@ -114,6 +175,7 @@ class _ProfileReceipt:
             "trojan_domain": self.domains[1],
             "trojan_path": self.paths[1],
             "config_sha256": self.config_digest,
+            **({"reality": self.reality.data()} if self.reality is not None else {}),
         }
 
     def digest(self) -> str:
@@ -151,6 +213,10 @@ def _profile_path() -> Path:
 
 def _profile_stage() -> Path:
     return STATE_DIR / "service.profile-stage"
+
+
+def _config_backup() -> Path:
+    return STATE_DIR / "service.config.previous"
 
 
 def _canonical_config() -> Path:
@@ -338,10 +404,17 @@ def _profile_receipt() -> _ProfileReceipt | None:
             data = json.loads(raw) if len(raw) <= 4096 else None
         except ValueError:
             raise SingboxError("invalid sing-box profile ownership receipt") from None
+    fields = {
+        "owner",
+        "vless_domain",
+        "vless_path",
+        "trojan_domain",
+        "trojan_path",
+        "config_sha256",
+    }
     if (
         not isinstance(data, dict)
-        or data.keys()
-        != {"owner", "vless_domain", "vless_path", "trojan_domain", "trojan_path", "config_sha256"}
+        or data.keys() not in (fields, fields | {"reality"})
         or data["owner"] != _OWNER
         or not isinstance(data["vless_domain"], str)
         or not isinstance(data["trojan_domain"], str)
@@ -355,7 +428,8 @@ def _profile_receipt() -> _ProfileReceipt | None:
     if validate_domains(domains) != domains:
         raise SingboxError("invalid sing-box profile ownership receipt")
     paths = data["vless_path"], data["trojan_path"]
-    return _ProfileReceipt(domains, paths, data["config_sha256"])
+    reality = _RealityReceipt.parse(data["reality"]) if "reality" in data else None
+    return _ProfileReceipt(domains, paths, data["config_sha256"], reality)
 
 
 def _assert_owned(mode: str, receipt: _Receipt) -> None:
@@ -384,6 +458,49 @@ def _atomic(path: Path, content: bytes, mode: int, *, replace: bool = True) -> N
         _sync_dir(path.parent)
     finally:
         staging.unlink(missing_ok=True)
+
+
+def _publish_config_backup(content: bytes, digest: str) -> None:
+    path = _config_backup()
+    _directory(path.parent)
+    if not hasattr(os, "O_TMPFILE"):
+        raise SingboxError("anonymous sing-box config backup is unavailable")
+    parent = os.open(path.parent, _DIR_FLAGS)
+    try:
+        proc = os.open("/proc/self/fd", os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+        try:
+            if service._filesystem_type(proc) != service._PROC_SUPER_MAGIC:
+                raise SingboxError("could not verify procfs for the sing-box config backup")
+            fd = os.open(".", os.O_TMPFILE | os.O_WRONLY | os.O_CLOEXEC, 0o600, dir_fd=parent)
+            try:
+                service._no_acl(fd)
+                with os.fdopen(fd, "wb", closefd=False) as stream:
+                    stream.write(content)
+                    stream.flush()
+                    os.fchown(fd, _ROOT_UID, _ROOT_GID)
+                    os.fchmod(fd, 0o600)
+                    os.fsync(fd)
+                ref = str(fd)
+                info = os.fstat(fd)
+                if (
+                    info.st_nlink != 0
+                    or (info.st_uid, info.st_gid, stat.S_IMODE(info.st_mode))
+                    != (_ROOT_UID, _ROOT_GID, 0o600)
+                    or not os.path.samestat(info, os.stat(ref, dir_fd=proc))
+                    or not os.path.samestat(os.fstat(parent), path.parent.lstat())
+                ):
+                    raise SingboxError("could not verify the anonymous sing-box config backup")
+                # Link only the synced complete inode, at the name recorded in pending.
+                os.link(ref, path.name, src_dir_fd=proc, dst_dir_fd=parent, follow_symlinks=True)
+                os.fsync(parent)
+            finally:
+                os.close(fd)
+        finally:
+            os.close(proc)
+    finally:
+        os.close(parent)
+    if _digest(path, 0o600) != digest:
+        raise SingboxError("could not verify the protected sing-box config backup")
 
 
 def _remove(path: Path) -> None:
@@ -483,11 +600,27 @@ def _same_runtime(runner: Runner, expected: _Runtime) -> None:
         raise SingboxError("service runtime changed outside the lifecycle transaction")
 
 
+class _RealityContext(TypedDict, total=False):
+    allow_reality: bool
+
+
+def _reality_context(allowed: bool) -> _RealityContext:
+    return {"allow_reality": True} if allowed else {}
+
+
 def _ready(
-    runner: Runner, expected: _Runtime, checkpoint: service.StartupCheckpoint | None
+    runner: Runner,
+    expected: _Runtime,
+    checkpoint: service.StartupCheckpoint | None,
+    *,
+    allow_reality: bool = False,
 ) -> None:
     service.verify_ready(
-        runner, invocation_id=expected.invocation, checkpoint=checkpoint, root=_FS_ROOT
+        runner,
+        invocation_id=expected.invocation,
+        checkpoint=checkpoint,
+        root=_FS_ROOT,
+        **_reality_context(allow_reality),
     )
     _same_runtime(runner, expected)
 
@@ -498,11 +631,26 @@ def _enable(
     *,
     validated: service.ServicePlan | None = None,
     receipt: _Receipt | None = None,
+    allow_reality: bool = False,
+    domain: _DomainState | None = None,
 ) -> None:
     needs_start = previous.active != "active"
-    checkpoint = service.readiness_checkpoint(runner, root=_FS_ROOT) if needs_start else None
-    if validated is not None and service.preflight(runner, config=None, root=_FS_ROOT) != validated:
+    context = _reality_context(allow_reality)
+    checkpoint = (
+        service.readiness_checkpoint(runner, root=_FS_ROOT, **context) if needs_start else None
+    )
+    if (
+        validated is not None
+        and service.preflight(runner, config=None, root=_FS_ROOT, **context) != validated
+    ):
         raise SingboxError("installed service inputs changed after candidate validation")
+    if domain is not None:
+        if receipt is None or domain.receipt is None or receipt.profile != domain.receipt.digest():
+            raise SingboxError("missing owned profile binding before enablement")
+        if needs_start:
+            service.check_reality_port(root=_FS_ROOT)
+        _check_domain(runner, domain, domain.receipt, present=True, require_enabled=True)
+        _assert_owned("service", receipt)
     _same_runtime(runner, previous)
     if receipt is not None:
         if _receipt("service") != receipt:
@@ -511,20 +659,24 @@ def _enable(
     _systemctl(runner, "enable", "--now", "--", service.UNIT)
     active = _verify_runtime(runner, active="active", enabled="enabled")
     if needs_start:
-        _ready(runner, active, checkpoint)
+        _ready(runner, active, checkpoint, allow_reality=allow_reality)
     elif (active.invocation, active.pid) != (previous.invocation, previous.pid):
         raise SingboxError("the running service changed during enablement")
 
 
 def _try_restart(
-    runner: Runner, previous: _Runtime, checkpoint: service.StartupCheckpoint | None
+    runner: Runner,
+    previous: _Runtime,
+    checkpoint: service.StartupCheckpoint | None,
+    *,
+    allow_reality: bool = False,
 ) -> _Runtime:
     _same_runtime(runner, previous)
     _systemctl(runner, "try-restart", "--", service.UNIT)
     observed = _verify_runtime(
         runner, active="active", enabled=previous.enabled, changed_from=previous.invocation
     )
-    _ready(runner, observed, checkpoint)
+    _ready(runner, observed, checkpoint, allow_reality=allow_reality)
     return observed
 
 
@@ -536,7 +688,13 @@ class _Installed:
 
 
 def _preflight(
-    runner: Runner, action: str, mode: str, config: Path | None, *, generate: bool = False
+    runner: Runner,
+    action: str,
+    mode: str,
+    config: Path | None,
+    *,
+    generate: bool = False,
+    allow_reality: bool = False,
 ) -> _Installed:
     _guard(mode)
     if mode == "client":
@@ -563,14 +721,18 @@ def _preflight(
             service.check_config_destination(root=_FS_ROOT)
         elif action == "uninstall" and receipt is not None:
             service.verify_uninstall(runner, root=_FS_ROOT)
-        elif action == "install" or (action == "update" and receipt is not None):
-            plan = service.preflight(runner, config=config, root=_FS_ROOT)
+        elif action == "install" or (action in {"update", "configure"} and receipt is not None):
+            plan = service.preflight(
+                runner, config=config, root=_FS_ROOT, **_reality_context(allow_reality)
+            )
             if plan.create_unit != (receipt is None) or (
                 receipt is not None and (plan.create_account or plan.create_config)
             ):
                 raise SingboxError("service provisioning differs from its ownership receipt")
     if action == "update" and receipt is None:
         raise SingboxError(f"LHM sing-box {mode} is not installed; use install")
+    if action == "configure" and receipt is None:
+        raise SingboxError("configure requires an installed LHM-managed dual-domain service")
     return _Installed(receipt, runtime, plan)
 
 
@@ -584,17 +746,42 @@ def _extract_profile_paths(data: bytes) -> tuple[str, str]:
 def _check_profile_config(
     runner: Runner, receipt: _ProfileReceipt, plan: service.ServicePlan | None = None
 ) -> tuple[str, str]:
+    paths = _check_profile_paths(receipt)
     if plan is None:
-        plan = service.preflight(runner, root=_FS_ROOT)
+        plan = service.preflight(
+            runner, root=_FS_ROOT, **_reality_context(receipt.reality is not None)
+        )
     if plan.create_config or plan._config_digest != receipt.config_digest:
         raise SingboxError("canonical config does not match the sing-box profile receipt")
-    data = service._read_config(_FS_ROOT, service.CONFIG)
-    if data is None or hashlib.sha256(data).hexdigest() != receipt.config_digest:
-        raise SingboxError("config does not match the sing-box profile digest")
+    return paths
+
+
+def _check_profile_paths(receipt: _ProfileReceipt) -> tuple[str, str]:
+    data = _profile_content(receipt)
     paths = _extract_profile_paths(data)
     if paths != receipt.paths:
         raise SingboxError("canonical WebSocket paths do not match the sing-box profile receipt")
+    try:
+        reality = singbox_profile.extract_reality(
+            data, public_key=receipt.reality.public_key if receipt.reality is not None else None
+        )
+    except ValueError:
+        raise SingboxError("invalid managed sing-box REALITY configuration") from None
+    if (reality is None) != (receipt.reality is None) or (
+        reality is not None
+        and receipt.reality is not None
+        and (reality.server_name, reality.handshake_ip)
+        != (receipt.reality.settings.server_name, receipt.reality.handshake_address)
+    ):
+        raise SingboxError("canonical REALITY settings do not match the sing-box profile receipt")
     return paths
+
+
+def _profile_content(receipt: _ProfileReceipt) -> bytes:
+    data = service._read_config(_FS_ROOT, service.CONFIG)
+    if data is None or hashlib.sha256(data).hexdigest() != receipt.config_digest:
+        raise SingboxError("config does not match the sing-box profile digest")
+    return data
 
 
 def _operation(
@@ -608,6 +795,8 @@ def _operation(
     profile_digest = profile.digest() if profile is not None else None
     if backend is not None and backend.profile != profile_digest:
         raise SingboxError("service receipt does not match sing-box profile ownership")
+    if action == "configure" and (profile is None or backend is None):
+        raise SingboxError("configure requires an installed LHM-managed dual-domain service")
     if profile is None and domains is None:
         return _preflight(runner, action, mode, config), None
     if profile is not None:
@@ -621,9 +810,12 @@ def _operation(
             )
         domains = profile.domains
     assert domains is not None
-    installed = _preflight(runner, action, mode, config, generate=profile is None)
-    paths = _check_profile_config(runner, profile, installed.plan) if profile is not None else None
-    present = installed.receipt is not None
+    allow_reality = profile is not None and profile.reality is not None
+    if allow_reality and backend is not None:
+        _assert_owned(mode, backend)
+        _stored_versions(mode, backend)
+    paths = _check_profile_paths(profile) if profile is not None else None
+    present = backend is not None
     snapshot = singbox_caddy.inspect_singbox_route(
         runner, domains, present=present, paths=paths if present else None
     )
@@ -631,6 +823,13 @@ def _operation(
         raise SingboxError("managed Caddy route is not active; refusing to assume it is ready")
     if present and action == "install" and snapshot.service.enable != "enabled":
         raise SingboxError("Caddy is not enabled at boot; restore Caddy enablement and retry")
+    installed = _preflight(
+        runner, action, mode, config, generate=profile is None, allow_reality=allow_reality
+    )
+    if installed.receipt != backend:
+        raise SingboxError("service receipt changed during profile inspection")
+    if profile is not None:
+        _check_profile_config(runner, profile, installed.plan)
     return installed, _DomainState(domains, profile, snapshot, present, paths)
 
 
@@ -674,6 +873,7 @@ def _begin(
     profile: _ProfileReceipt | None = None,
     stage_profile: bool = False,
     version_evidence: dict[str, object] | None = None,
+    config_evidence: dict[str, object] | None = None,
 ) -> None:
     old = previous.receipt
     runtime = previous.runtime
@@ -702,6 +902,7 @@ def _begin(
                 ),
                 **({"credential_stage": _profile_stage().name} if stage_profile else {}),
                 **({"versions": version_evidence} if version_evidence is not None else {}),
+                **({"config": config_evidence} if config_evidence is not None else {}),
             }
         ),
         0o600,
@@ -717,6 +918,7 @@ _ERRORS = (
     CaddyError,
     CommandError,
     DistroError,
+    reality_target.TargetError,
     OSError,
 )
 
@@ -783,6 +985,37 @@ def _staged_profile_config(content: bytes) -> Iterator[Path]:
         _sync_dir(stage.parent)
 
 
+def _reality_address(
+    runner: Runner, settings: reality_config.RealitySettings, domains: tuple[str, str]
+) -> str:
+    return reality_target.preflight(
+        runner,
+        settings.handshake_target,
+        endpoint=settings.endpoint.rpartition(":")[0],
+        server_name=settings.server_name,
+        domains=domains,
+    )
+
+
+def _add_reality_config(
+    content: bytes,
+    settings: reality_config.RealitySettings,
+    address: str,
+    binary: Path,
+    binary_digest: str,
+) -> tuple[bytes, _RealityReceipt]:
+    try:
+        with _open(binary, 0o755) as fd:
+            if fd is None:
+                raise SingboxError("verified sing-box executable is missing")
+            service._no_acl(fd)
+            keypair = reality_config.generate_keypair(fd, binary_digest)
+        candidate = singbox_profile.add_reality(content, settings, address, keypair)
+    except ValueError:
+        raise SingboxError("could not generate the managed REALITY configuration") from None
+    return candidate, _RealityReceipt(settings, address, keypair.public_key)
+
+
 def _check_domain(
     runner: Runner,
     state: _DomainState,
@@ -791,11 +1024,12 @@ def _check_domain(
     present: bool,
     require_enabled: bool = False,
 ) -> None:
-    paths = _check_profile_config(runner, profile)
-    if paths != state.paths:
+    if profile.paths != state.paths:
         raise SingboxError("managed WebSocket paths changed during the sing-box transaction")
+    if _profile_receipt() != state.receipt:
+        raise SingboxError("sing-box profile receipt changed outside the lifecycle transaction")
     caddy = singbox_caddy.inspect_singbox_route(
-        runner, state.domains, present=present, paths=paths if present else None
+        runner, state.domains, present=present, paths=profile.paths if present else None
     )
     if present != state.present:
         singbox_caddy.verify_singbox_transition(state.caddy, caddy)
@@ -805,8 +1039,7 @@ def _check_domain(
         raise SingboxError("could not verify the active Caddy route")
     if require_enabled and caddy.service.enable != "enabled":
         raise SingboxError("could not verify Caddy enablement at boot")
-    if _profile_receipt() != state.receipt:
-        raise SingboxError("sing-box profile receipt changed outside the lifecycle transaction")
+    _check_profile_config(runner, profile)
 
 
 def _https_detail(ready: bool) -> str:
@@ -817,7 +1050,7 @@ def _https_detail(ready: bool) -> str:
 
 def _activate_domain(runner: Runner, state: _DomainState, profile: _ProfileReceipt) -> str:
     runtime = _verify_runtime(runner, active="active", enabled="enabled")
-    _ready(runner, runtime, None)
+    _ready(runner, runtime, None, allow_reality=profile.reality is not None)
     paths = _check_profile_config(runner, profile)
     if paths != state.paths:
         raise SingboxError("managed WebSocket paths changed before Caddy activation")
@@ -835,7 +1068,9 @@ def _activate_domain(runner: Runner, state: _DomainState, profile: _ProfileRecei
     return f"Caddy for {' and '.join(state.domains)}: {_https_detail(ready)}"
 
 
-def _offer_fresh_profile(runner: Runner, expected: _ProfileReceipt) -> None:
+def _offer_fresh_profile(
+    runner: Runner, expected: _ProfileReceipt, *, reality_only: bool = False
+) -> None:
     def still_committed() -> bool:
         if (
             runner.verbose
@@ -850,6 +1085,7 @@ def _offer_fresh_profile(runner: Runner, expected: _ProfileReceipt) -> None:
             if receipt is None or receipt.profile != expected.digest():
                 return False
             _assert_owned("service", receipt)
+            _stored_versions("service", receipt)
         except _ERRORS:
             return False
         return True
@@ -861,6 +1097,15 @@ def _offer_fresh_profile(runner: Runner, expected: _ProfileReceipt) -> None:
             config_digest=expected.config_digest,
             root=_FS_ROOT,
             still_committed=still_committed,
+            **(
+                {
+                    "reality": expected.reality.settings,
+                    "public_key": expected.reality.public_key,
+                    "reality_only": reality_only,
+                }
+                if expected.reality is not None
+                else {}
+            ),
         )
 
 
@@ -877,15 +1122,34 @@ def _install(
     if domain is not None:
         if plan is None or domain.paths is None:
             raise SingboxError("missing provisioning plan for the sing-box profile")
-        profile = _ProfileReceipt(domain.domains, domain.paths, plan._config_digest)
+        profile = domain.receipt or _ProfileReceipt(
+            domain.domains, domain.paths, plan._config_digest
+        )
+        if profile.reality is not None and (
+            installed.runtime is None or installed.runtime.active != "active"
+        ):
+            service.check_reality_port(root=_FS_ROOT)
+    allow_reality = profile is not None and profile.reality is not None
     if receipt is not None:
-        service.verify(runner, root=_FS_ROOT)
-        if _preflight(runner, "install", mode, config) != installed:
+        service.verify(runner, root=_FS_ROOT, **_reality_context(allow_reality))
+        current = (
+            _operation(runner, "install", mode, config, None)
+            if allow_reality
+            else (_preflight(runner, "install", mode, config), domain)
+        )
+        if current != (installed, domain):
             raise SingboxError("service state changed during config verification")
         _begin("install", mode, installed, receipt, profile=profile)
         if installed.runtime is None:
             raise SingboxError("missing prior service runtime")
-        _enable(runner, installed.runtime, receipt=receipt)
+        _enable(
+            runner,
+            installed.runtime,
+            validated=plan if allow_reality else None,
+            receipt=receipt,
+            allow_reality=allow_reality,
+            domain=domain if allow_reality else None,
+        )
         _assert_owned(mode, receipt)
         result = "service enabled and started"
         if domain is not None and profile is not None:
@@ -895,7 +1159,7 @@ def _install(
         return result
 
     payload, receipt = _acquire()
-    if _preflight(runner, "install", mode, config) != installed:
+    if _preflight(runner, "install", mode, config, allow_reality=allow_reality) != installed:
         raise SingboxError("installation state changed during artifact staging")
     if profile is not None and plan is not None:
         receipt = _profile_candidate(receipt, profile, log=plan._log)
@@ -935,7 +1199,7 @@ def _publish_install(
         _systemctl(runner, "daemon-reload")
         runtime = _verify_runtime(runner, active="inactive", enabled="disabled")
         _assert_owned(mode, receipt)
-        _enable(runner, runtime, validated=validated)
+        _enable(runner, runtime, validated=validated, allow_reality=plan._allow_reality)
     _assert_owned(mode, receipt)
     _atomic(_receipt_path(mode), receipt.encode(mode), 0o600, replace=False)
     result = f"installed {mode} {receipt.version}"
@@ -952,21 +1216,43 @@ def _install_fresh_profile(
     state: _DomainState,
     *,
     display_credentials: bool,
+    reality: reality_config.RealitySettings | None = None,
 ) -> StepResult:
     mode = "service"
+    address = None
+    if reality is not None:
+        service.check_reality_port(root=_FS_ROOT)
+        address = _reality_address(runner, reality, state.domains)
     payload, candidate = _acquire()
     if _operation(runner, "install", mode, None, state.domains) != (installed, state):
         raise SingboxError("installation state changed during artifact staging")
     content = singbox_profile.generate_config()
+    reality_receipt = None
+    if reality is not None and address is not None:
+        with _staged_service_binary(payload, candidate.binary) as binary:
+            content, reality_receipt = _add_reality_config(
+                content, reality, address, _FS_ROOT / binary.relative_to("/"), candidate.binary
+            )
+        if _operation(runner, "install", mode, None, state.domains) != (installed, state):
+            raise SingboxError("installation state changed during REALITY key generation")
+        service.check_reality_port(root=_FS_ROOT)
     profile = _ProfileReceipt(
-        state.domains, _extract_profile_paths(content), hashlib.sha256(content).hexdigest()
+        state.domains,
+        _extract_profile_paths(content),
+        hashlib.sha256(content).hexdigest(),
+        reality_receipt,
     )
     candidate = _profile_candidate(candidate, profile, log=None)
     staged = replace(state, paths=profile.paths)
     try:
         _begin("install", mode, installed, candidate, profile=profile, stage_profile=True)
         with _staged_profile_config(content) as source:
-            plan = service.preflight(runner, config=source, root=_FS_ROOT)
+            plan = service.preflight(
+                runner,
+                config=source,
+                root=_FS_ROOT,
+                **_reality_context(reality_receipt is not None),
+            )
             if (
                 not plan.create_config
                 or not plan.create_unit
@@ -1047,10 +1333,11 @@ def _switch_inputs(
 ) -> None:
     _assert_owned(mode, receipt)
     if runtime is not None:
-        if service.preflight(runner, config=None, root=_FS_ROOT) != installed.plan:
-            raise SingboxError("service inputs changed during the version switch")
         if domain is not None and domain.receipt is not None:
             _check_domain(runner, domain, domain.receipt, present=True)
+        context = _reality_context(bool(domain and domain.receipt and domain.receipt.reality))
+        if service.preflight(runner, config=None, root=_FS_ROOT, **context) != installed.plan:
+            raise SingboxError("service inputs changed during the version switch")
         _same_runtime(runner, runtime)
 
 
@@ -1066,7 +1353,11 @@ def _startup_rejected(exc: service.ServiceError) -> bool:
 
 
 def _restart_candidate(
-    runner: Runner, previous: _Runtime, checkpoint: service.StartupCheckpoint | None
+    runner: Runner,
+    previous: _Runtime,
+    checkpoint: service.StartupCheckpoint | None,
+    *,
+    allow_reality: bool = False,
 ) -> _Runtime:
     _same_runtime(runner, previous)
     result = runner.run(
@@ -1082,12 +1373,164 @@ def _restart_candidate(
         runner, active="active", enabled=previous.enabled, changed_from=previous.invocation
     )
     try:
-        _ready(runner, observed, checkpoint)
+        _ready(runner, observed, checkpoint, allow_reality=allow_reality)
     except service.ServiceError as exc:
         if _startup_rejected(exc):
             raise _CandidateFailed(str(exc), observed) from exc
         raise
     return observed
+
+
+def _configure_reality(
+    runner: Runner,
+    installed: _Installed,
+    state: _DomainState,
+    settings: reality_config.RealitySettings,
+) -> tuple[str, _ProfileReceipt]:
+    mode = "service"
+    old, profile, runtime = installed.receipt, state.receipt, installed.runtime
+    initial_plan = installed.plan
+    if old is None or profile is None or runtime is None or initial_plan is None:
+        raise SingboxError("missing verified inputs for the REALITY change")
+    history = _stored_versions(mode, old)
+    old_snapshot = service.config_snapshot(runner, root=_FS_ROOT)
+    old_config = old_snapshot.data
+    if hashlib.sha256(old_config).hexdigest() != profile.config_digest:
+        raise SingboxError("canonical config changed before the REALITY transaction")
+
+    def check(
+        config: _ProfileReceipt,
+        observed: _Runtime,
+        metadata: _Receipt = old,
+        domain: _DomainState = state,
+    ) -> None:
+        _assert_owned(mode, metadata)
+        if _receipt(mode) != metadata or _stored_versions(mode, metadata) != history:
+            raise SingboxError("sing-box ownership or version history changed")
+        _check_domain(runner, domain, config, present=True)
+        authorized = config.reality is not None
+        if service.preflight(runner, root=_FS_ROOT, **_reality_context(authorized)) != replace(
+            initial_plan, _config_digest=config.config_digest, _allow_reality=authorized
+        ):
+            raise SingboxError("sing-box service inputs changed during the REALITY transaction")
+        _same_runtime(runner, observed)
+
+    service.verify(runner, root=_FS_ROOT)
+    if runtime.active == "active":
+        _ready(runner, runtime, None)
+    check(profile, runtime)
+    service.check_reality_port(root=_FS_ROOT)
+    address = _reality_address(runner, settings, state.domains)
+    check(profile, runtime)
+    content, reality_receipt = _add_reality_config(
+        old_config, settings, address, SERVICE_BINARY, old.binary
+    )
+    candidate_profile = replace(
+        profile,
+        config_digest=hashlib.sha256(content).hexdigest(),
+        reality=reality_receipt,
+    )
+    candidate = replace(old, profile=candidate_profile.digest())
+    check(profile, runtime)
+    service.check_reality_port(root=_FS_ROOT)
+    checkpoint = (
+        service.readiness_checkpoint(runner, root=_FS_ROOT) if runtime.active == "active" else None
+    )
+    _begin(
+        "configure",
+        mode,
+        installed,
+        candidate,
+        config_evidence={
+            "backup": _config_backup().name,
+            "old_config_sha256": profile.config_digest,
+            "new_config_sha256": candidate_profile.config_digest,
+            "old_profile_sha256": old.profile,
+            "new_profile_sha256": candidate.profile,
+            "versions_sha256": old.versions_digest,
+            "caddy_fingerprint": state.caddy.fingerprint,
+            "reality": reality_receipt.data(),
+        },
+    )
+    _publish_config_backup(old_config, profile.config_digest)
+
+    def finish() -> None:
+        _raw(_config_backup(), 0o600, profile.config_digest)
+        _remove(_config_backup())
+        _remove(_pending(mode))
+
+    def restore(
+        observed: _Runtime, published: service.ConfigSnapshot, *, restarted: bool = True
+    ) -> None:
+        check(candidate_profile, observed)
+        checkpoint = (
+            service.readiness_checkpoint(runner, root=_FS_ROOT, allow_reality=True)
+            if restarted and observed.active == "active"
+            else None
+        )
+        saved = _raw(_config_backup(), 0o600, profile.config_digest)
+        restored = service.replace_config(
+            runner, published, saved, confirmed=True, allow_reality=True, root=_FS_ROOT
+        )
+        check(profile, observed)
+        if observed.active == "active":
+            if restarted:
+                observed = _try_restart(runner, observed, checkpoint)
+            else:
+                _ready(runner, observed, None)
+        check(profile, observed)
+        if service.config_snapshot(runner, root=_FS_ROOT) != restored:
+            raise SingboxError("could not verify the restored config after startup")
+        finish()
+
+    check(profile, runtime)
+    try:
+        published = service.replace_config(
+            runner, old_snapshot, content, confirmed=True, allow_reality=True, root=_FS_ROOT
+        )
+    except service.ServiceError as exc:
+        if exc.args != ("sandboxed sing-box configuration check failed",):
+            raise
+        check(profile, runtime)
+        if service.config_snapshot(runner, root=_FS_ROOT) != old_snapshot:
+            raise SingboxError(
+                "canonical config changed during native candidate validation"
+            ) from exc
+        finish()
+        raise SingboxError("REALITY candidate rejected; previous configuration unchanged") from exc
+    check(candidate_profile, runtime)
+    try:
+        service.check_reality_port(root=_FS_ROOT)
+    except service.ServiceError as exc:
+        if exc.args != ("TCP port 8443 already has a socket",):
+            raise
+        restore(runtime, published, restarted=False)
+        raise SingboxError("REALITY port became occupied; previous config restored") from exc
+    try:
+        if runtime.active == "active":
+            runtime = _restart_candidate(runner, runtime, checkpoint, allow_reality=True)
+    except _CandidateFailed as exc:
+        restore(exc.runtime, published)
+        raise SingboxError(
+            "REALITY startup rejected; previous config and runtime restored"
+        ) from exc
+    check(candidate_profile, runtime)
+    try:
+        _atomic(_profile_path(), _encode(candidate_profile.data()), 0o600)
+    except OSError as exc:
+        if _profile_receipt() != profile or _receipt(mode) != old:
+            raise
+        restore(runtime, published)
+        raise SingboxError("REALITY commit failed; previous config and runtime restored") from exc
+    _atomic(_receipt_path(mode), candidate.encode(mode), 0o600)
+    check(candidate_profile, runtime, candidate, replace(state, receipt=candidate_profile))
+    if service.config_snapshot(runner, root=_FS_ROOT, allow_reality=True) != published:
+        raise SingboxError("could not verify the committed REALITY configuration")
+    finish()
+    return (
+        "added REALITY; preserved the WebSocket routes, installed version and service enablement",
+        candidate_profile,
+    )
 
 
 def _restore_version(
@@ -1107,7 +1550,12 @@ def _restore_version(
         raise SingboxError("cannot automatically restore an unverified running invocation")
     _switch_inputs(runner, mode, candidate, installed, domain, observed)
     if candidate.binary != old.binary:
-        checkpoint = service.readiness_checkpoint(runner, root=_FS_ROOT) if restore_active else None
+        allow_reality = bool(domain and domain.receipt and domain.receipt.reality)
+        checkpoint = (
+            service.readiness_checkpoint(runner, root=_FS_ROOT, **_reality_context(allow_reality))
+            if restore_active
+            else None
+        )
         _, candidate_backup = _version_backups(mode)
         _atomic(
             candidate_backup, _raw(_binary(mode), 0o755, candidate.binary), 0o600, replace=False
@@ -1116,7 +1564,7 @@ def _restore_version(
         _atomic(_binary(mode), _raw(_backup(mode), 0o600, old.binary), 0o755)
         _assert_owned(mode, old)
         if observed is not None and restore_active:
-            observed = _try_restart(runner, observed, checkpoint)
+            observed = _try_restart(runner, observed, checkpoint, allow_reality=allow_reality)
     _switch_inputs(runner, mode, old, installed, domain, observed)
     if _receipt(mode) != old or _stored_versions(mode, old) != history:
         raise SingboxError("could not verify restored sing-box metadata")
@@ -1161,9 +1609,13 @@ def _update(
         versions_digest=hashlib.sha256(new_history).hexdigest(),
     )
     runtime = installed.runtime
+    allow_reality = bool(domain and domain.receipt and domain.receipt.reality)
+    context = _reality_context(allow_reality)
     if runtime is not None:
+        if allow_reality:
+            _switch_inputs(runner, mode, old, installed, domain, runtime)
         with _staged_service_binary(payload, candidate.binary) as staged:
-            service.verify_candidate(runner, staged, root=_FS_ROOT)
+            service.verify_candidate(runner, staged, root=_FS_ROOT, **context)
     if (
         _operation(runner, "update", mode, None, None) != (installed, domain)
         or _stored_versions(mode, old) != plan.stored
@@ -1171,7 +1623,7 @@ def _update(
         raise SingboxError("installation state changed during candidate validation")
     switching = candidate.binary != old.binary
     checkpoint = (
-        service.readiness_checkpoint(runner, root=_FS_ROOT)
+        service.readiness_checkpoint(runner, root=_FS_ROOT, **context)
         if switching and runtime is not None and runtime.active == "active"
         else None
     )
@@ -1201,7 +1653,7 @@ def _update(
     _switch_inputs(runner, mode, candidate, installed, domain, runtime)
     try:
         if switching and runtime is not None and runtime.active == "active":
-            runtime = _restart_candidate(runner, runtime, checkpoint)
+            runtime = _restart_candidate(runner, runtime, checkpoint, allow_reality=allow_reality)
     except _CandidateFailed as exc:
         _restore_version(runner, mode, installed, domain, old, candidate, plan.stored, exc.runtime)
         raise SingboxError(f"{action} failed; previous binary and runtime restored: {exc}") from exc
@@ -1312,7 +1764,8 @@ def _apply(
 
 def _guard(mode: str) -> None:
     pending = _pending(mode)
-    if any(_present(path) for path in (pending, _backup(mode), *_version_backups(mode))):
+    paths = (pending, _backup(mode), *_version_backups(mode))
+    if any(_present(path) for path in paths) or (mode == "service" and _present(_config_backup())):
         raise SingboxError(f"unresolved {mode} lifecycle; inspect {pending} before retrying")
 
 
@@ -1336,6 +1789,7 @@ def _plan(
     *,
     rollback: bool = False,
     version_plan: _VersionPlan | None = None,
+    reality: reality_config.RealitySettings | None = None,
 ) -> str:
     verb = "roll back" if rollback else action
     if mode is None:
@@ -1368,10 +1822,21 @@ def _plan(
                 details += "; validate config and restart only if already active"
                 if domains is not None:
                     details += f"; preserve credentials and routes for {' and '.join(domains)}"
+            case "configure":
+                details += (
+                    "; preserve installed version, WebSocket credentials and Caddy routes; "
+                    "validate the candidate and restart only if already active"
+                )
             case "uninstall":
                 if domains is not None:
                     details += f"; first remove only the Caddy routes for {' and '.join(domains)}"
                 details += "; stop, disable and remove the unit; retain config, log and account"
+    if reality is not None:
+        details += (
+            f"; add a public IPv4 TCP listener on 0.0.0.0:8443 for {reality.endpoint} "
+            f"and verify TLS 1.3 to {reality.handshake_target} with SNI {reality.server_name}. "
+            "No DNS or firewall changes."
+        )
     return details
 
 
@@ -1384,18 +1849,29 @@ def lifecycle(
     domains: tuple[str, str] | None = None,
     display_credentials: bool = False,
     rollback: bool = False,
+    reality: reality_config.RealitySettings | None = None,
 ) -> list[StepResult]:
-    """Install, update, or uninstall exactly one LHM-owned mode."""
+    """Install, configure, update, or uninstall exactly one LHM-owned mode."""
     name = f"sing-box {action}"
     try:
-        if action not in ("install", "update", "uninstall"):
-            raise SingboxError("expected install, update, or uninstall")
+        if action not in ("install", "configure", "update", "uninstall"):
+            raise SingboxError("expected install, configure, update, or uninstall")
         if rollback and action != "update":
             raise SingboxError("--rollback is only valid for update")
         if mode is not None and mode not in _MODES:
             raise SingboxError("expected --type client or --type service")
         if action == "install" and mode is None:
             mode = "client"
+        if action == "configure":
+            if mode not in (None, "service") or reality is None:
+                raise SingboxError(
+                    "configure requires --add-reality for the managed system service"
+                )
+            mode = "service"
+        if reality is not None and not (
+            action == "configure" or (action == "install" and mode == "service" and domains)
+        ):
+            raise SingboxError("--with-reality requires fresh service install with both domains")
         if config is not None and (action != "install" or mode != "service"):
             raise SingboxError("--config is only valid for service install")
         if domains is not None:
@@ -1405,7 +1881,9 @@ def lifecycle(
         if runner.dry_run or not mutations_allowed():
             return [
                 StepResult(
-                    name, Status.PLANNED, _plan(action, mode, config, domains, rollback=rollback)
+                    name,
+                    Status.PLANNED,
+                    _plan(action, mode, config, domains, rollback=rollback, reality=reality),
                 )
             ]
         if not is_root():
@@ -1413,6 +1891,29 @@ def lifecycle(
 
         selected = _select(mode)
         prior, profile = _operation(runner, action, selected, config, domains)
+        if (
+            reality is not None
+            and action == "install"
+            and (profile is None or profile.receipt is not None or prior.receipt is not None)
+        ):
+            raise SingboxError(
+                "--with-reality requires a fresh install; use configure --add-reality"
+            )
+        if action == "configure" and profile is not None and profile.receipt is not None:
+            existing = profile.receipt.reality
+            if existing is not None:
+                if existing.settings != reality:
+                    raise SingboxError("refusing to replace the managed REALITY settings")
+                service.verify(runner, root=_FS_ROOT, allow_reality=True)
+                if prior.runtime is None:
+                    raise SingboxError("missing verified service runtime")
+                if prior.runtime.active == "active":
+                    _ready(runner, prior.runtime, None, allow_reality=True)
+                else:
+                    service.check_reality_port(root=_FS_ROOT)
+                if _operation(runner, action, selected, config, domains) != (prior, profile):
+                    raise SingboxError("installed state changed during REALITY verification")
+                return [StepResult(name, Status.SKIPPED, "REALITY already configured")]
         version_plan = None
         if action == "update":
             if prior.receipt is None:
@@ -1420,9 +1921,10 @@ def lifecycle(
             version_plan = _version_plan(selected, prior.receipt, rollback=rollback)
         if detail := _satisfied(action, prior, version_plan.latest if version_plan else None):
             if prior.runtime is not None:
-                service.verify(runner, root=_FS_ROOT)
+                allow_reality = bool(profile and profile.receipt and profile.receipt.reality)
+                service.verify(runner, root=_FS_ROOT, **_reality_context(allow_reality))
                 if profile is not None and prior.runtime.active == "active":
-                    _ready(runner, prior.runtime, None)
+                    _ready(runner, prior.runtime, None, allow_reality=allow_reality)
                     if profile.paths is None:
                         raise SingboxError("missing managed WebSocket paths")
                     ready = singbox_caddy.verify_singbox_https(
@@ -1446,6 +1948,7 @@ def lifecycle(
                     profile.domains if profile else None,
                     rollback=rollback,
                     version_plan=version_plan,
+                    reality=reality,
                 )
             ]
         ):
@@ -1467,13 +1970,32 @@ def lifecycle(
                 or _stored_versions(selected, current.receipt) != version_plan.stored
             ):
                 raise SingboxError("version history changed; rerun to review the new plan")
+            if action == "configure":
+                if reality is None or checked_profile is None:
+                    raise SingboxError("missing managed profile or REALITY settings")
+                try:
+                    detail, committed = _configure_reality(
+                        runner, current, checked_profile, reality
+                    )
+                except _ERRORS as exc:
+                    if _present(_pending(selected)):
+                        raise _unresolved(selected, exc) from exc
+                    raise
+                if display_credentials:
+                    _offer_fresh_profile(runner, committed, reality_only=True)
+                return [StepResult(name, Status.CHANGED, detail)]
             if profile is None or profile.receipt is not None:
                 return [
                     _apply(runner, name, action, selected, current, config, profile, version_plan)
                 ]
             return [
                 _install_fresh_profile(
-                    runner, name, current, profile, display_credentials=display_credentials
+                    runner,
+                    name,
+                    current,
+                    profile,
+                    display_credentials=display_credentials,
+                    reality=reality,
                 )
             ]
     except _ERRORS as exc:

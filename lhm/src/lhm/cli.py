@@ -17,6 +17,7 @@ from lhm.core.files import locked_target
 from lhm.core.mutations import mutation_mode, mutations_allowed
 from lhm.core.report import RowColor, Status, StepResult, print_json, print_steps, print_table
 from lhm.core.runner import CommandError, Runner
+from lhm.core.singbox_reality import RealitySettings
 from lhm.modules import APPLY_ALL_ORDER, MODULES, docker_policy, exposure, resolve, ssh_watchdog
 from lhm.modules import alert as alert_module
 from lhm.modules import app_enroll as app_enroll_module
@@ -44,7 +45,7 @@ EXIT_ABORT = 3
 
 _SSH_CONFIRM_HINT = "Run only after an independent, non-multiplexed SSH key login."
 _SSH_RECOVER_HINT = "Run from the console: your SSH connection may drop."
-_SINGBOX_ACTIONS = ("install", "update", "uninstall")
+_SINGBOX_ACTIONS = ("install", "configure", "update", "uninstall")
 
 QueryTable = tuple[list[str], list[list[str]], dict[str, Any], list[RowColor]]
 
@@ -151,10 +152,11 @@ def build_parser() -> argparse.ArgumentParser:
         targets = lifecycle.add_subparsers(dest="software", required=True)
         leaf = targets.add_parser("sing-box", help=f"{action} sing-box", allow_abbrev=False)
         _add_global_flags(leaf, suppress=True)
-        mode_help = (
-            "default: client" if action == "install" else "default: infer the installed mode"
-        )
-        leaf.add_argument("--type", dest="mode", choices=("client", "service"), help=mode_help)
+        if action != "configure":
+            mode_help = (
+                "default: client" if action == "install" else "default: infer the installed mode"
+            )
+            leaf.add_argument("--type", dest="mode", choices=("client", "service"), help=mode_help)
         if action == "install":
             leaf.add_argument("--config", type=Path, metavar="FILE", help="service config file")
             leaf.add_argument(
@@ -167,9 +169,40 @@ def build_parser() -> argparse.ArgumentParser:
                 metavar="FQDN",
                 help="Caddy HTTPS hostname for Trojan (requires --vless-domain; not with --config)",
             )
+            leaf.add_argument(
+                "--with-reality", action="store_true", help="add REALITY to a fresh Caddy profile"
+            )
+        elif action == "configure":
+            leaf.set_defaults(mode="service")
+            leaf.add_argument(
+                "--add-reality",
+                action="store_true",
+                required=True,
+                help="add REALITY to the installed managed Caddy profile",
+            )
         elif action == "update":
             leaf.add_argument(
                 "--rollback", action="store_true", help="restore the prior release offline"
+            )
+        if action in {"install", "configure"}:
+            required = action == "configure"
+            leaf.add_argument(
+                "--reality-endpoint",
+                metavar="HOST:8443",
+                required=required,
+                help="IPv4 address or hostname clients connect to on TCP 8443",
+            )
+            leaf.add_argument(
+                "--reality-server-name",
+                metavar="FQDN",
+                required=required,
+                help="TLS server name for the REALITY handshake",
+            )
+            leaf.add_argument(
+                "--reality-handshake-target",
+                metavar="FQDN:443",
+                required=required,
+                help="TLS handshake destination on TCP 443",
             )
 
     apply_parser = commands.add_parser("apply", help="apply one module or all of them")
@@ -1562,8 +1595,9 @@ def _handle_singbox(args: argparse.Namespace, runner: Runner, as_json: bool) -> 
             )
         else:
             domains = getattr(args, "domains", None)
+            reality = getattr(args, "reality", None)
             display = (
-                domains is not None
+                (domains is not None or reality is not None)
                 and not as_json
                 and not runner.dry_run
                 and not runner.verbose
@@ -1579,6 +1613,7 @@ def _handle_singbox(args: argparse.Namespace, runner: Runner, as_json: bool) -> 
                 config=getattr(args, "config", None),
                 domains=domains,
                 display_credentials=display,
+                **({"reality": reality} if reality is not None else {}),
             )
     print_steps(results, as_json=as_json)
     if any(result.status is Status.ABORTED for result in results):
@@ -1602,6 +1637,26 @@ def main(argv: list[str] | None = None) -> int:
                 args.domains = singbox_module.validate_domains((vless, trojan))
             except singbox_module.SingboxError as exc:
                 parser.error(str(exc))
+        if args.with_reality and vless is None:
+            parser.error("--with-reality requires --type service and both domain flags")
+    if args.command in {"install", "configure"}:
+        endpoint, name, target = (
+            args.reality_endpoint,
+            args.reality_server_name,
+            args.reality_handshake_target,
+        )
+        if args.command == "configure" or args.with_reality:
+            if endpoint is None or name is None or target is None:
+                parser.error(
+                    "REALITY requires --reality-endpoint, --reality-server-name "
+                    "and --reality-handshake-target"
+                )
+            try:
+                args.reality = RealitySettings(endpoint, name, target)
+            except ValueError as exc:
+                parser.error(str(exc))
+        elif any(value is not None for value in (endpoint, name, target)):
+            parser.error("REALITY settings require --with-reality on install")
     waf_preview = args.command == "apply" and args.module == "waf"
     if waf_preview and not args.dry_run:
         parser.error("apply waf requires --dry-run; live WAF changes are unavailable")

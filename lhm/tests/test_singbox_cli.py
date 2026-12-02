@@ -9,8 +9,19 @@ from lhm import cli
 from lhm.core.mutations import mutations_allowed
 from lhm.core.report import Status, StepResult
 from lhm.core.runner import Runner
+from lhm.core.singbox_reality import RealitySettings
 
 DOMAIN_FLAGS = ["--vless-domain", "vless.example.org", "--trojan-domain", "trojan.example.org"]
+SERVICE_PROFILE = ["install", "sing-box", "--type", "service", *DOMAIN_FLAGS]
+REALITY_FLAGS = [
+    "--reality-endpoint",
+    "proxy.example.org:8443",
+    "--reality-server-name",
+    "target.example.net",
+    "--reality-handshake-target",
+    "target.example.net:443",
+]
+ADD_REALITY = ["configure", "sing-box", "--add-reality", *REALITY_FLAGS]
 
 
 @pytest.mark.parametrize(
@@ -63,6 +74,42 @@ DOMAIN_FLAGS = ["--vless-domain", "vless.example.org", "--trojan-domain", "troja
         ["uninstall", "sing-box", "--type", "service", *DOMAIN_FLAGS],
         ["apply", "caddy", *DOMAIN_FLAGS],
         ["apply", "sing-box"],
+        [*SERVICE_PROFILE, *REALITY_FLAGS],
+        [*SERVICE_PROFILE, "--with-reality"],
+        [*SERVICE_PROFILE, "--with-reality", *REALITY_FLAGS[:-2]],
+        ["install", "sing-box", "--type", "service", "--with-reality", *REALITY_FLAGS],
+        ["install", "sing-box", "--type", "client", "--with-reality", *REALITY_FLAGS],
+        [
+            "install",
+            "sing-box",
+            "--type",
+            "service",
+            "--config",
+            "/config.json",
+            "--with-reality",
+            *REALITY_FLAGS,
+        ],
+        [*SERVICE_PROFILE, "--with-real", *REALITY_FLAGS],
+        [*SERVICE_PROFILE, "--add-reality", *REALITY_FLAGS],
+        ["configure", "singbox", "--add-reality", *REALITY_FLAGS],
+        ["configure", "sing-box"],
+        ["configure", "sing-box", *REALITY_FLAGS],
+        ["configure", "sing-box", "--add-reality", *REALITY_FLAGS[:-2]],
+        ["configure", "sing-box", "--with-reality", *REALITY_FLAGS],
+        ["configure", "sing-box", "--add-real", *REALITY_FLAGS],
+        ["configure", "sing-box", "--add-reality", "--reality-end", *REALITY_FLAGS[1:]],
+        [*ADD_REALITY[:4], "proxy.example.org:443", *REALITY_FLAGS[2:]],
+        [*ADD_REALITY[:4], "[::1]:8443", *REALITY_FLAGS[2:]],
+        [*ADD_REALITY[:-3], "single-label", *REALITY_FLAGS[-2:]],
+        [*ADD_REALITY[:-1], "192.0.2.1:443"],
+        [*ADD_REALITY[:-1], "target.example.net:8443"],
+        [*ADD_REALITY, "--type", "service"],
+        [*ADD_REALITY, "--config", "/config.json"],
+        [*ADD_REALITY, *DOMAIN_FLAGS],
+        [*ADD_REALITY, "--version", "1.14.5"],
+        [*ADD_REALITY, "--rollback"],
+        ["update", "sing-box", "--add-reality", *REALITY_FLAGS],
+        ["uninstall", "sing-box", *REALITY_FLAGS],
     ],
 )
 def test_invalid_usage_never_constructs_runner(
@@ -147,6 +194,57 @@ def test_real_invocation_requires_root(
     monkeypatch.setattr(cli.singbox_module, "lifecycle", unexpected)
     assert cli.main([action, "sing-box"]) == cli.EXIT_FAIL
     assert f"{action} requires root" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    ("argv", "domains"),
+    [
+        (
+            [*SERVICE_PROFILE, "--with-reality", *REALITY_FLAGS],
+            ("vless.example.org", "trojan.example.org"),
+        ),
+        (ADD_REALITY, None),
+    ],
+)
+@pytest.mark.parametrize(
+    ("flags", "redirect"),
+    [
+        ([], None),
+        (["--dry-run"], None),
+        (["--json"], None),
+        (["--verbose"], None),
+        ([], "stdin"),
+        ([], "stdout"),
+        ([], "stderr"),
+    ],
+)
+def test_reality_dispatch_and_display_mask(
+    argv: list[str],
+    domains: tuple[str, str] | None,
+    flags: list[str],
+    redirect: str | None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def lifecycle(runner: Runner, **kwargs: object) -> list[StepResult]:
+        assert runner.dry_run == ("--dry-run" in flags)
+        assert runner.verbose == ("--verbose" in flags)
+        assert kwargs == {
+            "action": argv[0],
+            "mode": "service",
+            "config": None,
+            "domains": domains,
+            "display_credentials": not flags and redirect is None,
+            "reality": RealitySettings(
+                "proxy.example.org:8443", "target.example.net", "target.example.net:443"
+            ),
+        }
+        return [StepResult("sing-box", Status.PLANNED)]
+
+    for name in ("stdin", "stdout", "stderr"):
+        monkeypatch.setattr(getattr(cli.sys, name), "isatty", lambda name=name: name != redirect)
+    monkeypatch.setattr(cli, "is_root", lambda: True)
+    monkeypatch.setattr(cli.singbox_module, "lifecycle", lifecycle)
+    assert cli.main([*argv, *flags]) == cli.EXIT_OK
 
 
 @pytest.mark.parametrize("action", ["install", "update", "uninstall"])

@@ -8,15 +8,17 @@ import stat
 import struct
 import subprocess
 import traceback
+from collections.abc import Callable
 from pathlib import Path, PurePosixPath
 from uuid import UUID
 
 import pytest
 
-from lhm.core import app_identity, app_unit
+from lhm.core import app_identity, app_unit, singbox_profile
 from lhm.core import singbox_service as service
 from lhm.core.mutations import mutation_mode
 from lhm.core.runner import Runner
+from lhm.core.singbox_reality import RealityKeypair, RealitySettings
 
 _INVOCATION = "1" * 32
 _START_LOG = "INFO[0000] sing-box started (0.01s)"
@@ -39,6 +41,7 @@ class Host:
         self.clock = 0.0
         self.check_exit = 0
         self.timeout = False
+        self.during_check: Callable[[], None] | None = None
         for name in ("etc/systemd/system", "var/log", "usr/bin", "usr/local/libexec/lhm/sing-box"):
             (root / name).mkdir(parents=True)
         root.chmod(0o755)
@@ -188,12 +191,9 @@ class Host:
         end = argv.index("--")
         executable = argv[-4]
         assert self.path(executable).stat().st_mode & 0o777 == 0o755
-        assert argv[end + 1 :] == [
-            executable,
-            "check",
-            "--config",
-            str(service.CONFIG),
-        ]
+        assert argv[end + 1 : -1] == [executable, "check", "--config"]
+        config_path = Path(argv[-1])
+        assert config_path in {service.CONFIG, service._CONFIG_STAGE / service.CONFIG.name}
         props = dict(
             arg.removeprefix("--property=").split("=", 1)
             for arg in argv[5:end]
@@ -202,7 +202,9 @@ class Host:
         self.checks.append((argv, props, timeout))
         if props.keys() & {"JobTimeoutSec", "JobTimeoutUSec"}:
             return subprocess.CompletedProcess(argv, 1, "", "Cannot set property JobTimeoutUSec")
-        config = json.loads(self.path(service.CONFIG).read_bytes())
+        config = json.loads(self.path(config_path).read_bytes())
+        if self.during_check is not None:
+            self.during_check()
         asset = config.get("fixture_asset", "")
         denied = (
             (asset.startswith(("/home/", "/root/", "/run/user/")) and props["ProtectHome"] == "yes")
@@ -685,10 +687,19 @@ def test_refuses_protected_extended_or_default_acl(host: Host, location: str) ->
         path = host.path(service.CONFIG if location == "config-directory" else log).parent
         path.mkdir(mode=0o755)
         kind = "default"
-    # Linux POSIX ACL v2: named writer/reader plus an effective read-only mask.
-    entries = [(1, 7, -1), (2, 4, 65534), (4, 0, -1), (16, 4, -1), (32, 0, -1)]
-    acl = struct.pack("<I", 2) + b"".join(struct.pack("<HHi", *entry) for entry in entries)
-    os.setxattr(path, f"system.posix_acl_{kind}", acl)
+    # The named user must be mapped even in a single-UID user namespace.
+    undefined = 0xFFFFFFFF
+    entries = [
+        (1, 7, undefined),
+        (2, 4, os.geteuid()),
+        (4, 0, undefined),
+        (16, 4, undefined),
+        (32, 0, undefined),
+    ]
+    acl = struct.pack("<I", 2) + b"".join(struct.pack("<HHI", *entry) for entry in entries)
+    attribute = f"system.posix_acl_{kind}"
+    os.setxattr(path, attribute, acl)
+    assert os.getxattr(path, attribute) == acl
     with pytest.raises(service.ServiceError, match="POSIX ACL"):
         plan = host.preflight(source)
         host.provision(plan)
@@ -975,3 +986,275 @@ def test_refuses_unsupported_listener_proof_before_provisioning(host: Host, data
     with pytest.raises(service.ServiceError, match="listener proof"):
         host.preflight(host.config(data))
     assert not host.calls and not host.checks
+
+
+def _reality(ws: bytes, ip: str = "1.1.1.1") -> bytes:
+    return singbox_profile.add_reality(
+        ws,
+        RealitySettings("proxy.example.dev:8443", "cert.example.dev", "target.example.dev:443"),
+        ip,
+        RealityKeypair("B" * 42 + "A", "C" * 42 + "A"),
+    )
+
+
+@pytest.fixture
+def managed_ws(host: Host) -> service.ConfigSnapshot:
+    host.provision(host.preflight(host.config(singbox_profile.generate_config())))
+    return service.config_snapshot(host.runner, root=host.root)
+
+
+def test_replace_config_checks_alternate_path_and_can_restore(
+    host: Host, managed_ws: service.ConfigSnapshot
+) -> None:
+    canonical = host.path(service.CONFIG)
+    new = _reality(managed_ws.data)
+
+    def still_old() -> None:
+        candidate = host.path(service._CONFIG_STAGE / service.CONFIG.name)
+        assert candidate.read_bytes() == new and canonical.read_bytes() == managed_ws.data
+        assert stat.S_IMODE(candidate.stat().st_mode) == 0o640
+        assert (candidate.stat().st_uid, candidate.stat().st_gid) == (os.geteuid(), host.gid)
+
+    host.during_check = still_old
+    replaced = service.replace_config(
+        host.runner, managed_ws, new, confirmed=True, allow_reality=True, root=host.root
+    )
+    assert host.checks[-1][0][-4:] == [
+        str(service.BINARY),
+        "check",
+        "--config",
+        str(service._CONFIG_STAGE / service.CONFIG.name),
+    ]
+    assert host.checks[-1][1] == host.checks[0][1]
+    assert only_canonical(host).read_bytes() == replaced.data == new
+    assert replaced._file[:2] != managed_ws._file[:2]
+    assert service.config_snapshot(host.runner, allow_reality=True, root=host.root) == replaced
+    host.during_check = None
+    restored = service.replace_config(
+        host.runner, replaced, managed_ws.data, confirmed=True, allow_reality=True, root=host.root
+    )
+    assert only_canonical(host).read_bytes() == restored.data == managed_ws.data
+
+
+def only_canonical(host: Host) -> Path:
+    canonical = host.path(service.CONFIG)
+    assert list(canonical.parent.iterdir()) == [canonical]
+    return canonical
+
+
+@pytest.mark.parametrize("drift", ["none", "same-inode", "swapped-inode"])
+def test_replace_config_checks_intended_bytes_and_inode_before_first_snapshot(
+    host: Host, managed_ws: service.ConfigSnapshot, monkeypatch: pytest.MonkeyPatch, drift: str
+) -> None:
+    intended = _reality(managed_ws.data)
+    canonical = host.path(service.CONFIG)
+    stage = host.path(service._CONFIG_STAGE / service.CONFIG.name)
+    original = canonical.stat()
+    publish = service._publish_config
+
+    def publish_then_drift(parent: int, data: bytes, gid: int) -> tuple[int, int]:
+        linked = publish(parent, data, gid)
+        if drift == "same-inode":
+            stage.write_bytes(managed_ws.data)
+        elif drift == "swapped-inode":
+            substitute = stage.with_suffix(".substitute")
+            substitute.write_bytes(intended)
+            substitute.chmod(0o640)
+            os.chown(substitute, os.geteuid(), host.gid)
+            os.replace(substitute, stage)
+        return linked
+
+    monkeypatch.setattr(service, "_publish_config", publish_then_drift)
+
+    def replace() -> service.ConfigSnapshot:
+        return service.replace_config(
+            host.runner, managed_ws, intended, confirmed=True, allow_reality=True, root=host.root
+        )
+
+    if drift == "none":
+        assert replace().data == only_canonical(host).read_bytes() == intended
+        assert len(host.checks) == 2
+    else:
+        with pytest.raises(service.ServiceError):
+            replace()
+        assert len(host.checks) == 1
+        assert os.path.samestat(original, canonical.stat())
+        assert canonical.read_bytes() == managed_ws.data
+
+
+@pytest.mark.parametrize("fault", ["native", "canonical-inode", "staged-bytes", "unconfirmed"])
+def test_replace_config_refuses_unresolved_evidence_without_publishing(
+    host: Host, managed_ws: service.ConfigSnapshot, fault: str
+) -> None:
+    new = _reality(managed_ws.data)
+    canonical = host.path(service.CONFIG)
+
+    def drift() -> None:
+        if fault == "canonical-inode":
+            replacement = canonical.with_suffix(".operator")
+            replacement.write_bytes(managed_ws.data)
+            replacement.chmod(0o640)
+            os.chown(replacement, os.geteuid(), host.gid)
+            os.replace(replacement, canonical)
+        elif fault == "staged-bytes":
+            candidate = host.path(service._CONFIG_STAGE / service.CONFIG.name)
+            candidate.write_bytes(b"{}")
+
+    host.check_exit = int(fault == "native")
+    host.during_check = drift
+    with pytest.raises(service.ServiceError):
+        service.replace_config(
+            host.runner,
+            managed_ws,
+            new,
+            confirmed=fault != "unconfirmed",
+            allow_reality=True,
+            root=host.root,
+        )
+    assert only_canonical(host).read_bytes() == managed_ws.data
+
+
+def test_replace_config_refuses_occupied_staging_path(
+    host: Host, managed_ws: service.ConfigSnapshot
+) -> None:
+    stage = host.path(service._CONFIG_STAGE)
+    stage.symlink_to(host.path(service.CONFIG))
+    with pytest.raises(service.ServiceError, match="staging path is occupied"):
+        service.replace_config(
+            host.runner,
+            managed_ws,
+            _reality(managed_ws.data),
+            confirmed=True,
+            allow_reality=True,
+            root=host.root,
+        )
+    assert stage.is_symlink()
+    assert host.path(service.CONFIG).read_bytes() == managed_ws.data
+    assert len(host.checks) == 1
+    with pytest.raises(service.ServiceError, match="staging path is occupied"):
+        host.preflight()
+
+
+@pytest.mark.parametrize("port_state", ["free", "tcp", "tcp6", "malformed", "missing"])
+def test_reality_port_precheck_refuses_occupancy_and_unresolved_kernel_tables(
+    host: Host, port_state: str
+) -> None:
+    net = host.path("/proc/net")
+    net.mkdir(parents=True)
+    header = "  sl local_address rem_address st tx_queue rx_queue tr tm->when retrnsmt uid inode\n"
+    (net / "tcp").write_text(header)
+    if port_state != "missing":
+        (net / "tcp6").write_text(header)
+    if port_state in {"tcp", "tcp6"}:
+        with (net / port_state).open("a") as file:
+            width = 32 if port_state == "tcp6" else 8
+            file.write(f"  0: {'0' * width}:20FB 00000000:0000 0A 0:0 00:0 0 0 0 21\n")
+    elif port_state == "malformed":
+        (net / "tcp").write_text("\n")
+    if port_state == "free":
+        service.check_reality_port(root=host.root)
+    else:
+        with pytest.raises(service.ServiceError, match="8443|socket table"):
+            service.check_reality_port(root=host.root)
+
+
+@pytest.mark.parametrize("native_socket", ["exact", "tcp6", "loopback", "udp", "foreign", "no-ws"])
+def test_reality_readiness_requires_exact_owned_ipv4_tcp_and_both_ws(
+    host: Host, managed_ws: service.ConfigSnapshot, native_socket: str
+) -> None:
+    service.replace_config(
+        host.runner,
+        managed_ws,
+        _reality(managed_ws.data),
+        confirmed=True,
+        allow_reality=True,
+        root=host.root,
+    )
+    host.running()
+    net = host.path("/proc/123/net")
+    header = (net / "tcp").read_text().splitlines()[0] + "\n"
+
+    def row(endpoint: str, inode: int, state: str = "0A") -> str:
+        return f"  0: {endpoint} 00000000:0000 {state} 0:0 00:0 0 0 0 {inode}\n"
+
+    tcp = header + row("0100007F:2711", 20)
+    if native_socket != "no-ws":
+        tcp += row("0100007F:2712", 21)
+    (net / "tcp").write_text(tcp)
+    host.path("/proc/123/fd/9").symlink_to("socket:[21]")
+    host.path("/proc/123/fd/10").symlink_to("socket:[22]")
+    table = {"tcp6": "tcp6", "udp": "udp"}.get(native_socket, "tcp")
+    endpoint = {"tcp6": "0" * 32, "loopback": "0100007F"}.get(native_socket, "00000000")
+    with (net / table).open("a") as file:
+        if table != "tcp":
+            file.write(header)
+        inode = 23 if native_socket == "foreign" else 22
+        file.write(row(f"{endpoint}:20FB", inode, "07" if table == "udp" else "0A"))
+
+    if native_socket == "exact":
+        assert service.verify_ready(host.runner, allow_reality=True, root=host.root) == _INVOCATION
+    else:
+        with pytest.raises(service.ServiceError, match="no process-owned listener"):
+            service.verify_ready(host.runner, allow_reality=True, root=host.root)
+
+
+@pytest.mark.parametrize("fault", ["ipv6-listen", "vision", "pin", "ws-missing"])
+def test_reality_shape_is_verified_without_native_or_network_calls(fault: str) -> None:
+    config = json.loads(_reality(singbox_profile.generate_config()))
+    native = config["inbounds"][-1]
+    if fault == "ipv6-listen":
+        native["listen"] = "::"
+    elif fault == "vision":
+        native["users"][0].pop("flow")
+    elif fault == "pin":
+        native["tls"]["reality"]["handshake"]["server"] = "handshake.example.dev"
+    else:
+        config["inbounds"].pop(0)
+    with pytest.raises(service.ServiceError, match="listener proof"):
+        service._configuration(json.dumps(config).encode(), allow_reality=True)
+
+
+@pytest.mark.parametrize("canonical", [False, True])
+def test_reality_shape_cannot_authorize_custom_provisioning(host: Host, canonical: bool) -> None:
+    source = host.config(_reality(singbox_profile.generate_config()), canonical=canonical)
+    with pytest.raises(service.ServiceError, match="explicitly authorized"):
+        host.preflight(None if canonical else source)
+    assert not host.calls and not host.checks
+
+
+def test_fresh_managed_candidate_and_installed_proof_each_require_reality_context(
+    host: Host,
+) -> None:
+    data = _reality(singbox_profile.generate_config())
+    source = host.config(data)
+    authorized = service.preflight(host.runner, config=source, allow_reality=True, root=host.root)
+    host.provision(authorized)
+    assert host.path(service.CONFIG).read_bytes() == data
+    with pytest.raises(service.ServiceError, match="explicitly authorized"):
+        host.preflight()
+    with pytest.raises(service.ServiceError, match="explicitly authorized"):
+        service.verify(host.runner, root=host.root)
+    with pytest.raises(service.ServiceError, match="explicitly authorized"):
+        service.config_snapshot(host.runner, root=host.root)
+    service.verify(host.runner, allow_reality=True, root=host.root)
+
+
+def test_custom_http_tag_does_not_select_the_managed_reality_parser(host: Host) -> None:
+    data = (
+        b'{"inbounds":[{"type":"http","tag":"vless-reality",'
+        b'"listen":"127.0.0.1","listen_port":8080}]}'
+    )
+    host.provision(host.preflight(host.config(data)))
+    assert host.path(service.CONFIG).read_bytes() == data
+    service.verify(host.runner, root=host.root)
+
+
+def test_custom_http_with_reality_tls_is_not_authorized(host: Host) -> None:
+    inbound = {
+        "type": "http",
+        "listen": "0.0.0.0",
+        "listen_port": 8443,
+        "tls": {"enabled": True, "reality": {"enabled": True}},
+    }
+    with pytest.raises(service.ServiceError, match="explicitly authorized"):
+        host.preflight(host.config(json.dumps({"inbounds": [inbound]}).encode()))

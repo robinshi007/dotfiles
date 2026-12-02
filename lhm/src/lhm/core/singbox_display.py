@@ -17,6 +17,7 @@ from uuid import UUID
 from lhm.core import singbox_profile
 from lhm.core import singbox_service as service
 from lhm.core.confirm import bypass_requested
+from lhm.core.singbox_reality import RealitySettings, is_reality_key
 
 # Linux: obtain the real terminal device number even through /dev/tty.
 _TIOCGDEV = 0x80045432
@@ -68,8 +69,12 @@ def _config(root: Path) -> bytes | None:
 
 
 def _credentials(data: bytes) -> tuple[str, str] | None:
-    # extract_paths has already checked the JSON and the exact two inbounds.
-    inbounds = {inbound["type"]: inbound for inbound in json.loads(data)["inbounds"]}
+    # extract_paths has already validated the inbounds. Filter out direct REALITY VLESS.
+    inbounds = {
+        inbound["type"]: inbound
+        for inbound in json.loads(data)["inbounds"]
+        if inbound.get("transport", {}).get("type") == "ws"
+    }
     values = []
     for kind, key in (("vless", "uuid"), ("trojan", "password")):
         users = inbounds[kind].get("users")
@@ -88,16 +93,14 @@ def _credentials(data: bytes) -> tuple[str, str] | None:
     return uuid, password
 
 
-def offer_profile(
+def _offer(
+    render: Callable[[bytes], bytes | None],
     *,
-    domains: tuple[str, str],
-    paths: tuple[str, str],
     config_digest: str,
-    root: Path = Path("/"),
-    still_committed: Callable[[], bool] | None = None,
+    root: Path,
+    still_committed: Callable[[], bool] | None,
 ) -> bool:
-    """Offer a one-time reveal; caller verifies freshness and holds the lifecycle lock."""
-    if bypass_requested() or not all(_DOMAIN.fullmatch(domain) for domain in domains):
+    if bypass_requested():
         return False
     try:
         tty = os.open(
@@ -117,22 +120,12 @@ def offer_profile(
             data = _config(root)
             if data is None or hashlib.sha256(data).hexdigest() != config_digest:
                 return False
-            if singbox_profile.extract_paths(data) != paths:
+            text = render(data)
+            if text is None:
                 return False
-            credentials = _credentials(data)
-            if credentials is None or not _interactive(tty):
-                return False
-
-            vless, trojan = domains
-            uuid, password = credentials
-            vless_path, trojan_path = paths
-            text = (
-                f"\nVLESS {vless}:443\n  UUID: {uuid}\n  WS path: {vless_path}\n"
-                f"  TLS: enabled\n  SNI: {vless}\n  Host: {vless}\n  Encryption: none\n"
-                f"Trojan {trojan}:443\n  Password: {password}\n  WS path: {trojan_path}\n"
-                f"  TLS: enabled\n  SNI: {trojan}\n  Host: {trojan}\n"
-            ).encode("ascii")
             if still_committed is not None and not still_committed():
+                return False
+            if not _interactive(tty):
                 return False
             return os.write(tty, text) == len(text)
         finally:
@@ -140,3 +133,54 @@ def offer_profile(
     except OSError, ValueError, termios.error, KeyboardInterrupt:
         # This optional display cannot turn a committed install into a failure.
         return False
+
+
+def offer_profile(
+    *,
+    domains: tuple[str, str],
+    paths: tuple[str, str],
+    config_digest: str,
+    root: Path = Path("/"),
+    still_committed: Callable[[], bool] | None = None,
+    reality: RealitySettings | None = None,
+    public_key: str | None = None,
+    reality_only: bool = False,
+) -> bool:
+    """Offer a one-time reveal; caller verifies freshness and holds the lifecycle lock."""
+    if not all(_DOMAIN.fullmatch(domain) for domain in domains):
+        return False
+    if reality is None and (reality_only or public_key is not None):
+        return False
+    if reality is not None and not is_reality_key(public_key):
+        return False
+
+    def render(data: bytes) -> bytes | None:
+        if singbox_profile.extract_paths(data) != paths:
+            return None
+        text = ""
+        if not reality_only:
+            credentials = _credentials(data)
+            if credentials is None:
+                return None
+            vless, trojan = domains
+            uuid, password = credentials
+            vless_path, trojan_path = paths
+            label = " WebSocket" if reality is not None else ""
+            text = (
+                f"\nVLESS{label} {vless}:443\n  UUID: {uuid}\n  WS path: {vless_path}\n"
+                f"  TLS: enabled\n  SNI: {vless}\n  Host: {vless}\n  Encryption: none\n"
+                f"Trojan{label} {trojan}:443\n  Password: {password}\n  WS path: {trojan_path}\n"
+                f"  TLS: enabled\n  SNI: {trojan}\n  Host: {trojan}\n"
+            )
+        if reality is not None:
+            fields = singbox_profile.extract_reality(data, public_key=public_key)
+            if fields is None or fields.server_name != reality.server_name:
+                return None
+            text += (
+                f"\nVLESS REALITY {reality.endpoint}\n  UUID: {fields.uuid}\n"
+                f"  Flow: {fields.flow} (Vision)\n  Server name: {fields.server_name}\n"
+                f"  Public key: {public_key}\n  Short ID: {fields.short_id}\n"
+            )
+        return text.encode("ascii")
+
+    return _offer(render, config_digest=config_digest, root=root, still_committed=still_committed)

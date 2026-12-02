@@ -164,6 +164,10 @@ lhm check                       # idempotency audit across all 11 areas
 lhm install sing-box [--type client|service]
 lhm install sing-box --type service --config ABSOLUTE_CONFIG_PATH
 lhm install sing-box --type service --vless-domain FQDN --trojan-domain FQDN
+lhm install sing-box --type service --vless-domain FQDN --trojan-domain FQDN --with-reality \
+  --reality-endpoint HOST:8443 --reality-server-name FQDN --reality-handshake-target FQDN:443
+lhm configure sing-box --add-reality \
+  --reality-endpoint HOST:8443 --reality-server-name FQDN --reality-handshake-target FQDN:443
 lhm update sing-box [--type client|service] [--rollback]
 lhm uninstall sing-box [--type client|service]
 
@@ -250,10 +254,46 @@ local verification does not prove public reachability.
 
 An initial, committed profile install can offer to reveal the new credentials
 on the same foreground terminal with a separate `y` confirmation. JSON,
-redirected, bypassed and non-interactive runs never reveal them. Repeating the
+verbose, redirected, bypassed and non-interactive runs never reveal them. Repeating the
 install or updating keeps both hostnames, paths and credentials. Uninstall
 removes only the profile routes before stopping sing-box and keeps its config.
 Reinstall with the same two hostnames to reuse the retained profile.
+
+To also serve direct VLESS with REALITY and Vision, use `--with-reality` on
+a fresh `install sing-box --type service` with both domain flags, or add it
+to an existing managed Caddy profile with:
+
+```bash
+lhm configure sing-box --add-reality \
+  --reality-endpoint proxy.example.org:8443 \
+  --reality-server-name handshake.example.net \
+  --reality-handshake-target handshake.example.net:443
+```
+
+All three REALITY settings are required with either opt-in flag. `configure`
+preserves the installed version and existing WebSocket credentials and routes;
+it does not take a config path, replacement domains, a version, or `--rollback`.
+The client endpoint is where clients connect. The handshake destination must
+provide a public IPv4 address and trusted TLS 1.3 for the specified server name.
+sing-box listens directly on
+`0.0.0.0:8443` (IPv4 TCP only). The Caddy VLESS and Trojan WebSocket routes
+stay on HTTPS `443`. Make TCP `8443` reachable and arrange IPv4 DNS if using
+a hostname; LHM does not change firewall rules or DNS.
+
+After commit and separate terminal consent, the REALITY settings are shown
+separately from the WebSocket settings: endpoint, UUID, Vision flow, server
+name, public key and short ID. REALITY has no WebSocket path; the private key
+is never shown. Local startup checks do not establish upstream end-to-end
+protocol or handshake success.
+
+In [isolated acceptance](integration/singbox-reality/README.md#observed-results-and-remaining-systemd-acceptance),
+native REALITY clients transferred data on sing-box 1.14.5 and 1.14.6.
+The 1.14.6 run also verified Caddy route coexistence. Separate VLESS and
+Trojan WebSocket checks through Caddy using its local CA returned four
+protected echoes per version. Wrong-credential attempts made zero observed
+protected upstream connections between healthy controls; this does not
+prove server-side authentication rejection. Successful systemd install,
+REALITY append, uninstall, and public ACME remain unverified.
 
 The config directory and file are `root:singbox`, modes `0750` and `0640`.
 LHM rejects extended POSIX ACLs on checked service files and extended or
@@ -277,8 +317,8 @@ line. A listener-free service normally needs journald logging. LHM rejects
 errors observed in the invocation's journal, but never uses shared file text
 as evidence of startup success or failure.
 Supported proof covers HTTP, SOCKS, and mixed TCP inbounds, direct TCP/UDP
-inbounds using literal IPs and unprivileged ports, and the loopback WebSocket
-profile. Unsupported listener types,
+inbounds using literal IPs and unprivileged ports, and the managed loopback
+WebSocket and optional IPv4 REALITY listeners. Unsupported listener types,
 APIs, or ambiguous wildcard bindings fail closed. This is local startup
 evidence, not a proxy protocol test or proof that upstreams are reachable.
 

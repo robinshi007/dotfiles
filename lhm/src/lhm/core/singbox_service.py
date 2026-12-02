@@ -16,15 +16,17 @@ from pathlib import Path, PurePosixPath
 from time import monotonic, sleep
 from uuid import uuid4
 
-from lhm.core import app_identity, app_unit, singbox_profile
+from lhm.core import app_identity, app_unit, singbox_profile, singbox_reality_target
 from lhm.core.mutations import mutations_allowed
 from lhm.core.runner import Runner
+from lhm.core.singbox_reality import REALITY_PORT
 
 USER = "singbox"
 UNIT = "sing-box.service"
 BINARY = Path("/usr/local/libexec/lhm/sing-box/sing-box")
 UNIT_PATH = Path("/etc/systemd/system") / UNIT
 CONFIG = Path("/etc/sing-box/config.json")
+_CONFIG_STAGE = CONFIG.with_name(".lhm-reality-stage")
 LOG_DIR = Path("/var/log/sing-box")
 _ROOT_UID = 0
 _ROOT_GID = 0
@@ -63,6 +65,17 @@ class ServicePlan:
     _config_digest: str = field(repr=False)
     _identity: app_identity._Proof | None = field(repr=False)
     _log: str | None = field(repr=False)
+    _allow_reality: bool = field(default=False, repr=False)
+
+
+@dataclass(frozen=True)
+class ConfigSnapshot:
+    """Managed config bytes and file identity for a compare-before-publish replacement."""
+
+    data: bytes = field(repr=False)
+    _directory: tuple[int, int] = field(repr=False)
+    _file: tuple[int, int, int] = field(repr=False)
+    _identity: app_identity._Proof = field(repr=False)
 
 
 @dataclass(frozen=True)
@@ -181,11 +194,12 @@ def _pairs(pairs: list[tuple[str, object]]) -> dict[str, object]:
     obj: dict[str, object] = {}
     for key, value in pairs:
         # Do not let alternate key spelling bypass checks in Go's decoder.
+        folded = key.casefold()
         if (
             key in obj
-            or key.lower() in {"include", "includes"}
+            or folded in {"include", "includes"}
             or (
-                key.lower()
+                folded
                 in {
                     "log",
                     "inbounds",
@@ -198,8 +212,10 @@ def _pairs(pairs: list[tuple[str, object]]) -> dict[str, object]:
                     "network",
                     "listen",
                     "listen_port",
+                    "tls",
+                    "reality",
                 }
-                and key != key.lower()
+                and key != folded
             )
         ):
             raise ServiceError("configuration has duplicate, noncanonical or include keys")
@@ -211,7 +227,9 @@ def _invalid_number(_: str) -> None:
     raise ServiceError("configuration contains an invalid JSON number")
 
 
-def _configuration(data: bytes) -> tuple[str | None, frozenset[_Listener]]:
+def _configuration(
+    data: bytes, *, allow_reality: bool = False
+) -> tuple[str | None, frozenset[_Listener]]:
     try:
         config: object = json.loads(
             data.decode("utf-8"), object_pairs_hook=_pairs, parse_constant=_invalid_number
@@ -236,10 +254,10 @@ def _configuration(data: bytes) -> tuple[str | None, frozenset[_Listener]]:
         raise ServiceError("file logging requires a direct file under /var/log/sing-box")
     if log.get("disabled") or log.get("level", "") not in {"", "trace", "debug", "info"}:
         raise ServiceError("startup verification requires INFO and higher severity logging")
-    return output or None, _listeners(config)
+    return output or None, _listeners(config, allow_reality=allow_reality)
 
 
-def _listeners(config: dict[str, object]) -> frozenset[_Listener]:
+def _listeners(config: dict[str, object], *, allow_reality: bool) -> frozenset[_Listener]:
     experimental = config.get("experimental", {})
     inbounds = config.get("inbounds", [])
     if (
@@ -250,10 +268,26 @@ def _listeners(config: dict[str, object]) -> frozenset[_Listener]:
         or not isinstance(inbounds, list)
     ):
         raise ServiceError("configuration contains unsupported listener proof requirements")
+    reality = any(
+        isinstance(inbound, dict)
+        and isinstance(tls := inbound.get("tls"), dict)
+        and "reality" in tls
+        for inbound in inbounds
+    )
+    if reality and allow_reality is not True:
+        raise ServiceError("REALITY requires explicitly authorized managed provisioning")
     try:
-        proxy_paths = singbox_profile._proxy_paths(inbounds)
+        if reality:
+            _, _, native = singbox_profile._parse_inbounds(inbounds)
+            if native is None or not singbox_reality_target.is_public(
+                ipaddress.IPv4Address(native.handshake_ip)
+            ):
+                raise ValueError
+            proxy_paths = {"vless", "trojan"}
+        else:
+            proxy_paths = singbox_profile._proxy_paths(inbounds).keys()
     except ValueError:
-        raise ServiceError("listener proof requires canonical loopback WebSocket paths") from None
+        raise ServiceError("listener proof requires canonical WebSocket/REALITY inbounds") from None
     listeners: set[_Listener] = set()
     for inbound in inbounds:
         if not isinstance(inbound, dict):
@@ -311,8 +345,17 @@ def _config_dir(root: Path) -> Iterator[int | None]:
 
 def check_config_destination(*, root: Path) -> None:
     """Check the canonical destination before generating or staging credentials."""
-    with _config_dir(root):
-        pass
+    with _config_dir(root) as parent:
+        _require_no_config_stage(parent)
+
+
+def _require_no_config_stage(parent: int | None) -> None:
+    if parent is not None:
+        try:
+            os.stat(_CONFIG_STAGE.name, dir_fd=parent, follow_symlinks=False)
+        except FileNotFoundError:
+            return
+        raise ServiceError("sing-box configuration staging path is occupied")
 
 
 def _read_config(root: Path, source: Path, *, root_only: bool = False) -> bytes | None:
@@ -320,6 +363,8 @@ def _read_config(root: Path, source: Path, *, root_only: bool = False) -> bytes 
         raise ServiceError("configuration source must be a normalized absolute file path")
     directory = _config_dir(root) if source == CONFIG else _dir(root, source.parent)
     with directory as parent, _file(parent, source.name) as opened:
+        if source == CONFIG:
+            _require_no_config_stage(parent)
         if opened is None or parent is None:
             return None
         if source == CONFIG:
@@ -369,7 +414,9 @@ def _render(log: str | None) -> bytes:
 
 
 @contextmanager
-def _identity_host(root: Path, *, apply: bool = False) -> Iterator[tuple[int, int | None]]:
+def _identity_host(
+    root: Path, *, apply: bool = False, exclusive: bool = False
+) -> Iterator[tuple[int, int | None]]:
     with (
         _dir(root, Path("/etc")) as etc,
         _dir(root, Path("/etc/lhm/app-identities"), create=apply) as receipts,
@@ -377,7 +424,7 @@ def _identity_host(root: Path, *, apply: bool = False) -> Iterator[tuple[int, in
         if etc is None:
             raise ServiceError("service identity requires a trusted /etc")
         if receipts is not None:
-            lock = fcntl.LOCK_EX if apply else fcntl.LOCK_SH
+            lock = fcntl.LOCK_EX if apply or exclusive else fcntl.LOCK_SH
             fcntl.flock(receipts, lock | fcntl.LOCK_NB)
         yield etc, receipts
 
@@ -607,7 +654,12 @@ def _log_file(
 
 
 def _inspect(
-    runner: Runner, root: Path, source: Path | None, proof: app_identity._Proof | None
+    runner: Runner,
+    root: Path,
+    source: Path | None,
+    proof: app_identity._Proof | None,
+    *,
+    allow_reality: bool = False,
 ) -> tuple[ServicePlan, bytes]:
     owned_identity = proof is not None and proof.stage == "account"
     installed = _read_config(root, CONFIG, root_only=not owned_identity)
@@ -620,7 +672,7 @@ def _inspect(
         raise ServiceError("supply --config or install a root-trusted canonical configuration")
     if installed is not None and data != installed:
         raise ServiceError("refusing to overwrite the existing canonical configuration")
-    log, _ = _configuration(data)
+    log, _ = _configuration(data, allow_reality=allow_reality)
     log_ready = _log_file(root, log, proof)
     present = _unit(runner, root, log, owned_identity=owned_identity)
     if present and proof is not None:
@@ -642,6 +694,7 @@ def _inspect(
         hashlib.sha256(data).hexdigest(),
         proof,
         log,
+        allow_reality,
     ), data
 
 
@@ -686,12 +739,18 @@ def _source(config: str | Path | None) -> Path | None:
 
 
 def preflight(
-    runner: Runner, *, config: str | Path | None = None, root: Path = Path("/")
+    runner: Runner,
+    *,
+    config: str | Path | None = None,
+    allow_reality: bool = False,
+    root: Path = Path("/"),
 ) -> ServicePlan:
     """Read-only plan. A new deployment's binary need not have been installed yet."""
     try:
         with _identity_host(root) as (etc, receipts):
-            plan, _ = _inspect(runner, root, _source(config), _identity(etc, receipts))
+            plan, _ = _inspect(
+                runner, root, _source(config), _identity(etc, receipts), allow_reality=allow_reality
+            )
             return plan
     except app_identity.IdentityError, app_unit.AppUnitError, OSError, UnicodeError:
         raise ServiceError("could not verify service account, files or unit") from None
@@ -758,7 +817,7 @@ def _filesystem_type(fd: int) -> int:
     return result[0] & 0xFFFFFFFF
 
 
-def _publish_config(parent: int, data: bytes, gid: int) -> None:
+def _publish_config(parent: int, data: bytes, gid: int) -> tuple[int, int]:
     if not hasattr(os, "O_TMPFILE"):
         raise ServiceError("safe anonymous configuration publication is unavailable")
     proc = os.open("/proc/self/fd", os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
@@ -794,6 +853,7 @@ def _publish_config(parent: int, data: bytes, gid: int) -> None:
             # With dir fds, os.link uses linkat; follow only the verified procfd source.
             os.link(ref, CONFIG.name, src_dir_fd=proc, dst_dir_fd=parent, follow_symlinks=True)
             os.fsync(parent)
+            return info.st_dev, info.st_ino
         finally:
             os.close(fd)
     finally:
@@ -823,6 +883,176 @@ def _canonical(root: Path, proof: app_identity._Proof, data: bytes, *, apply: bo
             os.fchmod(fd, 0o640)
             os.fchown(fd, _ROOT_UID, proof.gid)
             os.fsync(fd)
+
+
+def _config_at(parent: int | None, proof: app_identity._Proof) -> ConfigSnapshot:
+    with _file(parent, CONFIG.name) as opened:
+        if parent is None or opened is None:
+            raise ServiceError("managed configuration is missing")
+        directory = os.fstat(parent)
+        if (directory.st_gid, stat.S_IMODE(directory.st_mode)) != (proof.gid, 0o750):
+            raise ServiceError("managed config directory must be root:singbox 0750")
+        fd, info = opened
+        _require_persistent_config(fd)
+        if (info.st_gid, stat.S_IMODE(info.st_mode)) != (proof.gid, 0o640):
+            raise ServiceError("managed configuration must be root:singbox 0640")
+        return ConfigSnapshot(
+            _read(parent, CONFIG.name, fd, info, _MAX_CONFIG),
+            (directory.st_dev, directory.st_ino),
+            (info.st_dev, info.st_ino, info.st_ctime_ns),
+            proof,
+        )
+
+
+def _installed_config(
+    runner: Runner,
+    root: Path,
+    proof: app_identity._Proof | None,
+    *,
+    allow_reality: bool,
+) -> ConfigSnapshot:
+    if proof is None or proof.stage != "account":
+        raise ServiceError("missing managed sing-box service identity")
+    with _config_dir(root) as parent:
+        _require_no_config_stage(parent)
+        snapshot = _config_at(parent, proof)
+    log, _ = _configuration(snapshot.data, allow_reality=allow_reality)
+    if not _unit(runner, root, log, owned_identity=True) or not _log_file(root, log, proof):
+        raise ServiceError("sing-box service provisioning is incomplete")
+    with _config_dir(root) as parent:
+        _require_no_config_stage(parent)
+        if _config_at(parent, proof) != snapshot:
+            raise ServiceError("canonical configuration changed during inspection")
+    return snapshot
+
+
+def config_snapshot(
+    runner: Runner, *, allow_reality: bool = False, root: Path = Path("/")
+) -> ConfigSnapshot:
+    """Read a managed config and its CAS precondition; do not start validation or write."""
+    try:
+        with _identity_host(root) as (etc, receipts):
+            return _installed_config(
+                runner, root, _identity(etc, receipts), allow_reality=allow_reality
+            )
+    except app_identity.IdentityError, app_unit.AppUnitError, OSError, UnicodeError:
+        raise ServiceError("could not verify managed sing-box configuration") from None
+
+
+@contextmanager
+def _config_stage(
+    parent: int, proof: app_identity._Proof, data: bytes
+) -> Iterator[tuple[int, tuple[int, int]]]:
+    # Only this fixed, tracked name can contain staged credentials. Never adopt
+    # an existing stage (for example, after an interrupted root transaction).
+    try:
+        os.mkdir(_CONFIG_STAGE.name, 0o700, dir_fd=parent)
+    except FileExistsError:
+        raise ServiceError("sing-box configuration staging path is occupied") from None
+    with app_unit._fd(_CONFIG_STAGE.name, app_identity._DIR, parent=parent) as stage:
+        info = os.fstat(stage)
+        if (info.st_uid, info.st_gid, stat.S_IMODE(info.st_mode)) != (
+            _ROOT_UID,
+            _ROOT_GID,
+            0o700,
+        ) or info.st_dev != os.fstat(parent).st_dev:
+            raise ServiceError("cannot verify protected sing-box configuration stage")
+        _no_acl(stage, directory=True)
+        _require_persistent_config(stage)
+        linked: tuple[int, int] | None = None
+        try:
+            os.fchown(stage, _ROOT_UID, proof.gid)
+            os.fchmod(stage, 0o750)
+            os.fsync(stage)
+            os.fsync(parent)
+            linked = _publish_config(stage, data, proof.gid)
+            yield stage, linked
+        finally:
+            if not os.path.samestat(
+                info, os.stat(_CONFIG_STAGE.name, dir_fd=parent, follow_symlinks=False)
+            ):
+                raise ServiceError("sing-box configuration staging directory changed")
+            with _file(stage, CONFIG.name) as opened:
+                if opened is not None:
+                    if linked != (opened[1].st_dev, opened[1].st_ino):
+                        raise ServiceError("sing-box staged configuration changed")
+                    os.unlink(CONFIG.name, dir_fd=stage)
+                    os.fsync(stage)
+            os.rmdir(_CONFIG_STAGE.name, dir_fd=parent)
+            os.fsync(parent)
+
+
+def replace_config(
+    runner: Runner,
+    expected: ConfigSnapshot,
+    data: bytes,
+    *,
+    confirmed: bool,
+    allow_reality: bool = False,
+    binary: Path = BINARY,
+    root: Path = Path("/"),
+) -> ConfigSnapshot:
+    """Check a fixed staging path in the service sandbox, then atomically publish it."""
+    if (
+        confirmed is not True
+        or runner.dry_run
+        or not mutations_allowed()
+        or os.geteuid() != _ROOT_UID
+    ):
+        raise ServiceError("configuration replacement requires a confirmed root, non-dry-run apply")
+    if len(data) > _MAX_CONFIG:
+        raise ServiceError("replacement configuration is oversized")
+    log, _ = _configuration(data, allow_reality=allow_reality)
+    if log != _configuration(expected.data, allow_reality=allow_reality)[0]:
+        raise ServiceError("refusing to change the service logging sandbox")
+    published = False
+    try:
+        with _identity_host(root, exclusive=True) as (etc, receipts):
+            proof = _identity(etc, receipts)
+            if (
+                proof is None
+                or _installed_config(runner, root, proof, allow_reality=allow_reality) != expected
+            ):
+                raise ServiceError("canonical configuration changed after preflight")
+            _check_executable(root, binary)
+            with _config_dir(root) as parent:
+                if parent is None or _config_at(parent, proof) != expected:
+                    raise ServiceError("canonical configuration changed after preflight")
+                with _config_stage(parent, proof, data) as (stage, linked):
+                    candidate = _config_at(stage, proof)
+                    if candidate.data != data or candidate._file[:2] != linked:
+                        raise ServiceError(
+                            "staged configuration differs from the intended candidate"
+                        )
+                    _check_config(
+                        runner, root, proof, log, binary=binary, config=_CONFIG_STAGE / CONFIG.name
+                    )
+                    # Linux cannot rename conditionally on an inode. Hold the
+                    # cooperating-writer lock, then compare just before rename.
+                    with (
+                        _config_dir(root) as current,
+                        _dir(root, _CONFIG_STAGE) as staged,
+                    ):
+                        if _config_at(staged, proof) != candidate:
+                            raise ServiceError("sing-box staged configuration changed during check")
+                        if _config_at(current, proof) != expected:
+                            raise ServiceError("canonical configuration changed during check")
+                        os.replace(CONFIG.name, CONFIG.name, src_dir_fd=stage, dst_dir_fd=parent)
+                        published = True
+                        os.fsync(parent)
+                        os.fsync(stage)
+                        result = _config_at(parent, proof)
+                        if result.data != data or result._file[:2] != linked:
+                            raise ServiceError("published configuration could not be verified")
+                return result
+    except (ValueError, OSError) as error:
+        if published:
+            raise ServiceError(
+                "configuration was replaced but publication could not be verified"
+            ) from None
+        if isinstance(error, ServiceError):
+            raise
+        raise ServiceError("could not safely replace sing-box configuration") from None
 
 
 def _check_executable(root: Path, binary: Path) -> os.stat_result:
@@ -876,6 +1106,7 @@ def _check_config(
     log: str | None,
     *,
     binary: Path = BINARY,
+    config: Path = CONFIG,
 ) -> None:
     candidate = _check_executable(root, binary)
     # StartTransientUnit uses job mode "fail"; an occupied name is never
@@ -929,7 +1160,7 @@ def _check_config(
                 str(binary),
                 "check",
                 "--config",
-                str(CONFIG),
+                str(config),
             ),
             timeout=22,
             check=False,
@@ -960,7 +1191,10 @@ def provision(
         or os.geteuid() != _ROOT_UID
     ):
         raise ServiceError("service provisioning requires a confirmed root, non-dry-run apply")
-    if preflight(runner, config=plan.config_source, root=root) != plan:
+    if (
+        preflight(runner, config=plan.config_source, allow_reality=plan._allow_reality, root=root)
+        != plan
+    ):
         raise ServiceError("service inputs changed after preflight")
     try:
         # Do not provision anything against a missing or untrusted executable.
@@ -969,7 +1203,9 @@ def provision(
             if receipts is None:
                 raise ServiceError("missing service identity receipt directory")
             proof = _identity(etc, receipts)
-            current, data = _inspect(runner, root, plan.config_source, proof)
+            current, data = _inspect(
+                runner, root, plan.config_source, proof, allow_reality=plan._allow_reality
+            )
             if current != plan:
                 raise ServiceError("service inputs changed after preflight")
             proof = _provision_identity(runner, etc, receipts, proof)
@@ -995,14 +1231,20 @@ def provision(
         raise ServiceError("could not safely provision sing-box service") from None
 
 
-def verify(runner: Runner, *, binary: Path = BINARY, root: Path = Path("/")) -> None:
+def verify(
+    runner: Runner,
+    *,
+    binary: Path = BINARY,
+    allow_reality: bool = False,
+    root: Path = Path("/"),
+) -> None:
     """Verify installed inputs using a bounded transient service, not the managed unit."""
     if runner.dry_run or not mutations_allowed():
         raise ServiceError("native configuration verification is unavailable in dry-run")
     try:
         with _identity_host(root) as (etc, receipts):
             proof = _identity(etc, receipts)
-            plan, data = _inspect(runner, root, None, proof)
+            plan, data = _inspect(runner, root, None, proof, allow_reality=allow_reality)
             if proof is None or proof.stage != "account" or plan.create_unit:
                 raise ServiceError("sing-box service provisioning is incomplete")
             _check_config(runner, root, proof, plan._log, binary=binary)
@@ -1011,9 +1253,11 @@ def verify(runner: Runner, *, binary: Path = BINARY, root: Path = Path("/")) -> 
         raise ServiceError("could not verify installed sing-box service") from None
 
 
-def verify_candidate(runner: Runner, binary: Path, *, root: Path = Path("/")) -> None:
+def verify_candidate(
+    runner: Runner, binary: Path, *, allow_reality: bool = False, root: Path = Path("/")
+) -> None:
     """Verify an update candidate in place without switching the installed binary."""
-    verify(runner, binary=binary, root=root)
+    verify(runner, binary=binary, allow_reality=allow_reality, root=root)
 
 
 def verify_uninstall(runner: Runner, *, root: Path = Path("/")) -> None:
@@ -1040,7 +1284,9 @@ def verify_uninstall(runner: Runner, *, root: Path = Path("/")) -> None:
         raise ServiceError("could not verify sing-box service for uninstall") from None
 
 
-def readiness_checkpoint(runner: Runner, *, root: Path = Path("/")) -> StartupCheckpoint | None:
+def readiness_checkpoint(
+    runner: Runner, *, allow_reality: bool = False, root: Path = Path("/")
+) -> StartupCheckpoint | None:
     """Capture the file-log inode and size before start/restart to detect rotation."""
     if runner.dry_run or not mutations_allowed():
         raise ServiceError("startup verification is unavailable in dry-run")
@@ -1051,7 +1297,7 @@ def readiness_checkpoint(runner: Runner, *, root: Path = Path("/")) -> StartupCh
             if proof is None or data is None:
                 raise ServiceError("sing-box startup inputs are missing")
             _canonical(root, proof, data)
-            log, _ = _configuration(data)
+            log, _ = _configuration(data, allow_reality=allow_reality)
             if log is None:
                 return None
             if not _log_file(root, log, proof):
@@ -1063,6 +1309,44 @@ def readiness_checkpoint(runner: Runner, *, root: Path = Path("/")) -> StartupCh
                 return StartupCheckpoint((info.st_dev, info.st_ino), info.st_size)
     except app_identity.IdentityError, OSError, UnicodeError:
         raise ServiceError("could not capture sing-box startup log evidence") from None
+
+
+def _socket_rows(proc: int, table: str) -> Iterator[tuple[bytes, bytes, bytes]]:
+    rows = app_unit._proc_file(proc, f"net/{table}", limit=1024 * 1024).splitlines()
+    header = rows[0].split()
+    if (
+        len(header) < 4
+        or header[:2] != [b"sl", b"local_address"]
+        or header[2] not in {b"rem_address", b"remote_address"}
+        or header[3] != b"st"
+    ):
+        raise ServiceError("unverifiable kernel socket table header")
+    width = 32 if table.endswith("6") else 8
+    endpoint_pattern = re.compile(rb"[0-9A-F]{%d}:[0-9A-F]{4}" % width)
+    for row in rows[1:]:
+        fields = row.split()
+        if (
+            len(fields) < 10
+            or endpoint_pattern.fullmatch(fields[1]) is None
+            or re.fullmatch(rb"[0-9A-F]{2}", fields[3]) is None
+            or re.fullmatch(rb"[0-9]{1,20}", fields[9]) is None
+        ):
+            raise ServiceError("unverifiable kernel socket table row")
+        yield fields[1], fields[3], fields[9]
+
+
+def check_reality_port(*, root: Path = Path("/")) -> None:
+    """Fail on a TCP/8443 socket in the host namespace, without binding anything."""
+    port = f":{REALITY_PORT:04X}".encode("ascii")
+    try:
+        with app_unit._fd(root / "proc", app_identity._DIR) as proc:
+            if root == Path("/") and _filesystem_type(proc) != _PROC_SUPER_MAGIC:
+                raise ServiceError("cannot verify host procfs for the REALITY port")
+            for table in ("tcp", "tcp6"):
+                if any(endpoint.endswith(port) for endpoint, _, _ in _socket_rows(proc, table)):
+                    raise ServiceError("TCP port 8443 already has a socket")
+    except app_unit.AppUnitError, OSError:
+        raise ServiceError("cannot verify TCP port 8443 availability") from None
 
 
 def _listener_evidence(proc: int, required: frozenset[_Listener]) -> bool:
@@ -1084,14 +1368,11 @@ def _listener_evidence(proc: int, required: frozenset[_Listener]) -> bool:
     ready = True
     for table in {listener.table for listener in required}:
         state = b"0A" if table.startswith("tcp") else b"07"
-        rows = app_unit._proc_file(proc, f"net/{table}", limit=1024 * 1024).splitlines()
-        observed = set()
-        for row in rows[1:]:
-            fields = row.split()
-            if len(fields) < 10:
-                raise ServiceError("unverifiable kernel listener table")
-            if fields[3] == state and fields[9] in sockets:
-                observed.add(fields[1])
+        observed = {
+            endpoint
+            for endpoint, socket_state, inode in _socket_rows(proc, table)
+            if socket_state == state and inode in sockets
+        }
         ready &= all(item.endpoint in observed for item in required if item.table == table)
     return ready
 
@@ -1234,6 +1515,7 @@ def verify_ready(
     invocation_id: str | None = None,
     previous_invocation: str | None = None,
     checkpoint: StartupCheckpoint | None = None,
+    allow_reality: bool = False,
     root: Path = Path("/"),
 ) -> str:
     """Verify one stable invocation using kernel listeners and scoped journal evidence."""
@@ -1242,10 +1524,10 @@ def verify_ready(
     try:
         with _identity_host(root) as (etc, receipts):
             proof = _identity(etc, receipts)
-            plan, data = _inspect(runner, root, None, proof)
+            plan, data = _inspect(runner, root, None, proof, allow_reality=allow_reality)
             if proof is None or plan.create_unit:
                 raise ServiceError("sing-box startup inputs are unavailable")
-            log, listeners = _configuration(data)
+            log, listeners = _configuration(data, allow_reality=allow_reality)
             _check_log_checkpoint(root, proof, log, checkpoint)
             deadline = monotonic() + _READY_TIMEOUT
             # Shared file text is not attributable to this invocation.
