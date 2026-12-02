@@ -348,9 +348,42 @@ def test_retrofit_rejection_preserves_previous_config(
     assert host.active and host.enabled and profile_caddy.routes == routes
     assert all(host.path(path).read_bytes() == value for path, value in old.items())
     assert not host.path(PENDING).exists() and not host.path(BACKUP).exists()
+    if phase in {"known-startup", "late-port"}:
+        assert reality_host.candidates == [True, False]
+        assert not host.path(str(singbox_service._CONFIG_STAGE)).exists()
+    if phase == "late-port":
+        assert "previous config restored" in detail
     assert host.events.count("try-restart") == (2 if phase == "known-startup" else 0)
     if phase == "foreign-port":
         assert not reality_host.keys and reality_host.target_calls == 0
+
+
+def test_late_port_recovery_refuses_canonical_config_drift(
+    host: Host,
+    reality_host: RealityHost,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    host.run("install", *DOMAIN_ARGS)
+    old = host.path(CONFIG).read_bytes()
+    reality_host.foreign_port_at = 3
+    port_check = singbox_service.check_reality_port
+    edits: list[bytes] = []
+
+    def edit_on_occupied_port(*, root: Path) -> None:
+        try:
+            port_check(root=root)
+        except singbox_service.ServiceError:
+            edit = host.path(CONFIG).read_bytes() + b"\n"
+            host.path(CONFIG).write_bytes(edit)
+            edits.append(edit)
+            raise
+
+    monkeypatch.setattr(singbox_service, "check_reality_port", edit_on_occupied_port)
+    detail = host.run("configure", *ADD, status="FAIL")
+    assert "config does not match the sing-box profile digest" in detail and "unresolved" in detail
+    assert edits == [host.path(CONFIG).read_bytes()]
+    assert host.path(PENDING).is_file() and host.path(BACKUP).read_bytes() == old
+    assert reality_host.candidates == [True] and not host.restarts
 
 
 @pytest.mark.parametrize("published", [False, True], ids=["pre-link", "post-link"])

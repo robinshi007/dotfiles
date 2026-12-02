@@ -412,12 +412,21 @@ def host(
 
     # Only emulate ownership for inodes chowned under the fake root.
     owners: dict[tuple[int, int], tuple[int, int]] = {}
+    owner_pins: list[int] = []
     real_stat, real_fstat = os.stat, os.fstat
 
     def fchown(fd: int, owner: int, group: int) -> None:
-        assert Path(os.readlink(f"/proc/self/fd/{fd}")).is_relative_to(tmp_path)
+        ref = f"/proc/self/fd/{fd}"
+        assert Path(os.readlink(ref)).is_relative_to(tmp_path)
         info = real_fstat(fd)
-        owners[info.st_dev, info.st_ino] = (owner, group)
+        key = info.st_dev, info.st_ino
+        if key not in owners:
+            if (owner, group) == (info.st_uid, info.st_gid):
+                return
+            # Keep the inode alive while its synthetic ownership is recorded.
+            # ext4 can reuse an unlinked stage's inode for the rollback stage.
+            owner_pins.append(os.open(ref, os.O_PATH | os.O_CLOEXEC))
+        owners[key] = owner, group
 
     def owned(info: os.stat_result) -> os.stat_result:
         owner = owners.get((info.st_dev, info.st_ino))
@@ -483,6 +492,8 @@ def host(
         yield host
     finally:
         os.umask(mask)
+        for fd in owner_pins:
+            os.close(fd)
 
 
 @pytest.mark.parametrize("action", ["install", "update", "uninstall"])
