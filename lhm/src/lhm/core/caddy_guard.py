@@ -108,7 +108,7 @@ def permits(digest: str, admin: str, log: Path) -> bool:
             and runtime_digest(admin, before[0]) == digest
             and service() == before
         )
-    except OSError, ValueError, KeyError, subprocess.SubprocessError:
+    except (OSError, ValueError, KeyError, subprocess.SubprocessError):
         return False
 
 

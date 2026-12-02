@@ -130,7 +130,7 @@ def _offer(
             return os.write(tty, text) == len(text)
         finally:
             os.close(tty)
-    except OSError, ValueError, termios.error, KeyboardInterrupt:
+    except (OSError, ValueError, termios.error, KeyboardInterrupt):
         # This optional display cannot turn a committed install into a failure.
         return False
 

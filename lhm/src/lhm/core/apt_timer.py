@@ -75,7 +75,7 @@ def _verify_helper(runner: Runner, *, windowed: bool = False) -> None:
     _trusted_path(runtime)
     verify_runtime_tree(runtime)
     _trusted_path(runtime / "entry.py", file=True)
-    _trusted_path(runtime / "python/bin/python3.15", executable=True)
+    _trusted_path(runtime / "python/bin/python3.13", executable=True)
     expected = runtime_identity()
     if runtime_identity(runtime) != expected:
         raise DistroError("APT worker release fingerprint differs; reinstall the dedicated helper")
@@ -145,7 +145,7 @@ def configure_timer(runner: Runner) -> bool:
                 written.append(path)
         runner.run(["systemctl", "daemon-reload"])
         verify_timer(runner)
-    except CommandError, DistroError, OSError:
+    except (CommandError, DistroError, OSError):
         for path in written:
             remove_file(path)
         if written:

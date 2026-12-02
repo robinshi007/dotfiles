@@ -5,6 +5,8 @@ deliberately skips it. Caddy, app-service, and swap are resolved only when
 requested explicitly.
 """
 
+from __future__ import annotations
+
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Protocol
 

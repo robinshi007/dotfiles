@@ -1,5 +1,7 @@
 """Fresh enrollment against real temporary artifacts and offline host doubles."""
 
+from __future__ import annotations
+
 import errno
 import fcntl
 import json

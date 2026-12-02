@@ -3,7 +3,7 @@
 Run from the console of a fresh Linux VM that will be destroyed after the test.
 Use a VM with no public network, host mounts or sockets, or production services
 or credentials. This is not a Docker scenario. Do not enable user namespaces
-on a host or relax the guest's guards to run it. The runner needs Python 3.15,
+on a host or relax the guest's guards to run it. The runner needs Python 3.13,
 `systemd-detect-virt`, util-linux `unshare` with unprivileged user/network
 namespaces permitted, `ip`, and a writable guest `/dev/shm`. It installs
 nothing, does not invoke LHM apply, and starts only its own foreground
@@ -20,7 +20,7 @@ current-boot sentinel from the **guest root console** (never in a base image):
 Run the scenario from the repo root as a **non-root guest user**, without sudo:
 
 ```sh
-python3.15 -I lhm/integration/waf_acceptance.py --disposable-guest /absolute/path/to/waf-assets
+python3.13 -I lhm/integration/waf_acceptance.py --disposable-guest /absolute/path/to/waf-assets
 ```
 
 ### Strict trial (separate opt-in)
@@ -39,7 +39,7 @@ guest** `sha256.json`, not the reference digest and not a digest computed
 from untrusted inputs:
 
 ```sh
-python3.15 -I lhm/integration/waf_acceptance.py \
+python3.13 -I lhm/integration/waf_acceptance.py \
   --disposable-guest --strict-trial /absolute/path/to/strict-assets REVIEWED_MANIFEST_SHA256
 ```
 

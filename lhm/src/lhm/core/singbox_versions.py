@@ -184,7 +184,7 @@ def read(fd: int | None, mode: str) -> History | None:
             raise VersionError("invalid sing-box version history header")
         try:
             data: object = json.loads(header.decode("ascii"), object_pairs_hook=_pairs)
-        except ValueError, RecursionError:
+        except (ValueError, RecursionError):
             raise VersionError("invalid sing-box version history JSON") from None
         if (
             not isinstance(data, dict)

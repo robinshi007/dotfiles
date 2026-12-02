@@ -24,9 +24,9 @@ scenario was skipped (environment limitation, see below). Each scenario runs in
 a **fresh** container, so state never leaks between them.
 
 Requirements in the VM: Docker and root or `sudo`. The image build downloads
-a managed CPython 3.15.x via `uv` (~40 MB) and takes a few minutes on a cold
-cache. Like `.python-version` in the checkout, `--python 3.15` selects the
-minor, not a patch; the package requires `==3.15.*`.
+a managed CPython 3.13.x via `uv` (~40 MB) and takes a few minutes on a cold
+cache. Like `.python-version` in the checkout, `--python 3.13` selects the
+minor, not a patch; the package requires `==3.13.*`.
 
 ## Image
 
@@ -40,7 +40,7 @@ minor, not a patch; the package requires `==3.15.*`.
   `nftables` is explicit because it is only a *Recommends* of fail2ban while
   the shipped `jail.d/99-lhm.local` uses `banaction = nftables-multiport`.
   The image also installs sudo for the real SSH confirmation scenarios.
-* `uv sync --frozen --managed-python --python 3.15 --no-dev` installs lhm into
+* `uv sync --frozen --managed-python --python 3.13 --no-dev` installs lhm into
   `/opt/lhm-venv`, with `/usr/local/bin/lhm` symlinked to it. `--frozen` uses
   the copied `uv.lock` without checking whether it is up to date; it does not
   make the build offline. The project is copied at build time, so rebuild
@@ -49,7 +49,7 @@ minor, not a patch; the package requires `==3.15.*`.
   library) to `/opt/lhm-ssh-rollback/python`, and the same lhm source to
   `/opt/lhm-ssh-rollback/src/lhm`. Both trees are root-owned, symlink-free, and
   not writable by group or others. The build probes the isolated watchdog
-  launcher at `python/bin/python3.15` under that root. Live SSH apply
+  launcher at `python/bin/python3.13` under that root. Live SSH apply
   uses `/usr/bin/busctl` and the system D-Bus socket at `/run/dbus/system_bus_socket`
   to verify the systemd timer deadline.
 

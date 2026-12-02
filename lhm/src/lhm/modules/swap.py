@@ -1,5 +1,7 @@
 """Opt-in provisioning of a supplemental local swap file."""
 
+from __future__ import annotations
+
 import os
 import re
 import stat
@@ -510,7 +512,7 @@ def _discard_unactivated(runner: Runner, root: int, etc: int, fd: int, state: _S
         _same_file(root, fd)
         os.unlink(_SWAP.name, dir_fd=root)
         os.fsync(root)
-    except OSError, ValueError, TimeoutExpired:
+    except (OSError, ValueError, TimeoutExpired):
         return False
     return True
 

@@ -58,7 +58,7 @@ def _read_proc(path: Path, limit: int) -> str:
         finally:
             os.close(fd)
         return data.decode("utf-8") if len(data) <= limit else ""
-    except OSError, UnicodeError:
+    except (OSError, UnicodeError):
         return ""
 
 

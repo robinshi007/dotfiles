@@ -40,11 +40,11 @@ _TIMEOUT = 10
 _OUTCOME_GRACE = 30
 _OUTCOME_POLL = 1
 _PYTHON_ROOT = Path("/opt/lhm-ssh-rollback/python")
-_PYTHON = _PYTHON_ROOT / "bin/python3.15"
+_PYTHON = _PYTHON_ROOT / "bin/python3.13"
 _PACKAGE = Path("/opt/lhm-ssh-rollback/src")
 _SERVICE_PATH = "PATH=/usr/sbin:/usr/bin:/sbin:/bin"
 _INSTALL = (
-    "install a standalone CPython 3.15 at /opt/lhm-ssh-rollback/python and this lhm release's "
+    "install a standalone CPython 3.13 at /opt/lhm-ssh-rollback/python and this lhm release's "
     "src/lhm Python sources at /opt/lhm-ssh-rollback/src/lhm without bytecode; use root-owned, "
     "non-writable-by-others, symlink-free trees and keep this build available while rollback "
     "is pending"
@@ -53,9 +53,11 @@ _BOOTSTRAP = """\
 import sys
 src, op, txid = sys.argv[1:]
 prefix = sys.executable.rsplit('/', 2)[0]
-if (sys.version_info[:2] != (3, 15) or sys.prefix != prefix
-        or sys.exec_prefix != prefix or sys.base_prefix != prefix
-        or not all(p.startswith(prefix + '/') for p in sys.path)):
+if (
+    sys.implementation.name != 'cpython' or sys.version_info[:2] != (3, 13)
+    or (sys.prefix, sys.base_prefix, sys.exec_prefix, sys.base_exec_prefix) != (prefix,) * 4
+    or not all(p.startswith(prefix + '/') for p in sys.path)
+):
     raise SystemExit('invalid SSH rollback interpreter prefix')
 sys.path.append(src)
 from lhm.modules.ssh_watchdog import main
@@ -753,7 +755,7 @@ def _commit_receipt(fd: int, pending: Pending, ticket: WaitTicket, handle: Binar
         os.unlink(_STATE, dir_fd=fd)
         os.fsync(fd)
         _require_state_dir(fd)
-    except OSError, WatchdogError, KeyboardInterrupt:
+    except (OSError, WatchdogError, KeyboardInterrupt):
         # On failure to sync removal, restore the recoverable marker while still locked.
         try:
             _require_state_dir(fd)

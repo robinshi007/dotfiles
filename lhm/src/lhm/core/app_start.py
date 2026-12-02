@@ -61,7 +61,7 @@ def _library() -> c.CDLL:
             function.restype = result_type
             function.argtypes = args
         return lib
-    except OSError, AttributeError:
+    except (OSError, AttributeError):
         raise StartError("systemd job observation transport is unavailable") from None
 
 
@@ -256,7 +256,7 @@ class _Bus:
             ):
                 raise StartError("ambiguous systemd job history")
             self.events.append(_Event(path, status))
-        except StartError, ValueError:
+        except (StartError, ValueError):
             self.invalid = True
         return 1
 
@@ -354,7 +354,7 @@ class Start:
         if self._referenced:
             try:
                 self._bus.manager(b"UnrefUnit", b"", b"s", self._bus.unit)
-            except StartError, KeyboardInterrupt:
+            except (StartError, KeyboardInterrupt):
                 pass  # Closing this same connection also releases the reference.
             finally:
                 self._referenced = False

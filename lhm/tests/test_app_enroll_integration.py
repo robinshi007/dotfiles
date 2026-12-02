@@ -5,6 +5,8 @@ a proc/mount view and HTTP bytes. Planning, prestart, identity/probe
 verification and receipts are real.
 """
 
+from __future__ import annotations
+
 import ctypes as c
 import errno
 import fcntl

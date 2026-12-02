@@ -148,7 +148,7 @@ def admin_effective_config(
     spec, scope = admin_connection_spec(account, port, ssh_connection)
     try:
         result = runner.run(["sshd", "-T", "-C", spec], check=False, preserve_newlines=True)
-    except OSError, ValueError:
+    except (OSError, ValueError):
         raise AdminSshConfigError(
             "effective administrator SSH config probe could not execute"
         ) from None

@@ -11,7 +11,7 @@ LAUNCHER = (
     "#!/bin/sh\nset -eu\numask 022\ncd /\n"
     'runtime="{runtime}"\n'
     "exec /usr/bin/env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin LC_ALL=C HOME=/root \\\n"
-    '    "$runtime/python/bin/python3.15" -I -S -B "$runtime/entry.py" "$@"\n'
+    '    "$runtime/python/bin/python3.13" -I -S -B "$runtime/entry.py" "$@"\n'
 )
 ENTRYPOINT = """\
 import sys
@@ -20,7 +20,7 @@ from pathlib import Path
 root = Path(__file__).parent
 prefix = str(root / "python")
 if (
-    sys.implementation.name != "cpython" or sys.version_info[:2] != (3, 15)
+    sys.implementation.name != "cpython" or sys.version_info[:2] != (3, 13)
     or (sys.prefix, sys.base_prefix, sys.exec_prefix, sys.base_exec_prefix) != (prefix,) * 4
     or not all(path.startswith(prefix + "/") for path in sys.path)
 ):

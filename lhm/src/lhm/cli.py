@@ -582,6 +582,8 @@ def _query_fail2ban(runner: Runner) -> QueryTable:
     caddy_mode = state["caddy_mode"]
     caddy_jail = state["caddy_jail"]
     caddy_live = state["caddy_jail_live"]
+    dbfile_present = state["dbfile_present"]
+    dbfile_ok = None if dbfile_present is None else bool(dbfile_present)
     payload: dict[str, Any] = {
         "installed": installed,
         "active": state["active"],
@@ -605,14 +607,14 @@ def _query_fail2ban(runner: Runner) -> QueryTable:
             "99-lhm.local drop-in",
             "current" if state["jail_current"] else "missing or differs",
         ],
-        ["dbfile present", _flag(bool(state["dbfile_present"]))],
+        ["dbfile present", "unverifiable" if dbfile_ok is None else _flag(dbfile_ok)],
     ]
     row_colors: list[RowColor] = [
         [None, _judge(None if installed is None else bool(installed))],
         [None, _judge(bool(state["active"]))],
         [None, Color.GREEN if state["jail_current"] else Color.RED],
         # bantime.increment silently does nothing without a dbfile.
-        [None, _judge(bool(state["dbfile_present"]))],
+        [None, _judge(dbfile_ok)],
     ]
 
     sshd_targets = (
@@ -640,17 +642,25 @@ def _query_fail2ban(runner: Runner) -> QueryTable:
     else:
         rows.append(["caddy jail enabled", _flag(caddy_enabled)])
         row_colors.append([None, Color.GREEN if caddy_enabled else None])
-        if caddy_enabled:
-            filter_ok = bool(state["caddy_filter_present"])
-            rows.append(["caddy filter", "present" if filter_ok else "missing"])
-            row_colors.append([None, _judge(filter_ok)])
-            if isinstance(caddy_jail, str):
-                rows.append(["caddy jail", caddy_jail])
-                row_colors.append(None)
-            live = caddy_live if isinstance(caddy_live, bool) else None
-            rows.append(["caddy jail live", _flag(live)])
-            row_colors.append([None, _judge(live)])
-    if state["legacy_jail_local_present"]:
+    filter_present = state["caddy_filter_present"]
+    filter_ok = None if filter_present is None else bool(filter_present)
+    if caddy_enabled or filter_ok is None:
+        filter_status = (
+            "unverifiable" if filter_ok is None else ("present" if filter_ok else "missing")
+        )
+        rows.append(["caddy filter", filter_status])
+        row_colors.append([None, _judge(filter_ok)])
+    if caddy_enabled:
+        if isinstance(caddy_jail, str):
+            rows.append(["caddy jail", caddy_jail])
+            row_colors.append(None)
+        live = caddy_live if isinstance(caddy_live, bool) else None
+        rows.append(["caddy jail live", _flag(live)])
+        row_colors.append([None, _judge(live)])
+    if state["legacy_jail_local_present"] is None:
+        rows.append(["legacy jail.local", "unverifiable"])
+        row_colors.append([None, _judge(None)])
+    elif state["legacy_jail_local_present"]:
         rows.append(["legacy jail.local", "present (preserved, overridden by the drop-in)"])
         row_colors.append(None)
     return ["key", "value"], rows, payload, row_colors
@@ -826,7 +836,8 @@ def _query_updates(
             [[None, Color.YELLOW], None],
         )
     active = checks.probe_service(runner, updates_module.PACKAGE).active
-    installed = payload["installed"]
+    installed_state = payload["installed"]
+    installed = None if installed_state is None else bool(installed_state)
     current = payload["apt_conf_current"]
     conf_current = current if isinstance(current, bool) else None
     rows = [
@@ -836,7 +847,7 @@ def _query_updates(
         ["51-lhm path", str(payload["apt_conf"])],
     ]
     row_colors: list[RowColor] = [
-        [None, _judge(None if installed is None else bool(installed))],
+        [None, _judge(installed)],
         [None, _judge(active)],
         [None, _judge(conf_current)],
         None,
@@ -997,10 +1008,16 @@ def _check_fail2ban(runner: Runner) -> tuple[bool, str]:
     if not state["jail_current"]:
         problems.append("jail.d/99-lhm.local missing or differs")
     if state["caddy_enabled"] and not state["caddy_filter_present"]:
-        problems.append("caddy jail enabled but filter.d/caddy-lhm.conf missing")
+        if state["caddy_filter_present"] is None:
+            problems.append(f"caddy jail enabled but {state['caddy_filter']} unverifiable")
+        else:
+            problems.append("caddy jail enabled but filter.d/caddy-lhm.conf missing")
     if state["installed"] and not state["dbfile_present"]:
-        # bantime.increment is silently inert without a dbfile.
-        problems.append(f"no dbfile at {state['dbfile']} (bantime.increment inert)")
+        if state["dbfile_present"] is None:
+            problems.append(f"dbfile at {state['dbfile']} unverifiable")
+        else:
+            # bantime.increment is silently inert without a dbfile.
+            problems.append(f"no dbfile at {state['dbfile']} (bantime.increment inert)")
     if not state["active"]:
         problems.append("fail2ban not active")
     return not problems, ", ".join(problems) if problems else "sshd jail configured and active"

@@ -1,4 +1,5 @@
 import configparser
+import errno
 import hashlib
 import json
 import os
@@ -13,6 +14,7 @@ from typing import Any
 import pytest
 
 from lhm.core import caddy_guard
+from lhm.core.colors import Color
 from lhm.core.files import locked_target
 from lhm.core.report import Status
 from lhm.core.runner import Runner
@@ -209,7 +211,7 @@ CADDY_26_401 = (
     '{"level":"error","ts":1795575108.713024,"logger":"http.log.access.log0",'
     '"msg":"handled request","request":{"remote_ip":"127.0.0.1","remote_port":"47700",'
     '"proto":"HTTP/1.1","method":"GET","host":"127.0.0.1:35263",'
-    '"uri":"/private?target=%22status%22","headers":{"User-Agent":["Python-urllib/3.15"],'
+    '"uri":"/private?target=%22status%22","headers":{"User-Agent":["Python-urllib/3.13"],'
     '"X-Forwarded-For":["198.51.100.4"],"Authorization":[],"Connection":["close"],'
     '"Accept-Encoding":["identity"]}},"user_id":"","duration":0.000004969,"size":0,"status":401,'
     '"resp_headers":{"Www-Authenticate":["Basic"],"Content-Type":[],"Server":["Caddy"]}}'
@@ -1467,8 +1469,71 @@ def test_inspect_reports_new_paths(fake_exec: Any, files: Path) -> None:
     assert state["jail_current"] is False
     # no drop-in yet, so the caddy jail state is simply unknown.
     assert state["caddy_enabled"] is None
+    assert state["caddy_filter_present"] is False
     assert state["legacy_jail_local_present"] is False
     assert state["dbfile_present"] is False
+
+
+@pytest.mark.parametrize(
+    ("custom_dbfile", "probe_errno"),
+    [(False, errno.EACCES), (True, errno.EACCES), (False, errno.EIO), (True, errno.ESTALE)],
+)
+def test_query_reports_inaccessible_paths_as_unverifiable(
+    fake_exec: Any,
+    files: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    custom_dbfile: bool,
+    probe_errno: int,
+) -> None:
+    from lhm import cli
+
+    dropin = fail2ban.JAIL_DROPIN
+    dropin.parent.mkdir(parents=True)
+    direct = fail2ban.DirectAccess("a" * 64, ("/private",), DIRECT_GENERATION)
+    dropin.write_text(fail2ban.desired_conf(caddy_mode="file", direct=direct), encoding="utf-8")
+    filter_path = fail2ban.CADDY_ACCESS_FILTER
+    dbfile = files / "custom.sqlite3" if custom_dbfile else fail2ban.DBFILE
+    if custom_dbfile:
+        fake_exec.responses.append(("fail2ban-client -d", 0, f"['set', 'dbfile', '{dbfile}']", ""))
+    _fake_tools(fake_exec)
+
+    original_stat = Path.stat
+
+    def inaccessible(path: Path, *, follow_symlinks: bool = True) -> os.stat_result:
+        if path in {dbfile, filter_path, fail2ban.LEGACY_JAIL_LOCAL}:
+            raise OSError(probe_errno, os.strerror(probe_errno))
+        return original_stat(path, follow_symlinks=follow_symlinks)
+
+    monkeypatch.setattr(Path, "stat", inaccessible)
+    runner = Runner(exec_fn=fake_exec)
+    _, rows, payload, row_colors = cli._query_fail2ban(runner)
+    assert payload["dbfile"] == str(dbfile)
+    for key in ("dbfile_present", "caddy_filter_present", "legacy_jail_local_present"):
+        assert payload[key] is None
+    for label in ("dbfile present", "caddy filter", "legacy jail.local"):
+        assert row_colors[rows.index([label, "unverifiable"])] == [None, Color.YELLOW]
+    ok, detail = cli._check_fail2ban(runner)
+    assert not ok
+    assert f"dbfile at {dbfile} unverifiable" in detail
+    assert f"{filter_path} unverifiable" in detail
+    assert "bantime.increment inert" not in detail
+
+
+def test_apply_refuses_inaccessible_caddy_override(
+    fake_exec: Any, files: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    override = fail2ban.CADDY_FILTER.with_suffix(".local")
+    original_stat = Path.stat
+
+    def denied(path: Path, *, follow_symlinks: bool = True) -> os.stat_result:
+        if path == override:
+            raise PermissionError("permission denied")
+        return original_stat(path, follow_symlinks=follow_symlinks)
+
+    monkeypatch.setattr(Path, "stat", denied)
+    (result,) = fail2ban.apply_fail2ban(Runner(exec_fn=fake_exec, dry_run=True), caddy=True)
+    assert result.status is Status.FAIL
+    assert result.detail == "permission denied"
 
 
 def test_dbfile_comes_from_the_daemon_dump(

@@ -141,7 +141,7 @@ def _caddy_ingress_identity(runner: Runner) -> str | None:
         return None
     try:
         identity = probe(runner)
-    except CommandError, OSError, ValueError:
+    except (CommandError, OSError, ValueError):
         return None
     return identity if isinstance(identity, str) and identity else None
 
@@ -185,7 +185,7 @@ def _first_enable_problem(runner: Runner, settings: firewall_ufw.Settings) -> st
 def _ssh_pending_problem() -> str | None:
     try:
         pending = ssh_watchdog.current()
-    except OSError, ssh_watchdog.WatchdogError:
+    except (OSError, ssh_watchdog.WatchdogError):
         return "SSH transaction state could not be verified"
     if pending is not None:
         return f"SSH watchdog transaction {pending.id} is still pending ({pending.phase})"

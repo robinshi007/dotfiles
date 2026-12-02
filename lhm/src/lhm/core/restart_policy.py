@@ -126,7 +126,7 @@ def _run(runner: Runner, argv: tuple[str, ...], timeout: float) -> tuple[_ProbeS
         result = runner.run(argv, timeout=timeout, check=False, preserve_newlines=True)
     except PermissionError:
         return "permission-denied", ""
-    except OSError, UnicodeError:
+    except (OSError, UnicodeError):
         return "unknown", ""
     stderr = result.stderr.strip().lower()
     if any(

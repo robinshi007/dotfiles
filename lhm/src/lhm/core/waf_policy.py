@@ -155,7 +155,7 @@ def _decode(data: bytes) -> WafPolicy:
         fields: object = json.loads(data.decode("utf-8"), object_pairs_hook=_unique_fields)
     except PolicyError:
         raise
-    except ValueError, RecursionError:
+    except (ValueError, RecursionError):
         raise PolicyError("invalid WAF policy JSON") from None
     if not isinstance(fields, dict) or not _REQUIRED <= fields.keys() <= _REQUIRED | {"peer_mode"}:
         raise PolicyError("unexpected or missing WAF policy fields")
@@ -202,7 +202,7 @@ def read_policy(path: Path = POLICY_PATH) -> WafPolicy | None:
             data = _read_policy(parent, path.name) if parent is not None else None
     except PolicyError:
         raise
-    except OSError, ValueError:
+    except (OSError, ValueError):
         raise PolicyError("cannot safely read WAF policy") from None
     return None if data is None else _decode(data)
 
@@ -240,7 +240,7 @@ def evidence_status(
         if now.utcoffset() is None or observed_at.utcoffset() is None:
             return "unverifiable"
         age = now.astimezone(UTC) - observed_at.astimezone(UTC)
-    except AttributeError, OverflowError, TypeError, ValueError:
+    except (AttributeError, OverflowError, TypeError, ValueError):
         return "unverifiable"
     if age < timedelta(0):
         return "unverifiable"

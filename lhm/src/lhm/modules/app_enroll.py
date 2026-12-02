@@ -318,7 +318,7 @@ def _deploy(
         try:
             os.unlink(app_service._PENDING, dir_fd=dropdir)
             os.fsync(dropdir)
-        except OSError, KeyboardInterrupt:
+        except (OSError, KeyboardInterrupt):
             if app_service._read(dropdir, app_service._PENDING, 0o600) is None:
                 _publish(dropdir, app_service._PENDING, pending, 0o600)
             raise

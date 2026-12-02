@@ -180,7 +180,7 @@ def run(stage: str, args: list[str | Path], work: Path, env: dict[str, str]) -> 
             timeout=15,
             check=True,
         ).stdout
-    except OSError, subprocess.SubprocessError:
+    except (OSError, subprocess.SubprocessError):
         raise Failed(f"{stage} failed") from None
 
 
@@ -297,9 +297,9 @@ class Counter:
         try:
             conn.request("GET", path, headers=headers)
             response = conn.getresponse()
-        except http.client.RemoteDisconnected, ConnectionResetError:
+        except (http.client.RemoteDisconnected, ConnectionResetError):
             return Observation(None, b"", self.count() - before)
-        except OSError, http.client.HTTPException:
+        except (OSError, http.client.HTTPException):
             raise Failed(f"{stage}: request did not complete within the HTTP bounds") from None
         else:
             return Observation(response.status, response.read(1024), self.count() - before)
@@ -497,7 +497,7 @@ def qualify_candidate(
             try:
                 if caddy._fingerprint(caddy._runtime_json(edge.pid)) == expected:
                     return
-            except OSError, caddy.CaddyError:
+            except (OSError, caddy.CaddyError):
                 pass
             sleep(0.05)
         raise Failed("active handlers/config differ from the adapted local candidate")
@@ -953,7 +953,7 @@ def main(args: list[str]) -> int:
     except Failed as exc:
         print(f"FAIL: {exc}", file=sys.stderr)
         return 1
-    except OSError, ValueError, subprocess.SubprocessError:
+    except (OSError, ValueError, subprocess.SubprocessError):
         print("FAIL: could not run or clean up the isolated WAF stack", file=sys.stderr)
         return 1
 

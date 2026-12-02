@@ -161,7 +161,7 @@ def _offline(binary_fd: int, args: list[str], *, text: str = "") -> str:
             pass_fds=(binary_fd,),
             check=False,
         )
-    except OSError, UnicodeError, subprocess.SubprocessError:
+    except (OSError, UnicodeError, subprocess.SubprocessError):
         raise WafError("offline Caddy check could not run") from None
     if result.returncode != 0:
         raise WafError("offline Caddy check failed")
@@ -278,7 +278,7 @@ def _check_adaptation(candidate: Candidate, baseline: str, adapted: str) -> None
         )
         subroute["routes"] = [headers]
         matches = json.dumps(actual, sort_keys=True) == json.dumps(expected, sort_keys=True)
-    except AttributeError, IndexError, KeyError, RecursionError, TypeError, ValueError:
+    except (AttributeError, IndexError, KeyError, RecursionError, TypeError, ValueError):
         raise WafError("unexpected offline Caddy adaptation") from None
     if not matches:
         raise WafError("adapted Caddy configuration does not match the scoped WAF route")

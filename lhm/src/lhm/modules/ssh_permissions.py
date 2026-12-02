@@ -1,5 +1,7 @@
 """Inspect and change existing SSH modes without following user-controlled paths."""
 
+from __future__ import annotations
+
 import ctypes
 import errno
 import hashlib

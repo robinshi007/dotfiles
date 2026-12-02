@@ -27,8 +27,8 @@ import sys
 from pathlib import Path
 from lhm.modules.ssh_watchdog import _runtime_identity
 
-if sys.implementation.name != "cpython" or sys.version_info[:2] != (3, 15):
-    raise SystemExit("run uv sync with managed CPython 3.15 first")
+if sys.implementation.name != "cpython" or sys.version_info[:2] != (3, 13):
+    raise SystemExit("run uv sync with managed CPython 3.13 first")
 if sys.prefix == sys.base_prefix:
     raise SystemExit("run uv sync in the lhm project first")
 print(Path(sys.base_prefix).resolve(strict=True))
@@ -41,8 +41,8 @@ identity=${discovery#*$'\n'}
 case "$python_prefix" in
     ''|/|/usr|/usr/local|/opt|[!/]*) die 'expected a standalone CPython installation prefix' ;;
 esac
-[[ -x "$python_prefix/bin/python3.15" &&
-    -f "$python_prefix/lib/python3.15/encodings/__init__.py" ]] \
+[[ -x "$python_prefix/bin/python3.13" &&
+    -f "$python_prefix/lib/python3.13/encodings/__init__.py" ]] \
     || die 'CPython prefix is missing the interpreter or its standard library'
 
 # Git archives preserve symlinks. Refuse them (and anything but Python sources)
@@ -148,13 +148,15 @@ bad=$(find -P "$runtime/src" -type f ! -name '*.py' -print -quit)
     -f "$runtime/src/lhm/modules/ssh_watchdog.py" ]] || die 'invalid staged worker sources'
 
 # Match the launcher's isolated prefix checks and probe the real worker.
-"$runtime/python/bin/python3.15" -I -S -B -c '
+"$runtime/python/bin/python3.13" -I -S -B -c '
 import sys
 src, op, txid = sys.argv[1:]
 prefix = sys.executable.rsplit("/", 2)[0]
-if (sys.version_info[:2] != (3, 15) or sys.prefix != prefix
-        or sys.exec_prefix != prefix or sys.base_prefix != prefix
-        or not all(p.startswith(prefix + "/") for p in sys.path)):
+if (
+    sys.implementation.name != "cpython" or sys.version_info[:2] != (3, 13)
+    or (sys.prefix, sys.base_prefix, sys.exec_prefix, sys.base_exec_prefix) != (prefix,) * 4
+    or not all(p.startswith(prefix + "/") for p in sys.path)
+):
     raise SystemExit("invalid SSH rollback interpreter prefix")
 sys.path.append(src)
 from lhm.modules.ssh_watchdog import main
@@ -165,7 +167,7 @@ printf '%s\n' "$identity" | cmp -s -- "$stage/probe" - \
 
 check_available
 # Never fall back to a separate existence check and rename.
-"$runtime/python/bin/python3.15" -I -S -B -c '
+"$runtime/python/bin/python3.13" -I -S -B -c '
 import ctypes
 import os
 import sys

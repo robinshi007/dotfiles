@@ -16,7 +16,7 @@ ENV container=docker \
 # uv binary from the official image (no host file copied into the build context).
 COPY --from=ghcr.io/astral-sh/uv:0.13.7 /uv /usr/local/bin/uv
 
-# Ubuntu 24.04 ships Python 3.12; lhm needs 3.15.x, which `uv sync --python 3.15`
+# Ubuntu 24.04 ships Python 3.12; lhm needs 3.13.x, which `uv sync --python 3.13`
 # downloads as a managed CPython into /opt/uv-python at build time.
 RUN apt-get update \
  && apt-get install -y --no-install-recommends \
@@ -42,17 +42,17 @@ COPY pyproject.toml uv.lock ./
 COPY src ./src
 COPY templates ./templates
 RUN find src/lhm -type d -name __pycache__ -prune -exec rm -r {} + \
- && uv sync --frozen --managed-python --python 3.15 --no-dev \
+ && uv sync --frozen --managed-python --python 3.13 --no-dev \
  && ln -sf /opt/lhm-venv/bin/lhm /usr/local/bin/lhm \
  && PYTHONDONTWRITEBYTECODE=1 lhm --help >/dev/null \
  && rm -f /usr/sbin/policy-rc.d
 
 # The independent watchdog must not depend on the CLI virtualenv or its links.
 RUN managed_python="$(readlink -f "$UV_PROJECT_ENVIRONMENT/bin/python")" \
- && case "$managed_python" in "$UV_PYTHON_INSTALL_DIR"/*/bin/python3.15) true ;; *) exit 1 ;; esac \
+ && case "$managed_python" in "$UV_PYTHON_INSTALL_DIR"/*/bin/python3.13) true ;; *) exit 1 ;; esac \
  && rollback=/opt/lhm-ssh-rollback \
  && install -d -m 0755 "$rollback/python" "$rollback/src" \
- && cp -aL "${managed_python%/bin/python3.15}/." "$rollback/python/" \
+ && cp -aL "${managed_python%/bin/python3.13}/." "$rollback/python/" \
  && cp -aL /opt/lhm/src/lhm "$rollback/src/" \
  && find "$rollback/src/lhm" -type f -name '*.pyc' -delete \
  && chown -R 0:0 "$rollback" \

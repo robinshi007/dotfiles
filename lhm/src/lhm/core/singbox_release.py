@@ -201,7 +201,7 @@ def _parse_release(data: bytes, arch: str) -> SingBoxRelease:
         ):
             raise ValueError("unexpected release or asset URL")
         return resolved
-    except ValueError, KeyError, RecursionError, SingBoxArtifactError:
+    except (ValueError, KeyError, RecursionError, SingBoxArtifactError):
         raise SingBoxArtifactError(
             "invalid GitHub latest stable immutable sing-box release"
         ) from None
@@ -318,7 +318,7 @@ def _verify_statement(output: bytes, release: SingBoxRelease) -> None:
         ]
         if len(matches) != 1 or _object(matches[0]["digest"])["sha256"] != release.archive_sha256:
             raise ValueError("asset missing from verified statement")
-    except ValueError, KeyError, RecursionError:
+    except (ValueError, KeyError, RecursionError):
         raise SingBoxArtifactError("unsupported or mismatched GitHub release attestation") from None
 
 

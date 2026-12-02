@@ -110,7 +110,7 @@ def _json(runner: Runner, argv: tuple[str, ...], deadline: float, evidence: str)
         raise TargetError(f"could not verify REALITY {evidence}")
     try:
         rows: object = json.loads(result.stdout)
-    except ValueError, RecursionError:
+    except (ValueError, RecursionError):
         raise TargetError(f"could not verify REALITY {evidence}") from None
     if not isinstance(rows, list) or not rows:
         raise TargetError(f"could not verify REALITY {evidence}")
@@ -205,5 +205,5 @@ def preflight(
         if not result.ok:
             raise TargetError("REALITY target failed trusted TLS 1.3 with the original SNI")
         return address
-    except OSError, UnicodeError:
+    except (OSError, UnicodeError):
         raise TargetError("could not verify the REALITY target") from None

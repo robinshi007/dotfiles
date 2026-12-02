@@ -1,9 +1,9 @@
 # lhm — Linux Hardening & Management CLI
 
-Status: design confirmed 2026-11-22. Python 3.15.x, stdlib only (argparse, subprocess,
+Status: design confirmed 2026-11-22. Python 3.13.x, stdlib only (argparse, subprocess,
 pathlib, shutil, string.Template, json, hashlib, urllib.request). Dev dep: pytest via uv.
 
-The package requires `==3.15.*`; `.python-version` selects the 3.15 minor
+The package requires `==3.13.*`; `.python-version` selects the 3.13 minor
 without pinning a patch. `uv.lock` records the dependency resolution, not the
 interpreter patch.
 
@@ -387,8 +387,8 @@ not actual activation after reboot.
    verifies the modes and finishes rollback without chmod.
    Do not modify replacements or unattempted targets.
 
-   The worker invokes `/opt/lhm-ssh-rollback/python/bin/python3.15` with
-   `-I -S -B`. It requires standalone CPython 3.15 with its own prefix-local
+   The worker invokes `/opt/lhm-ssh-rollback/python/bin/python3.13` with
+   `-I -S -B`. It requires standalone CPython 3.13 with its own prefix-local
    stdlib and Python search paths, then adds `/opt/lhm-ssh-rollback/src` to
    import the same release's `lhm` package. Both trees and their ancestors
    must be root-owned, not group- or world-writable, and symlink-free. The

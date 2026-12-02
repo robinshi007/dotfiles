@@ -107,7 +107,7 @@ def _read_outcome() -> dict[str, object] | None:
             ):
                 return {"status": "unknown"}
             outcome = json.loads(handle.read(65537))
-    except OSError, ValueError:
+    except (OSError, ValueError):
         return {"status": "unknown"}
     if not isinstance(outcome, dict) or not isinstance(outcome.get("status"), str):
         return {"status": "unknown"}
@@ -309,7 +309,7 @@ def _reject_admin_exclusions(runner: Runner) -> None:
             continue
         try:
             lines = path.read_text(encoding="utf-8").splitlines()
-        except FileNotFoundError, IsADirectoryError:
+        except (FileNotFoundError, IsADirectoryError):
             continue
         if any(line.strip() and not line.lstrip().startswith("#") for line in lines):
             raise DistroError(f"local APT pinning is unsupported by isolated APT: {path}")

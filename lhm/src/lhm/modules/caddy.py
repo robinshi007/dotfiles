@@ -306,7 +306,7 @@ def _managed_settings(text: str | None) -> tuple[str, str] | None:
 def _read_managed() -> tuple[str, str] | None:
     try:
         return _managed_settings(_read(CADDYFILE))
-    except OSError, ValueError:
+    except (OSError, ValueError):
         return None
 
 
@@ -682,7 +682,7 @@ def running_config_fingerprint(runner: Runner) -> RunningConfig | None:
         invocation, wire_fingerprint = _verify_runtime(runner, fingerprint)
         if _read(CADDYFILE) == text and not _installation_held():
             return RunningConfig(invocation, fingerprint, settings[0], ACCESS_LOG, wire_fingerprint)
-    except CommandError, OSError, ValueError:
+    except (CommandError, OSError, ValueError):
         pass
     return None
 
@@ -792,7 +792,7 @@ def firewall_ingress_identity(runner: Runner) -> str | None:
         ):
             material = f"{active.invocation_id}:{active.site}:{active.fingerprint}:{ipv6}:{sockets}"
             return hashlib.sha256(material.encode("ascii")).hexdigest()
-    except CommandError, OSError, ValueError:
+    except (CommandError, OSError, ValueError):
         pass
     return None
 
@@ -1193,16 +1193,16 @@ def inspect(runner: Runner, *, probe_package: bool = True) -> dict[str, object]:
         installed = None
     try:
         service = _service(runner)
-    except CommandError, ValueError:
+    except (CommandError, ValueError):
         service = None
     try:
         config = _managed_config(_read(CADDYFILE))
-    except OSError, ValueError:
+    except (OSError, ValueError):
         config = None
     settings = config.base if config is not None else None
     try:
         held = _installation_held()
-    except OSError, ValueError:
+    except (OSError, ValueError):
         held = None
     return {
         "package": PACKAGE,

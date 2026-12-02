@@ -236,7 +236,7 @@ def _configuration(
         )
     except ServiceError:
         raise
-    except ValueError, RecursionError:
+    except (ValueError, RecursionError):
         raise ServiceError("configuration is not valid UTF-8 JSON") from None
     if not isinstance(config, dict):
         raise ServiceError("configuration must be a JSON object")
@@ -752,7 +752,7 @@ def preflight(
                 runner, root, _source(config), _identity(etc, receipts), allow_reality=allow_reality
             )
             return plan
-    except app_identity.IdentityError, app_unit.AppUnitError, OSError, UnicodeError:
+    except (app_identity.IdentityError, app_unit.AppUnitError, OSError, UnicodeError):
         raise ServiceError("could not verify service account, files or unit") from None
 
 
@@ -935,7 +935,7 @@ def config_snapshot(
             return _installed_config(
                 runner, root, _identity(etc, receipts), allow_reality=allow_reality
             )
-    except app_identity.IdentityError, app_unit.AppUnitError, OSError, UnicodeError:
+    except (app_identity.IdentityError, app_unit.AppUnitError, OSError, UnicodeError):
         raise ServiceError("could not verify managed sing-box configuration") from None
 
 
@@ -1227,7 +1227,7 @@ def provision(
                 config_source=None,
                 _identity=proof,
             )
-    except app_identity.IdentityError, app_unit.AppUnitError, OSError, UnicodeError:
+    except (app_identity.IdentityError, app_unit.AppUnitError, OSError, UnicodeError):
         raise ServiceError("could not safely provision sing-box service") from None
 
 
@@ -1249,7 +1249,7 @@ def verify(
                 raise ServiceError("sing-box service provisioning is incomplete")
             _check_config(runner, root, proof, plan._log, binary=binary)
             _canonical(root, proof, data)
-    except app_identity.IdentityError, app_unit.AppUnitError, OSError, UnicodeError:
+    except (app_identity.IdentityError, app_unit.AppUnitError, OSError, UnicodeError):
         raise ServiceError("could not verify installed sing-box service") from None
 
 
@@ -1280,7 +1280,7 @@ def verify_uninstall(runner: Runner, *, root: Path = Path("/")) -> None:
             target = targets[0].decode("ascii") if targets else None
             if not _unit(runner, root, target, owned_identity=True, check_log_mount=False):
                 raise ServiceError("sing-box unit disappeared during verification")
-    except app_identity.IdentityError, app_unit.AppUnitError, OSError, UnicodeError:
+    except (app_identity.IdentityError, app_unit.AppUnitError, OSError, UnicodeError):
         raise ServiceError("could not verify sing-box service for uninstall") from None
 
 
@@ -1307,7 +1307,7 @@ def readiness_checkpoint(
                     raise ServiceError("configured service log file disappeared")
                 _, info = file
                 return StartupCheckpoint((info.st_dev, info.st_ino), info.st_size)
-    except app_identity.IdentityError, OSError, UnicodeError:
+    except (app_identity.IdentityError, OSError, UnicodeError):
         raise ServiceError("could not capture sing-box startup log evidence") from None
 
 
@@ -1345,7 +1345,7 @@ def check_reality_port(*, root: Path = Path("/")) -> None:
             for table in ("tcp", "tcp6"):
                 if any(endpoint.endswith(port) for endpoint, _, _ in _socket_rows(proc, table)):
                     raise ServiceError("TCP port 8443 already has a socket")
-    except app_unit.AppUnitError, OSError:
+    except (app_unit.AppUnitError, OSError):
         raise ServiceError("cannot verify TCP port 8443 availability") from None
 
 
@@ -1470,7 +1470,7 @@ def _startup_journal(runner: Runner, invocation: str, deadline: float) -> bool:
     for line in lines:
         try:
             record = json.loads(line, parse_constant=reject_constant)
-        except ValueError, RecursionError:
+        except (ValueError, RecursionError):
             raise ServiceError("malformed sing-box startup journal JSON") from None
         if (
             not isinstance(record, dict)
@@ -1573,5 +1573,5 @@ def verify_ready(
             return first.invocation
     except ServiceError:
         raise
-    except OSError, ValueError:
+    except (OSError, ValueError):
         raise ServiceError("could not verify sing-box startup process, logs or listeners") from None

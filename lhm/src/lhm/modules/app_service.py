@@ -1,5 +1,7 @@
 """Read-only verification of an existing managed application service."""
 
+from __future__ import annotations
+
 import fcntl
 import hashlib
 import json
@@ -352,7 +354,7 @@ def _verify_record(
         raise AppServiceError("enrollment receipt does not match its independent trusted proof")
     try:
         parsed = json.loads(receipt.content)
-    except ValueError, RecursionError:
+    except (ValueError, RecursionError):
         raise AppServiceError("invalid enrollment receipt") from None
     if not isinstance(parsed, dict):
         raise AppServiceError("invalid enrollment receipt")

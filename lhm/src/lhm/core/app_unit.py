@@ -1299,7 +1299,7 @@ def plan_enrollment(unit: str, *, root: Path = Path("/")) -> EnrollmentPlan:
     name = _enrollment_name(unit)
     try:
         _, info, digest = _native_executable(root, str(_LIBEXEC / name), enrollment=True)
-    except OSError, UnicodeError, RuntimeError:
+    except (OSError, UnicodeError, RuntimeError):
         raise AppUnitError("could not verify the fixed enrollment executable") from None
     return EnrollmentPlan(
         name,
@@ -1467,7 +1467,7 @@ def verify_app_unit_absent(
             raise AppUnitError("systemd lookup evidence changed during enrollment inspection")
         _check_disk_overrides(root, paths, name, None, enrollment=True)
         ownership = _dpkg_unowned(root, name, paths)
-    except OSError, UnicodeError, RuntimeError:
+    except (OSError, UnicodeError, RuntimeError):
         raise AppUnitError(
             "could not prove absence or dpkg non-ownership of the enrollment unit"
         ) from None
@@ -1538,7 +1538,7 @@ def verify_app_unit_prestart(
         _check_live(runner, name, str(logical), str(dropin), static, manager[0], prestart=True)
         if manager_call("GetUnit", "o", "s", unit) != _unit_object(unit):
             raise AppUnitError("systemd enrollment reference was lost during prestart inspection")
-    except OSError, UnicodeError, RuntimeError:
+    except (OSError, UnicodeError, RuntimeError):
         raise AppUnitError("could not verify the inactive enrollment configuration") from None
     return AppUnit(
         name,
@@ -1630,7 +1630,7 @@ def _inspect(
         )
         if stamps != _input_stamps(files):
             raise AppUnitError("application inputs changed during process inspection")
-    except OSError, UnicodeError, RuntimeError:
+    except (OSError, UnicodeError, RuntimeError):
         raise AppUnitError("could not verify application files, systemd state or process") from None
     disposition = AppUnitDisposition.APPLY
     if current:

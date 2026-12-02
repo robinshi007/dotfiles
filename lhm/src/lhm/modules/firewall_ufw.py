@@ -40,7 +40,7 @@ _SYSCTL_MAX_BYTES = 64 * 1024
 def read(runner: Runner, *command: str, preserve_newlines: bool = False) -> str | None:
     try:
         result = runner.run(command, timeout=5, check=False, preserve_newlines=preserve_newlines)
-    except OSError, UnicodeError:
+    except (OSError, UnicodeError):
         return None
     return result.stdout if result.ok and not result.stderr.strip() else None
 
@@ -120,7 +120,7 @@ def _read_trusted_sysctl(path: Path) -> str | None:
                 raw = handle.read(_SYSCTL_MAX_BYTES + 1)
             if len(raw) <= _SYSCTL_MAX_BYTES:
                 return raw.decode("utf-8")
-    except OSError, UnicodeError:
+    except (OSError, UnicodeError):
         pass
     return None
 
@@ -155,7 +155,7 @@ def ipv6_filter_unavailable(runner: Runner) -> bool:
             return False
     try:
         result = runner.run(["ip6tables", "-w", "2", "-L", "INPUT", "-n"], timeout=5, check=False)
-    except OSError, UnicodeError:
+    except (OSError, UnicodeError):
         return False
     return result.returncode in {1, 2, 3, 4} and "Address family not supported by protocol" in (
         result.stderr

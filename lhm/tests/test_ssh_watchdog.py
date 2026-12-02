@@ -2,6 +2,7 @@ import json
 import os
 import stat
 import subprocess
+import sys
 from collections.abc import Callable
 from dataclasses import FrozenInstanceError
 from pathlib import Path
@@ -21,11 +22,57 @@ TIMER = f"{UNIT}.timer"
 SERVICE = f"{UNIT}.service"
 
 
+def test_isolated_worker_probe(tmp_path: Path) -> None:
+    interpreter = Path(sys.base_prefix) / "bin/python3.13"
+    if not interpreter.is_file():
+        pytest.skip("isolated worker probe requires a standalone CPython 3.13 image")
+    source = Path(watchdog.__file__).resolve().parents[2]
+    result = subprocess.run(
+        [interpreter, "-I", "-S", "-B", "-c", watchdog._BOOTSTRAP, source, "probe", TXID],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == watchdog._runtime_identity() + "\n"
+
+
+@pytest.mark.parametrize(
+    "attribute", ["implementation", "prefix", "base_prefix", "exec_prefix", "base_exec_prefix"]
+)
+def test_bootstrap_rejects_foreign_interpreter_before_worker_import(attribute: str) -> None:
+    prefix = "/opt/lhm-ssh-rollback/python"
+    source = "/opt/lhm-ssh-rollback/src"
+    fake_sys = SimpleNamespace(
+        argv=["-c", source, "probe", TXID],
+        executable=f"{prefix}/bin/python3.13",
+        implementation=SimpleNamespace(name="cpython"),
+        version_info=(3, 13),
+        prefix=prefix,
+        base_prefix=prefix,
+        exec_prefix=prefix,
+        base_exec_prefix=prefix,
+        path=[f"{prefix}/lib/python3.13"],
+    )
+    mismatch = SimpleNamespace(name="pypy") if attribute == "implementation" else "/usr"
+    setattr(fake_sys, attribute, mismatch)
+
+    def import_sys(name: str, *_args: object) -> SimpleNamespace:
+        assert name == "sys", f"unexpected import: {name}"
+        return fake_sys
+
+    builtins = {"__import__": import_sys, "all": all, "SystemExit": SystemExit}
+    with pytest.raises(SystemExit, match="invalid SSH rollback interpreter prefix"):
+        exec(watchdog._BOOTSTRAP, {"__builtins__": builtins})
+    assert fake_sys.path == [f"{prefix}/lib/python3.13"]
+
+
 @pytest.fixture
 def layout(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     state = tmp_path / "state"
     python_root = tmp_path / "python"
-    executable = python_root / "bin/python3.15"
+    executable = python_root / "bin/python3.13"
     package = tmp_path / "src"
     entry = package / "lhm/modules/ssh_watchdog.py"
     executable.parent.mkdir(parents=True)
@@ -295,7 +342,7 @@ def test_unverified_working_directory_invalidates_marker(
 
 def test_runtime_preflight_failure_creates_no_state(layout: Path, fake_runner: FakeRunner) -> None:
     runner = fake_runner(fail="python")
-    with pytest.raises(watchdog.WatchdogError, match="standalone CPython 3.15"):
+    with pytest.raises(watchdog.WatchdogError, match="standalone CPython 3.13"):
         watchdog.arm(runner, {"attempted": []})
     assert not layout.exists()
     assert len(runner.history) == 1

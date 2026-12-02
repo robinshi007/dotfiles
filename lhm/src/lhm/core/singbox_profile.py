@@ -167,7 +167,7 @@ def _load_config(data: bytes) -> tuple[dict[str, object], list[object]]:
         config: object = json.loads(
             data.decode("utf-8"), object_pairs_hook=_pairs, parse_constant=_invalid_number
         )
-    except ValueError, RecursionError:
+    except (ValueError, RecursionError):
         config = None
     if not isinstance(config, dict):
         raise ValueError("invalid WebSocket configuration")

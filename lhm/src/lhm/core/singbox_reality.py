@@ -133,7 +133,7 @@ def generate_keypair(binary_fd: int, expected_digest: str) -> RealityKeypair:
             stream.seek(0)
             digest = hashlib.file_digest(stream, "sha256").hexdigest()
         output = _capture_keypair(binary_fd) if digest == expected_digest else None
-    except OSError, subprocess.SubprocessError, ValueError:
+    except (OSError, subprocess.SubprocessError, ValueError):
         output = None
     if output is not None:
         match = _KEYPAIR_OUTPUT.fullmatch(output.decode("ascii", errors="replace"))

@@ -25,21 +25,31 @@ commit=$(git -C "$repo" rev-parse --verify 'HEAD^{commit}')
 git -C "$repo" show "$commit:lhm/scripts/install-apt-security.sh" |
     cmp -s -- "${BASH_SOURCE[0]}" - || die 'run the installer from reviewed Git HEAD'
 
-python_prefix=$(cd -- "$project" && uv run --locked --no-sync --no-python-downloads \
-    --managed-python python -I -S -B -c '
+python=$(cd -- "$project" && uv python find --system --managed-python \
+    --no-python-downloads --resolve-links cpython@3.13) \
+    || die 'cannot discover the lhm Python image; check uv sync'
+[[ $python == /* && $python != *$'\n'* && -x $python ]] \
+    || die 'uv did not return a standalone CPython interpreter'
+
+python_prefix=$("$python" -I -S -B -c '
 import sys
 from pathlib import Path
 
-if (sys.implementation.name != "cpython" or sys.version_info[:2] != (3, 15)
-        or sys.prefix == sys.base_prefix):
-    raise SystemExit("run uv sync with managed CPython 3.15 first")
-print(Path(sys.base_prefix).resolve(strict=True))
-') || die 'cannot discover the lhm Python image; check uv sync'
+prefix = str(Path(sys.argv[1]).parent.parent)
+if (
+    sys.implementation.name != "cpython" or sys.version_info[:2] != (3, 13)
+    or sys.executable != sys.argv[1] or sys.executable != prefix + "/bin/python3.13"
+    or (sys.prefix, sys.base_prefix, sys.exec_prefix, sys.base_exec_prefix) != (prefix,) * 4
+    or not all(path.startswith(prefix + "/") for path in sys.path)
+):
+    raise SystemExit("expected a standalone managed CPython 3.13 interpreter")
+print(prefix)
+' "$python") || die 'cannot validate the lhm Python image'
 case "$python_prefix" in
     ''|/|/usr|/usr/local|/opt|[!/]*) die 'expected a standalone CPython installation prefix' ;;
 esac
-[[ $python_prefix != *$'\n'* && -x "$python_prefix/bin/python3.15" &&
-    -f "$python_prefix/lib/python3.15/encodings/__init__.py" ]] \
+[[ $python_prefix != *$'\n'* && -x "$python_prefix/bin/python3.13" &&
+    -f "$python_prefix/lib/python3.13/encodings/__init__.py" ]] \
     || die 'CPython prefix is missing the interpreter or its standard library'
 
 git -C "$repo" ls-tree -rz --full-tree "$commit" -- lhm/src/lhm lhm/templates |
@@ -185,7 +195,7 @@ LAUNCH
     printf 'runtime="%s"\n' "$stage"
     cat <<'LAUNCH'
 exec /usr/bin/env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin LC_ALL=C HOME=/root \
-    "$runtime/python/bin/python3.15" -I -S -B "$runtime/entry.py" "$@"
+    "$runtime/python/bin/python3.13" -I -S -B "$runtime/entry.py" "$@"
 LAUNCH
 } > "$stage/launcher"
 chmod 0755 -- "$stage/launcher"

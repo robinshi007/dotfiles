@@ -191,7 +191,7 @@ def load_probe(stem: str) -> ProbeConfig:
         config = json.loads(data.decode("utf-8"), object_pairs_hook=_unique_json)
     except HealthError:
         raise
-    except ValueError, RecursionError:
+    except (ValueError, RecursionError):
         raise HealthError("invalid application probe JSON") from None
     if not isinstance(config, dict) or config.keys() != {"port", "path", "expected_body"}:
         raise HealthError("application probe requires exactly port, path and expected_body")
@@ -558,5 +558,5 @@ def probe(
         raise
     except TimeoutError:
         raise HealthError("application loopback probe timed out") from None
-    except OSError, KeyError, ValueError:
+    except (OSError, KeyError, ValueError):
         raise HealthError("could not verify the application process or loopback endpoint") from None

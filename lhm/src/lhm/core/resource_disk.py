@@ -47,7 +47,7 @@ def _uint(value: object) -> int | None:
 def _stdout(runner: Runner, *argv: str) -> str | None:
     try:
         result = runner.run(argv, timeout=_TIMEOUT, check=False)
-    except OSError, TimeoutExpired, UnicodeError:
+    except (OSError, TimeoutExpired, UnicodeError):
         return None
     return result.stdout if result.ok else None
 
@@ -58,7 +58,7 @@ def _devices(runner: Runner) -> list[DiskDevice] | None:
         return None
     try:
         payload: object = json.loads(output)
-    except ValueError, RecursionError:
+    except (ValueError, RecursionError):
         return None
     records = payload.get("blockdevices") if isinstance(payload, dict) else None
     if not isinstance(records, list):

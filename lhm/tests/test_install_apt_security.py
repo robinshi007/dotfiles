@@ -109,21 +109,46 @@ def install(tmp_path: Path) -> Install:
     work, tools, prefix = (tmp_path / name for name in ("other cwd", "bin", "Python image"))
     work.mkdir()
     tools.mkdir()
-    stdlib = prefix / "lib/python3.15/encodings"
+    stdlib = prefix / "lib/python3.13/encodings"
     stdlib.mkdir(parents=True)
     (stdlib / "__init__.py").write_text("# private stdlib\n")
     (prefix / "bin").mkdir()
-    (prefix / "bin/python3").symlink_to("python3.15")
+    (prefix / "bin/python3").symlink_to("python3.13")
     _executable(
-        prefix / "bin/python3.15",
+        prefix / "bin/python3.13",
         """#!/bin/sh
 set -eu
 [ "$1 $2 $3" = "-I -S -B" ]
+shift 3
+if [ "$1" = "-c" ]; then
+    exec /usr/bin/python3 -I -S -B -c '
+import os
+import sys
+from pathlib import Path
+
+code, interpreter = sys.argv[1:]
+prefix = str(Path(interpreter).parent.parent)
+sys.executable = interpreter
+sys.prefix = sys.base_prefix = sys.exec_prefix = sys.base_exec_prefix = prefix
+sys.path[:] = [prefix + "/lib/python3.13"]
+sys.version_info = (3, 13)
+match os.environ.get("LHM_TEST_DISCOVERY"):
+    case "wrong-executable":
+        sys.executable += ".other"
+    case "wrong-version":
+        sys.version_info = (3, 12)
+    case "venv":
+        sys.prefix += "/venv"
+    case "foreign-stdlib":
+        sys.path.append("/usr/lib/python3.13")
+sys.argv = ["-c", interpreter]
+exec(code)
+' "$2" "$3"
+fi
 [ "$PWD" = "/" ]
 [ "$HOME" = /root ]
 [ "$(umask)" = 0022 ]
 [ "${PYTHONPATH-unset}" = unset ]
-shift 3
 exec /usr/bin/python3 -I -S -B -c '
 import hashlib
 import inspect
@@ -134,11 +159,11 @@ from pathlib import Path
 
 entry = Path(sys.argv[1])
 prefix = str(entry.parent / "python")
-stdlib = Path(prefix) / "lib/python3.15"
+stdlib = Path(prefix) / "lib/python3.13"
 assert (stdlib / "encodings/__init__.py").read_text() == "# private stdlib\\n"
 sys.prefix = sys.base_prefix = sys.exec_prefix = sys.base_exec_prefix = prefix
 sys.path[:] = [str(stdlib)]
-sys.version_info = (3, 15)
+sys.version_info = (3, 13)
 sys.argv = sys.argv[1:]
 exec(compile(entry.read_bytes(), str(entry), "exec"), {"__file__": str(entry)})
 ' "$@"
@@ -149,8 +174,9 @@ exec(compile(entry.read_bytes(), str(entry), "exec"), {"__file__": str(entry)})
         f"""#!/bin/bash
 set -eu
 [[ $PWD == {shlex.quote(str(project))} ]]
-[[ $* == 'run --locked --no-sync --no-python-downloads --managed-python python -I -S -B -c '* ]]
-printf '%s\\n' {shlex.quote(str(prefix))}
+[[ $# == 7 && "$1 $2 $3 $4" == 'python find --system --managed-python' &&
+   "$5 $6 $7" == '--no-python-downloads --resolve-links cpython@3.13' ]]
+printf '%s\\n' {shlex.quote(str(prefix / "bin/python3.13"))}
 """,
     )
     # Execute the real privileged phase after substituting only temporary host
@@ -201,7 +227,7 @@ elif scenario == "kill-after-publish":
     code = code.replace("printf 'Installed", 'kill -KILL "$$"\\n' + "printf 'Installed")
 else:
     before_trust_check = {{
-        "writable-tree": 'chmod g+w -- "$stage/python/lib/python3.15"',
+        "writable-tree": 'chmod g+w -- "$stage/python/lib/python3.13"',
         "linked-tree": 'ln -s missing -- "$stage/python/lib/extra"',
         "hardlinked-tree": 'ln -- "$stage/entry.py" "$stage/python/lib/extra"',
         "stale-probe": (
@@ -242,6 +268,17 @@ def test_dry_run_and_confirmation_do_not_call_sudo(install: Install) -> None:
     assert install.run().returncode == 3
     assert not (install.work / "sudo-called").exists()
     assert not install.libexec.exists()
+
+
+@pytest.mark.parametrize(
+    "scenario", ["wrong-executable", "wrong-version", "venv", "foreign-stdlib"]
+)
+def test_discovery_rejects_mismatched_interpreter_identity(install: Install, scenario: str) -> None:
+    install.env["LHM_TEST_DISCOVERY"] = scenario
+    result = install.run("--dry-run")
+    assert result.returncode != 0
+    assert "cannot validate the lhm Python image" in result.stderr
+    assert not (install.work / "sudo-called").exists()
 
 
 def test_refuses_uncommitted_installer_and_committed_symlink(install: Install) -> None:
@@ -329,10 +366,10 @@ def test_offline_wheel_matches_archived_worker(install: Install, tmp_path: Path)
     if uv is None:
         pytest.skip("offline wheel integration requires uv")
     base = Path(sys.base_prefix).resolve()
-    python = base / "bin/python3.15"
-    stdlib = base / "lib/python3.15"
+    python = base / "bin/python3.13"
+    stdlib = base / "lib/python3.13"
     if not python.is_file() or not stdlib.is_dir():
-        pytest.skip("worker integration requires a standalone CPython 3.15 image")
+        pytest.skip("worker integration requires a standalone CPython 3.13 image")
 
     project = install.repo / "lhm"
     for rel in ("src/lhm", "templates"):
@@ -383,10 +420,10 @@ def test_offline_wheel_matches_archived_worker(install: Install, tmp_path: Path)
     image = tmp_path / "Python image"
     shutil.rmtree(image)
     (image / "bin").mkdir(parents=True)
-    shutil.copy2(python, image / "bin/python3.15")
+    shutil.copy2(python, image / "bin/python3.13")
     shutil.copytree(
         stdlib,
-        image / "lib/python3.15",
+        image / "lib/python3.13",
         ignore=shutil.ignore_patterns("__pycache__", "site-packages"),
     )
     for library in (base / "lib").glob("libpython*.so.*"):
@@ -434,7 +471,7 @@ def test_runtime_verifier_rejects_nested_untrusted_paths(
     (runtime,) = install.libexec.glob(".lhm-apt-security.*")
     monkeypatch.setattr(apt_runtime, "_ROOT_UID", os.geteuid())
     apt_runtime.verify_runtime_tree(runtime)
-    stdlib = runtime / "python/lib/python3.15"
+    stdlib = runtime / "python/lib/python3.13"
     if scenario == "symlink":
         (stdlib / "link").symlink_to("missing")
     elif scenario == "hardlink":

@@ -278,7 +278,7 @@ def exchange(proxy: int, upstream: ProtectedHTTP, *, allowed: bool) -> None:
         try:
             response = client.getresponse()
             matched = response.status == 200 and response.read(128) == path.encode("ascii")
-        except OSError, http.client.HTTPException:
+        except (OSError, http.client.HTTPException):
             matched = False
     finally:
         client.close()
@@ -584,7 +584,7 @@ if __name__ == "__main__":
     except Failure as exc:
         print(f"FAIL {exc}")
         status = 1
-    except Exception, KeyboardInterrupt:
+    except (Exception, KeyboardInterrupt):
         print("FAIL runtime")
         status = 1
     raise SystemExit(status)

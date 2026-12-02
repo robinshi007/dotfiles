@@ -273,7 +273,7 @@ def _caddy_runtime_digest(runner: Runner) -> str | None:
     try:
         if not caddy_guard.trusted_log(CADDY_ACCESS_LOG, pwd.getpwnam("caddy").pw_uid):
             return None
-    except OSError, KeyError:
+    except (OSError, KeyError):
         return None
     active = caddy.running_config_fingerprint(runner)
     return active.wire_fingerprint if active and active.access_log == CADDY_ACCESS_LOG else None
@@ -299,19 +299,30 @@ def _access_guard(direct: DirectAccess) -> str:
     return shlex.join(("/bin/sh", "-c", f'{command}; [ "$?" -ne 42 ]')).replace("%", "%%")
 
 
-def dbfile_path(runner: Runner) -> tuple[Path, bool]:
-    """Effective dbfile and whether it exists (packaging default as fallback).
+def _query_presence(path: Path, *, regular: bool = False) -> bool | None:
+    """Distinguish an absent path from a failed read-only probe."""
+    try:
+        info = path.stat()
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    except OSError:
+        return None
+    return not regular or stat.S_ISREG(info.st_mode)
+
+
+def dbfile_path(runner: Runner) -> tuple[Path, bool | None]:
+    """Effective dbfile and presence, or None if presence is unverifiable.
 
     ``bantime.increment`` is silently inert without a dbfile, so the path the
-    daemon actually uses matters, not just the hardcoded Debian default.
+    daemon actually uses matters. Fall back to the Debian packaging default.
     """
+    path = DBFILE
     result = runner.run(["fail2ban-client", "-d"], check=False)
     if result.ok:
         match = re.search(r"\['set', 'dbfile', '([^']+)'\]", result.stdout)
         if match:
             path = Path(match.group(1))
-            return path, path.exists()
-    return DBFILE, DBFILE.exists()
+    return path, _query_presence(path)
 
 
 def caddy_unit_present(runner: Runner) -> bool | None:
@@ -1264,13 +1275,13 @@ def inspect(runner: Runner, *, probe_package: bool = True) -> dict[str, object]:
             else False
         ),
         "caddy_filter": str(filter_path),
-        "caddy_filter_present": filter_path.is_file(),
+        "caddy_filter_present": _query_presence(filter_path, regular=True),
         "caddy_enabled": caddy_enabled,
         "caddy_mode": reported_mode,
         "caddy_jail": caddy_jail,
         "caddy_jail_live": caddy_live,
         "legacy_jail_local": str(LEGACY_JAIL_LOCAL),
-        "legacy_jail_local_present": LEGACY_JAIL_LOCAL.is_file(),
+        "legacy_jail_local_present": _query_presence(LEGACY_JAIL_LOCAL, regular=True),
         "dbfile": str(dbfile),
         "dbfile_present": dbfile_present,
     }

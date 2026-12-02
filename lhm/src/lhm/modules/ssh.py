@@ -1833,7 +1833,7 @@ def _local_recovery_console() -> bool:
         if os.tcgetpgrp(fd) != os.getpgrp():
             return False
         path = os.ttyname(fd)
-    except OSError, ValueError:
+    except (OSError, ValueError):
         return False
     return bool(re.fullmatch(r"/dev/(?:console|tty(?:S|AMA|USB)?[0-9]+|hvc[0-9]+)", path))
 

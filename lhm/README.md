@@ -1,7 +1,7 @@
 # lhm — Linux Hardening & Management CLI
 
-A single-binary, stdlib-only (Python 3.15.x) command line tool to query and harden
-Debian 12 / Ubuntu 22.04+ servers: system updates, SSH hardening, firewall,
+A stdlib-only (Python 3.13.x) command line tool to query and harden Debian 12+
+and Ubuntu 22.04+ servers: system updates, SSH hardening, firewall,
 fail2ban, sysctl/service sandboxing, audit, logging, alerting and backups.
 
 Safety-first design:
@@ -49,28 +49,103 @@ imply deployment or real-environment acceptance.
 
 ## Install
 
-`.python-version` tells uv to select Python 3.15 without pinning a patch
-release; the package requires `==3.15.*`.
+### Install the root-controlled CLI
+
+This installer targets Debian 13 and requires its system `/usr/bin/python3.13`.
+On another supported OS, use a separately provisioned, trusted, root-controlled
+Python 3.13 CLI rather than a user checkout or user venv for root commands.
+
+On Debian 13, use an administrator account with working sudo. If sudo is
+missing on a minimal install, install it and configure access from the root
+console first. Install the prerequisites:
 
 ```sh
-cd lhm/
-uv sync --locked        # or: uv tool install .
+sudo apt update
+sudo apt install ca-certificates git python3.13 python3.13-venv
+```
+
+Install [uv](https://docs.astral.sh/uv/getting-started/installation/) on your
+regular user's `PATH`. As that user, clone the trusted repository (or use an
+existing checkout) and select a reviewed commit that contains **both the
+installer and the Python 3.13 migration**. Substitute your repository URL and
+the reviewed commit ID:
+
+```sh
+git clone REPOSITORY_URL dotfiles
+cd dotfiles
+git checkout --detach REVIEWED_COMMIT
+cd lhm
+./scripts/install-cli.sh --dry-run
+./scripts/install-cli.sh
+/opt/lhm/bin/lhm --help
+```
+
+You can also invoke the checkout's script by absolute path from another
+directory. `--dry-run` checks the build prerequisites and shows the commit
+without building, writing files, or calling sudo. The live installer uses uv
+to build a wheel from a `git archive` of that commit, ignoring working-tree
+changes; the unprivileged build may download build dependencies. Trust the
+build tools and dependency sources as well as the checkout. Verify the displayed commit
+and wheel SHA-256 before typing `y` at the terminal. The digest binds the bytes
+installed by root to the approved wheel; it is not a release signature.
+
+The deployed venv links to Debian's `/usr/bin/python3.13` instead of copying
+it, so new CLI invocations pick up APT interpreter security updates. The
+installer checks that the system interpreter and its ancestors are trusted
+and allows only the expected Python aliases and the venv's `lib64 -> lib`
+link when present. It verifies a private copy of the wheel before offline
+installation, then checks the packaged templates and runs `lhm --help` before
+allowing other users to access `/opt/lhm`. The published launcher keeps the
+caller's working directory but does not import from it or from the caller's
+Python environment.
+Use `sudo /opt/lhm/bin/lhm …` for root commands, including live `apply`,
+`ssh-confirm`, `ssh-recover`, and `rollback`; `query` and `check` can run
+unprivileged. Use the actual trusted absolute path for a separate deployment.
+This is a first-install command: it refuses an existing `/opt/lhm`, including
+a symlink or an interrupted installation.
+
+The CLI install does not provision, start, or replace either independent
+worker. Before live APT or SSH changes, provision the applicable worker below
+from the same reviewed release.
+
+### Migrate an existing Python 3.15 deployment
+
+These scripts do not upgrade in place. In a maintenance window, pause LHM
+automation and stop automatic upgrades (including `apt-daily-upgrade.timer`
+if active). Let any running upgrade finish before proceeding.
+If an SSH watchdog is installed, prevent new transactions and follow the
+[pending-transaction check below](#provision-the-ssh-watchdog) before replacing
+the CLI or watchdog. Keep the old pair in place until any pending transaction
+is resolved.
+
+Preserve the old CLI and helpers for rollback in root-controlled storage.
+If `/opt/lhm` or `/opt/lhm-ssh-rollback` holds the old deployment, move it
+aside rather than deleting it. Move the old APT launcher
+(`/usr/local/libexec/lhm-apt-security`) aside if present, but leave its private
+runtime at the original path referenced by that launcher. Leave managed
+configuration and state in place.
+
+Install the new CLI and separately provision the applicable 3.13 workers from
+the same reviewed commit. The new CLI rejects stale worker fingerprints at
+preflight; changing Python or installing the CLI alone does not migrate
+either worker. Verify the new CLI and applicable worker installs before
+switching automation to `/opt/lhm/bin/lhm` or resuming automatic upgrades.
+Do not use `sudo lhm` with a bare command name or run a user-installed uv
+tool as root.
+
+### Local development
+
+`.python-version` tells uv to select Python 3.13 without pinning a patch
+release; the package requires `==3.13.*`. From `lhm/`:
+
+```sh
+uv sync --locked --python 3.13
 uv run --locked lhm --help
 ```
 
 `--locked` checks that `uv.lock` is up to date without rewriting it. Add
-`--offline` to sync or run without network access once a compatible interpreter
-is installed and the required packages are cached.
-
-Root is required for live `apply`, `ssh-confirm`, `ssh-recover`, and `rollback`;
-`query`/`check` work unprivileged. For root commands below, `/opt/lhm/bin/lhm` is
-an example absolute path to a trusted, root-controlled CLI installed from a
-release wheel. A regular `uv sync` or CLI install alone does not provision
-either independent worker below.
-
-Pair CLI and worker upgrades: the new CLI rejects stale worker fingerprints
-at preflight after Python changes (both workers) or template-only changes
-(APT worker); leave the installed SSH pair in place while a transaction is pending.
+`--offline` once a compatible interpreter and required packages are cached.
+Use this checkout environment unprivileged; it does not provision workers.
 
 ### Provision the APT security worker
 
@@ -81,7 +156,7 @@ working-tree edits. Use the same release for the worker and CLI. From `lhm/`,
 as an unprivileged user:
 
 ```sh
-uv sync --locked --managed-python --python 3.15
+uv sync --locked --managed-python --python 3.13
 ./scripts/install-apt-security.sh --dry-run
 ./scripts/install-apt-security.sh
 ```
@@ -104,7 +179,7 @@ installer is not an upgrade command.
 
 Live SSH changes require systemd as PID 1 and a working system bus
 (`/run/dbus/system_bus_socket`). The independent recovery worker uses exactly
-`/opt/lhm-ssh-rollback/python/bin/python3.15` (standalone CPython with its
+`/opt/lhm-ssh-rollback/python/bin/python3.13` (standalone CPython with its
 stdlib under that prefix) and `/opt/lhm-ssh-rollback/src/lhm` (the same lhm
 release as the CLI). The full trees and all ancestors must be root-owned,
 not group- or world-writable, and free of symlinks. The worker runs with
@@ -115,7 +190,7 @@ For a **first install**, start in `lhm/` in a trusted release checkout and run
 these commands as an unprivileged user:
 
 ```sh
-uv sync --locked --managed-python --python 3.15
+uv sync --locked --managed-python --python 3.13
 ./scripts/install-ssh-watchdog.sh
 ```
 
@@ -123,7 +198,7 @@ The script shows the selected CPython image and Git commit, then asks for one
 exact `y` before using sudo. `--dry-run` shows that plan without sudo or touching
 `/opt`; it still runs uv for discovery. The script copies the full CPython base
 installation (not the venv) and only committed lhm sources from the selected
-commit. Before confirming, verify the release, the relocatable CPython 3.15
+commit. Before confirming, verify the release, the relocatable CPython 3.13
 image, and **all** symlink targets in that image: they are copied and used as
 root. The CLI source fingerprint checks that the staged worker matches the
 CLI, not that Python comes from a trusted source. Do not modify those inputs or
@@ -151,6 +226,9 @@ Preserve the previous runtime separately in a root-controlled location before
 provisioning the matching replacement.
 
 ## Usage
+
+The synopsis uses `lhm` as shorthand for `/opt/lhm/bin/lhm`. Use `sudo` with
+that absolute path for operations that require root.
 
 ```sh
 lhm query system [--public-ip] [--json]
@@ -220,8 +298,12 @@ be verified and also exits **1**.
 
 `lhm install sing-box` defaults to **client**: install the CLI at
 `/usr/local/bin/sing-box` without a service or managed client config. **Service**
-mode uses a separate binary at `/usr/local/libexec/lhm/sing-box/sing-box`; install
-it with `lhm install sing-box --type service --config /root/sing-box-config.json`.
+mode uses a separate binary at `/usr/local/libexec/lhm/sing-box/sing-box`:
+
+```sh
+sudo /opt/lhm/bin/lhm install sing-box --type service --config /root/sing-box-config.json
+```
+
 `--config` is accepted only for service installation and requires a normalized
 absolute file path. The supplied file must be owned by `root:root` with no
 group or other access (for example, mode `0600`), unless
@@ -239,7 +321,7 @@ For the automatic Caddy HTTPS profile, supply both distinct hostnames instead
 of `--config`:
 
 ```bash
-lhm install sing-box --type service \
+sudo /opt/lhm/bin/lhm install sing-box --type service \
   --vless-domain vless.example.org --trojan-domain trojan.example.org
 ```
 
@@ -264,7 +346,7 @@ a fresh `install sing-box --type service` with both domain flags, or add it
 to an existing managed Caddy profile with:
 
 ```bash
-lhm configure sing-box --add-reality \
+sudo /opt/lhm/bin/lhm configure sing-box --add-reality \
   --reality-endpoint proxy.example.org:8443 \
   --reality-server-name handshake.example.net \
   --reality-handshake-target handshake.example.net:443
@@ -357,8 +439,8 @@ service. For an offline cutover outside LHM, see
 [Set up a custom application service manually](#set-up-a-custom-application-service-manually).
 
 ```sh
-lhm query app-service myapp.service --json
-lhm apply app-service myapp.service --dry-run
+/opt/lhm/bin/lhm query app-service myapp.service --json
+/opt/lhm/bin/lhm apply app-service myapp.service --dry-run
 ```
 
 The unit stem (`myapp`) is the required user, group, and state directory name;
@@ -437,7 +519,7 @@ Inspect and install the binary as root at `/usr/local/libexec/myapp` with mode
 LHM generates the unit and its managed drop-in.
 
 ```sh
-lhm apply app-service myapp.service --enroll --dry-run
+/opt/lhm/bin/lhm apply app-service myapp.service --enroll --dry-run
 sudo /opt/lhm/bin/lhm apply app-service myapp.service --enroll
 ```
 
@@ -657,16 +739,17 @@ data. A skipped probe is not evidence that a resource is absent.
 
 ### Swap provisioning
 
-Preview with `lhm apply swap --dry-run`. It reads local state, including a
-read-only systemd unit-file inventory, but does not prompt, allocate, activate
-swap or write files. If the target is already met and the evidence is
+Preview with `/opt/lhm/bin/lhm apply swap --dry-run`. It reads local state,
+including a read-only systemd unit-file inventory, but does not prompt,
+allocate, activate swap or write files. If the target is already met and the evidence is
 consistent, the command reports `SKIPPED`; if it cannot establish a safe plan,
 it reports `FAIL` rather than guessing. The command only supports a verified
 writable ext4 root filesystem; XFS and other filesystems are rejected even
-if the target is already met. To make changes, run `lhm apply swap`
-as root on a terminal, review the plan, and answer one exact `y`. Without a TTY
-or confirmation, a live run that needs changes aborts (exit 3); the environment
-bypass is not accepted. Swap provisioning is never part of `apply all`.
+if the target is already met. To make changes, run
+`sudo /opt/lhm/bin/lhm apply swap` on a terminal, review the plan, and answer
+one exact `y`. Without a TTY or confirmation, a live run that needs changes
+aborts (exit 3); the environment bypass is not accepted. Swap provisioning is
+never part of `apply all`.
 
 The target is based on Linux's reported total RAM:
 
@@ -768,10 +851,10 @@ outside that guarantee.
    LHM refuses a chmod that would add any permission bit; resolve that case
    manually from the console before retrying.
    Mode changes also require a filesystem that provides durable inode identity.
-   For example, `lhm apply ssh-hardening --allow-user ops` adds `ops` to the
-   lhm-managed allowlist, retaining all existing names. Before applying a
-   change, lhm revalidates keys for every retained and added user after
-   confirmation. There is no removal flag. With an existing generated
+   For example, `sudo /opt/lhm/bin/lhm apply ssh-hardening --allow-user ops`
+   adds `ops` to the lhm-managed allowlist, retaining all existing names.
+   Before applying a change, lhm revalidates keys for every retained and added
+   user after confirmation. There is no removal flag. With an existing generated
    `99-lhm.conf`, omitting the flag keeps the established
    list without discovering more users. If the file is absent, lhm uses the
    explicit names or, with no flag, discovers users with valid keys under
@@ -794,8 +877,9 @@ outside that guarantee.
    `default deny incoming`, `allow outgoing`, enable. If neither SSH socket
    is active and the standalone `sshd -T` fallback succeeds but reports no
    ports, supply a verified port explicitly, for example
-   `lhm apply firewall --allow 22/tcp`. An unknown SSH socket state, unverified
-   active socket, or failed or invalid fallback blocks UFW even with `--allow`.
+   `sudo /opt/lhm/bin/lhm apply firewall --allow 22/tcp`. An unknown SSH
+   socket state, unverified active socket, or failed or invalid fallback
+   blocks UFW even with `--allow`.
    Check systemd and the listeners from the local console before retrying.
    Only `ALLOW`/`ALLOW IN` rules count, never `ALLOW FWD`.
    No IPv6 route or global address does not mean IPv6 is disabled. Live apply
@@ -833,7 +917,8 @@ outside that guarantee.
 
 The default logging policy keeps persistent, compressed journald storage with
 a 90-day retention setting. Opt in to tighter caps (512M maximum use, 1G
-kept free, and 30-day retention) with `lhm apply logging --profile server`;
+kept free, and 30-day retention) with
+`sudo /opt/lhm/bin/lhm apply logging --profile server`;
 `apply all` does not silently reset that choice. Smaller caps can shorten the
 available history. These are journald settings, not a disk quota or a cap on
 Docker, Caddy access, or audit logs.
@@ -842,8 +927,8 @@ Inspect the current state and preview the change before a separate, confirmed
 apply. A live change can briefly interrupt log writes on journald restart:
 
 ```sh
-lhm query logging
-lhm --dry-run apply logging --profile server
+/opt/lhm/bin/lhm query logging
+/opt/lhm/bin/lhm --dry-run apply logging --profile server
 ```
 
 To troubleshoot journal usage or missing history, check disk usage, available
@@ -912,8 +997,9 @@ An unverifiable or different runtime blocks new and restored bans. A later
 `apply fail2ban` disables stale file-jail configuration; a Caddy apply that
 changes the config or starts an inactive service also revokes the file jail.
 Before changing ingress topology, revoke the opt-in with
-`lhm apply fail2ban --caddy-revoke-direct`. After reconfiguration, repeat
-the opt-in with the full path list only if clients still connect directly.
+`sudo /opt/lhm/bin/lhm apply fail2ban --caddy-revoke-direct`. After
+reconfiguration, repeat the opt-in with the full path list only if clients
+still connect directly.
 
 `apply fail2ban --caddy` (also `apply all --caddy`) still selects the legacy
 journald jail for `401/403/404/429` on TCP 80/443. It requires Caddy access
@@ -929,11 +1015,11 @@ hardening change, use the standalone workflow below and finish it before
 running `apply firewall` or `apply sandbox`. If a firewall is already active,
 make sure it permits the target SSH port before starting.
 
-1. **Have local or out-of-band console access.** Preview
-   `lhm apply ssh-hardening --ssh-user admin --dry-run` (use your account name;
-   add `--port` if needed). For a drop-in-only change, keep the existing SSH
-   session open and run the same command without `--dry-run` as root using
-   the trusted CLI. If the plan includes chmod, run the live apply from a
+1. **Have local or out-of-band console access.** Preview with
+   `/opt/lhm/bin/lhm apply ssh-hardening --ssh-user admin --dry-run` (substitute
+   your account name; add `--port` if needed). For a drop-in-only change, keep
+   the existing SSH session open and run the same command without `--dry-run`
+   as root. If the plan includes chmod, run the live apply from a
    Linux console in rescue or emergency mode with `multi-user.target` inactive;
    SSH sessions and PTYs do not qualify. Use the root console shell directly
    if `sudo` allocates a PTY. Quiesce all external key writers, keep the console
@@ -960,11 +1046,10 @@ make sure it permits the target SSH port before starting.
    ssh -tt -o ControlPath=none -o PreferredAuthentications=publickey -p 22345 admin@HOST 'sudo --preserve-env=SSH_CONNECTION /opt/lhm/bin/lhm ssh-confirm ID'
    ```
 
-   `/opt/lhm/bin/lhm` is the documented example, not a guaranteed install
-   location. If different, replace it with the trusted, root-controlled
-   absolute path to the CLI on the server. The single-quoted remote command
-   runs the authorized CLI directly through sudo and preserves the remote
-   session's `SSH_CONNECTION`. Add
+    `/opt/lhm/bin/lhm` is the Debian 13 installer's path. If deployed
+    differently, use the trusted, root-controlled absolute path on the server.
+    The single-quoted remote command runs the authorized CLI directly through
+    sudo and preserves the remote session's `SSH_CONNECTION`. Add
    `-i ~/.ssh/admin_ed25519` before the destination if you need a specific
    key, and `-v` to see which authentication method was used. Verify the
    target port and key login, then answer the single `ssh-confirm` prompt with
@@ -1183,9 +1268,9 @@ codes). Default is `--color=auto`: color only when stdout is a TTY. `NO_COLOR`
 it); modules already applied stay applied.
 
 ```sh
-lhm --color=always query all | less -R
-NO_COLOR=1 lhm check            # plain text
-lhm query ssh --color=never
+/opt/lhm/bin/lhm --color=always query all | less -R
+NO_COLOR=1 /opt/lhm/bin/lhm check            # plain text
+/opt/lhm/bin/lhm query ssh --color=never
 ```
 
 ## Testing

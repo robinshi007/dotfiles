@@ -261,7 +261,7 @@ def test_apply_firewall_uses_live_managed_caddy(
     python_root = tmp_path / "watchdog-python"
     monkeypatch.setattr(ssh_watchdog, "_STATE_DIR", watchdog_state)
     monkeypatch.setattr(ssh_watchdog, "_PYTHON_ROOT", python_root)
-    monkeypatch.setattr(ssh_watchdog, "_PYTHON", python_root / "bin/python3.15")
+    monkeypatch.setattr(ssh_watchdog, "_PYTHON", python_root / "bin/python3.13")
     monkeypatch.setattr(ssh_watchdog, "_PACKAGE", tmp_path / "watchdog-src")
     monkeypatch.setattr(ssh_watchdog, "_BOOT_ID_PATH", tmp_path / "boot_id")
     monkeypatch.setattr(ssh_watchdog, "_ROOT_UID", os.geteuid())

@@ -87,7 +87,7 @@ def _command(runner: Runner, *args: str) -> tuple[Status, str]:
         result = runner.run([*_COMMAND, *args], timeout=3, check=False)
     except PermissionError:
         return "permission_denied", ""
-    except OSError, UnicodeError:
+    except (OSError, UnicodeError):
         return "unknown", ""
     text = result.stdout
     if len(text.encode("utf-8")) > _MAX_BYTES:
@@ -224,7 +224,7 @@ def _docker_json(path: str, deadline: float) -> tuple[Status, object]:
     except OSError as exc:
         if exc.errno in (errno.ENOENT, errno.ECONNREFUSED):
             return "absent", None
-    except http.client.HTTPException, ValueError, RecursionError:
+    except (http.client.HTTPException, ValueError, RecursionError):
         pass
     return "unknown", None
 
@@ -443,7 +443,7 @@ def inventory(runner: Runner) -> Inventory:
     status, listeners = _listeners(runner)
     try:
         caddy_state = caddy.inspect(runner, probe_package=False)
-    except OSError, ValueError:
+    except (OSError, ValueError):
         caddy_state = {}
     docker = _docker(runner)
     return {

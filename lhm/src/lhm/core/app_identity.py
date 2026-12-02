@@ -626,7 +626,7 @@ def inspect_identity(name: str, *, unit: str) -> IdentityPlan:
             return _inspect(name, etc, state, _receipts(receipts).get(unit), _inventory(etc))
     except IdentityError:
         raise
-    except OSError, ValueError:
+    except (OSError, ValueError):
         raise IdentityError("cannot safely inspect app identity or state paths") from None
 
 
@@ -765,5 +765,5 @@ def ensure_identity(
             return ready
     except IdentityError:
         raise
-    except OSError, ValueError:
+    except (OSError, ValueError):
         raise _manual("cannot safely finish app identity provisioning") from None

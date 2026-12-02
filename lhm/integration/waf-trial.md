@@ -9,7 +9,7 @@ or Caddy binary path.
 ## Prepare a disposable VM
 
 1. Use a fresh Linux VM with **no virtual NICs**, host shares or production
-   credentials. The guest must have only `lo`, Python 3.15, and systemd with
+   credentials. The guest must have only `lo`, Python 3.13, and systemd with
    `systemd-run --user`, `LoadCredential=` over Unix sockets and
    `--expand-environment=no` support. Use a fresh non-root guest account
    with a local systemd user manager and no other sessions or workloads
@@ -31,7 +31,7 @@ or Caddy binary path.
    manifest and writes `trial.json`; it starts no services and uses no key:
 
    ```sh
-   python3.15 -I - /path/to/waf_trial.py /path/to/waf-assets <<'PY'
+   python3.13 -I - /path/to/waf_trial.py /path/to/waf-assets <<'PY'
    import hashlib, json, runpy, sys
    from pathlib import Path
    launcher, assets = map(Path, sys.argv[1:])
@@ -79,7 +79,7 @@ or Caddy binary path.
 ## Run from the disposable non-root user's console
 
 ```sh
-python3.15 -I /opt/lhm-waf-trial/waf_trial.py --disposable-guest \
+python3.13 -I /opt/lhm-waf-trial/waf_trial.py --disposable-guest \
   /opt/waf-assets REVIEWED_TRIAL_MANIFEST_SHA256
 ```
 

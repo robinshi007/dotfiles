@@ -245,7 +245,7 @@ def apply_logging(runner: Runner, *, profile: Literal["server"] | None = None) -
 def _probe(runner: Runner, command: Sequence[str]) -> str | None:
     try:
         result = runner.run(command, timeout=5.0, check=False)
-    except OSError, UnicodeError:
+    except (OSError, UnicodeError):
         return None
     return result.stdout if result.ok and not result.stderr.strip() else None
 
@@ -389,7 +389,7 @@ def _live_storage(runner: Runner) -> LiveStorage | None:
                 writable = (int(flags[1], 8) & 0o3) in {0o1, 0o2}
                 if writable and fd.readlink() == path:
                     found.add(storage)
-    except OSError, UnicodeError:
+    except (OSError, UnicodeError):
         return None
     if len(found) == 1 and (_probe(runner, _MAIN_PID) or "").strip() == pid:
         return found.pop()
@@ -399,7 +399,7 @@ def _live_storage(runner: Runner) -> LiveStorage | None:
 def _read_for_query(path: Path) -> tuple[str | None, bool]:
     try:
         return _read(path), True
-    except OSError, ValueError:
+    except (OSError, ValueError):
         return None, False
 
 

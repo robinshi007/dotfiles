@@ -92,14 +92,14 @@ def install(tmp_path: Path) -> Install:
     work, tools, prefix = (tmp_path / name for name in ("other cwd", "bin", "Python image"))
     for directory in (opt, run, work, tools):
         directory.mkdir(mode=0o700)
-    stdlib = prefix / "lib/python3.15/encodings"
+    stdlib = prefix / "lib/python3.13/encodings"
     stdlib.mkdir(parents=True)
     (stdlib / "__init__.py").touch()
     (prefix / "bin").mkdir()
-    (prefix / "bin/python3").symlink_to("python3.15")
+    (prefix / "bin/python3").symlink_to("python3.13")
     mode = work / "mode"
     _executable(
-        prefix / "bin/python3.15",
+        prefix / "bin/python3.13",
         f"""#!/bin/bash
 set -eu
 [[ $1 == -I && $2 == -S && $3 == -B && $4 == -c ]]
@@ -133,6 +133,29 @@ fi
 [[ $(cat "$6/lhm/__init__.py") == '# committed' && ! -e "$6/lhm/untracked.py" ]]
 [[ -f "$6/lhm/modules/ssh_watchdog.py" && ! -L "${{0%/*}}/python3" ]]
 case $scenario in
+    foreign-implementation|foreign-base-exec-prefix)
+        exec /usr/bin/python3 -I -S -B -c '
+import sys
+from types import SimpleNamespace
+
+scenario, executable, code, *argv = sys.argv[1:]
+prefix = executable.rsplit("/", 2)[0]
+fake_sys = SimpleNamespace(
+    argv=["-c", *argv], executable=executable, version_info=(3, 13),
+    implementation=SimpleNamespace(name="pypy" if scenario == "foreign-implementation"
+                                   else "cpython"),
+    prefix=prefix, base_prefix=prefix, exec_prefix=prefix,
+    base_exec_prefix="/usr" if scenario == "foreign-base-exec-prefix" else prefix,
+    path=[prefix + "/lib/python3.13"],
+)
+
+def import_sys(name, *args):
+    assert name == "sys", f"unexpected import: {{name}}"
+    return fake_sys
+
+exec(code, {{"__builtins__": {{"__import__": import_sys, "all": all, "SystemExit": SystemExit}}}})
+' "$scenario" "$0" "${{@:5}}"
+        ;;
     mismatch) printf '\\n' ;;
     late-pending) mkdir -m 700 -- {shlex.quote(str(state))}
         ln -s missing -- {shlex.quote(str(state / "pending.json"))} ;;
@@ -208,7 +231,7 @@ def test_first_install_from_other_cwd_does_not_overwrite(install: Install) -> No
     assert list(install.opt.iterdir()) == [install.dest]
     assert (install.dest / "src/lhm/__init__.py").read_text() == "# committed\n"
     assert not (install.dest / "src/lhm/untracked.py").exists()
-    assert (install.dest / "python/lib/python3.15/encodings/__init__.py").is_file()
+    assert (install.dest / "python/lib/python3.13/encodings/__init__.py").is_file()
     inode = install.dest.stat().st_ino
     status, output = install.confirm()
     assert status != 0 and "destination already exists" in output
@@ -235,6 +258,8 @@ def test_publish_conflict_does_not_replace_empty_directory(install: Install) -> 
         ("publish-unsupported", "cannot atomically publish runtime"),
         ("publish-no-symbol", "atomic no-replace rename is unavailable"),
         ("bad-archive", "source archive digest mismatch"),
+        ("foreign-implementation", "invalid SSH rollback interpreter prefix"),
+        ("foreign-base-exec-prefix", "invalid SSH rollback interpreter prefix"),
         ("mismatch", "protocol/schema or source fingerprint mismatch"),
     ],
 )

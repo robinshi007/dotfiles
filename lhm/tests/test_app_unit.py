@@ -376,7 +376,7 @@ def test_refuses_script_interpreter_privileged_executable_and_file_caps(
     host.write(EXEC, "#!/bin/sh\nexit 0\n", 0o755)
     with pytest.raises(AppUnitError, match="ELF"):
         host.inspect()
-    interpreter = "/usr/local/bin/python3.15"
+    interpreter = "/usr/local/bin/python3.13"
     host.write(interpreter, elf, 0o755)
     host.write(UNIT_PATH, BASE.replace(EXEC, interpreter))
     with pytest.raises(AppUnitError, match="interpreter"):

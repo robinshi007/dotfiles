@@ -30,7 +30,7 @@ class ClockState(TypedDict):
 def _command_output(runner: Runner, argv: Sequence[str]) -> str:
     try:
         result = runner.run(argv, timeout=TIME_TIMEOUT, check=False)
-    except OSError, UnicodeError:
+    except (OSError, UnicodeError):
         return ""
     return result.stdout if result.ok else ""
 
@@ -57,7 +57,7 @@ def _inspect_clock(runner: Runner) -> ClockState:
     if zone is not None:
         try:
             local = now.astimezone(ZoneInfo(zone))
-        except ValueError, ZoneInfoNotFoundError:
+        except (ValueError, ZoneInfoNotFoundError):
             zone = None
 
     synced = {"yes": True, "no": False}.get(settings.get("NTPSynchronized", ""))
@@ -164,7 +164,7 @@ def query(
 ) -> tuple[list[str], list[list[str]], dict[str, object], list[RowColor]]:
     try:
         release = _properties(OS_RELEASE.read_text(encoding="utf-8"), "=")
-    except OSError, UnicodeError:
+    except (OSError, UnicodeError):
         release = {}
     identity = {
         "hostname": socket.gethostname(),

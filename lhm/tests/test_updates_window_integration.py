@@ -284,7 +284,7 @@ def host(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Host:
 
     helper = tmp_path / "libexec/lhm-apt-security"
     runtime = helper.parent / ".lhm-apt-security.ABCDEF12"
-    interpreter = runtime / "python/bin/python3.15"
+    interpreter = runtime / "python/bin/python3.13"
     interpreter.parent.mkdir(parents=True, mode=0o755)
     interpreter.touch(mode=0o700)
     (runtime / "entry.py").write_text(apt_runtime.ENTRYPOINT, encoding="ascii")

@@ -304,7 +304,7 @@ def test_decompressed_limit_includes_trailing_gzip_data(
 
 
 def test_large_executable_does_not_trigger_tarfile_readahead(tmp_path: Path) -> None:
-    # Python 3.15's extractfile reader requests 128 KiB even for a short header read.
+    # Reader readahead must not cause a large member to exceed the per-read cap.
     binary = _elf() + b"\xa5" * (256 * 1024 + 3)
     target = tmp_path / "sing-box"
     archive = BytesIO(_archive(_entry(MEMBER, binary)))

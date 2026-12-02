@@ -424,7 +424,7 @@ class TrialUnit:
                     )
                 finally:
                     self.reap_client()
-            except OSError, ValueError, subprocess.SubprocessError:
+            except (OSError, ValueError, subprocess.SubprocessError):
                 message = f"unresolved trial unit cleanup: {self.name}"
                 # ExitStack may be unwinding more than one independently owned unit.
                 print(f"BLOCKED/FAIL: {message}", file=sys.stderr)
@@ -543,7 +543,7 @@ def main(args: list[str]) -> int:
         return 1  # Each affected unit was already reported during cleanup.
     except TrialError as exc:
         message = str(exc)
-    except OSError, ValueError, subprocess.SubprocessError:
+    except (OSError, ValueError, subprocess.SubprocessError):
         message = "trial execution or cleanup failed"
     if not is_child:
         print(f"BLOCKED/FAIL: {message}", file=sys.stderr)

@@ -45,7 +45,7 @@ class NetworkState(TypedDict):
 def _read_flag(path: Path) -> str:
     try:
         return path.read_text(encoding="ascii").strip()
-    except OSError, UnicodeError:
+    except (OSError, UnicodeError):
         return ""
 
 
@@ -109,7 +109,7 @@ def _ip_json(runner: Runner, *args: str) -> list[object] | None:
             records = json.loads(result.stdout)
             if isinstance(records, list):
                 return records
-    except OSError, ValueError, RecursionError:
+    except (OSError, ValueError, RecursionError):
         pass
     return None
 
@@ -233,7 +233,7 @@ def _public_ip(runner: Runner, family: Family) -> str | None:
         if not result.ok or len(result.stdout) > 128 or "%" in result.stdout:
             return None
         address = ip_address(result.stdout.strip())
-    except OSError, ValueError:
+    except (OSError, ValueError):
         return None
     if (
         address.version == family
