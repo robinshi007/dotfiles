@@ -52,3 +52,20 @@ fs.protected_regular = 2
 # BBR congestion control
 net.core.default_qdisc = fq
 net.ipv4.tcp_congestion_control = bbr
+
+# TCP connection and receive behavior
+net.ipv4.tcp_abort_on_overflow = 0
+net.ipv4.tcp_moderate_rcvbuf = 1
+net.ipv4.tcp_sack = 1
+net.ipv4.tcp_window_scaling = 1
+
+# Optional listen queues: consider each independently, only under measured
+# pressure on that queue and if its current value is below 8192. Never lower
+# an existing higher value to match these examples.
+# Accept queue for completed connections:
+# net.core.somaxconn = 8192
+# SYN queue for incomplete handshakes:
+# net.ipv4.tcp_max_syn_backlog = 8192
+
+# Swap preference
+vm.swappiness = 30

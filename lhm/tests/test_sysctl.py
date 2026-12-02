@@ -27,6 +27,38 @@ def _spot_responses(fake_exec: Any, overrides: dict[str, str] | None = None) -> 
         fake_exec.responses.append((f"sysctl -n {key}", 0, value, ""))
 
 
+def _rendered_values(key: str) -> list[str]:
+    values: list[str] = []
+    for line in sysctl.desired_conf().splitlines():
+        setting, sep, value = line.partition("=")
+        setting = setting.strip().removeprefix("-").lstrip().replace("/", ".")
+        if sep and setting == key:
+            values.append(value.strip())
+    return values
+
+
+@pytest.mark.parametrize(
+    ("key", "expected"),
+    [
+        ("net.ipv4.tcp_syncookies", "1"),
+        ("net.ipv4.tcp_abort_on_overflow", "0"),
+        ("net.ipv4.tcp_moderate_rcvbuf", "1"),
+        ("net.ipv4.tcp_sack", "1"),
+        ("net.ipv4.tcp_window_scaling", "1"),
+        ("net.core.default_qdisc", "fq"),
+        ("net.ipv4.tcp_congestion_control", "bbr"),
+        ("vm.swappiness", "30"),
+    ],
+)
+def test_rendered_sysctl_setting_is_unique(key: str, expected: str) -> None:
+    assert _rendered_values(key) == [expected]
+
+
+@pytest.mark.parametrize("key", ["net.core.somaxconn", "net.ipv4.tcp_max_syn_backlog"])
+def test_rendered_sysctl_queue_setting_is_inactive(key: str) -> None:
+    assert _rendered_values(key) == []
+
+
 def test_dry_run_records_commands_and_writes_nothing(
     fake_exec: Any, dropin: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:

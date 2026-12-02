@@ -780,6 +780,10 @@ outside that guarantee.
    `dmesg_restrict`, `rp_filter`, ...); systemd sandbox drop-ins for a fixed
    whitelist (ssh, nginx, fail2ban) with per-service exceptions and automatic
    rollback if a restart fails.
+   The listen queue examples are commented out. Read live limits with
+   `sysctl net.core.somaxconn net.ipv4.tcp_max_syn_backlog` before and after any
+   manual tuning; tune each only under measured pressure on that queue and do
+   not lower values already at or above the example.
 6. `audit` / `logging` / `alert` / `backup` — auditd rules (immutable `-e 2`),
    persistent journald + logrotate, daily webhook alert (journal errors +
    fail2ban bans) via a root-only 0700 script, daily tar backup of /etc + /home
