@@ -93,6 +93,12 @@ allow, zero on all other cases, zero AppSec hits for rejected inbound metadata,
 and zero hits at a redirect target. It needs
 no CrowdSec services, credentials, external shell calls, or public network.
 
+In the offline Go 1.27.4 build and loopback-only checks, the Caddy binary,
+artifact manifest, and trial Caddyfile matched the pinned SHA-256 digests.
+Caddy listed `http.handlers.lhm_appsec_strict`; the strict package and Caddy
+route tests passed 17 and 14 subtests, respectively. The full target VM trial
+was not run, and production was not activated.
+
 ## Disposable guest trial
 
 Run the explicit [strict-trial flavor](../waf-acceptance.md#strict-trial-separate-opt-in)
