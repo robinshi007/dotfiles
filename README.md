@@ -27,6 +27,12 @@ curl -fLo "$HOME/.vim/autoload/plug.vim" --create-dirs \
 
 Then open Vim, run `:PlugInstall`, and restart Vim.
 
+## Bash terminal and locale
+
+In interactive Bash, `~/.bashrc` exports `TERM=xterm-256color` and `LC_ALL=en_US.UTF-8` only if the respective variable is unset. It preserves existing values, including empty strings and `TERM=dumb` set by Bash itself. The locale default requires `en_US.UTF-8` to be available; run `locale -a` to list installed locales (it may appear as `en_US.utf8`).
+
+Run `term_info` to display `TERM`, `COLORTERM`, `LANG`, `LC_CTYPE`, and `LC_ALL` without changing them. It distinguishes unset from empty values and reports `charset` from `locale charmap` (or `(unavailable)` if the command fails or returns no output).
+
 ## Safety and limits
 
 - Setup creates missing files and saves originals it will replace under `$HOME/.dotfiles-backup/batch.XXXXXXXX/`, preserving paths relative to `$HOME`. Collect makes no backup, skips missing home files with a warning, and does not discover new configs. Neither command deletes configs or rewrites identical files.
@@ -37,3 +43,5 @@ Then open Vim, run `:PlugInstall`, and restart Vim.
 Requires Linux, Bash 5.2+, GNU findutils, GNU diffutils (`cmp`), and ACL-enabled GNU coreutils. Debian 13 is verified; Ubuntu 26.04 is a target but is not yet verified. macOS is unsupported.
 
 Run `./test_dot_sync.sh` from the repository root. It uses an isolated temporary home and does not touch your Git state.
+
+Run `./test_term_info.sh` from the repository root to check Bash defaults and `term_info` in an isolated temporary home.

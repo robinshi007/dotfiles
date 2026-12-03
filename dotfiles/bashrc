@@ -37,6 +37,8 @@ alias cls='clear'
 # alias python='python3'
 
 # == export
+[[ ${TERM+x} ]] || export TERM=xterm-256color
+[[ ${LC_ALL+x} ]] || export LC_ALL=en_US.UTF-8
 export EDITOR='vim'
 export OS_NAME=$(uname -s)
 export GO111MODULE=on
@@ -132,6 +134,21 @@ case ${PROMPT_COMMAND-} in
 esac
 
 # == functions
+term_info() {
+  local name charset
+  for name in TERM COLORTERM LANG LC_CTYPE LC_ALL; do
+    if [[ ${!name+x} ]]; then
+      printf '%s=%q\n' "$name" "${!name}"
+    else
+      printf '%s=(unset)\n' "$name"
+    fi
+  done
+  if ! charset=$(command locale charmap 2>/dev/null) || [[ -z $charset ]]; then
+    charset='(unavailable)'
+  fi
+  printf 'charset=%s\n' "$charset"
+}
+
 ips()
 {
   local addresses
