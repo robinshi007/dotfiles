@@ -4,7 +4,7 @@
 
 From the repository root, run `./dot_setup.sh` to preview copying `dotfiles/` to `$HOME`, or `./dot_collect.sh` to preview copying changes back. Preview does not write files; rerun the chosen command with `-r` to apply.
 
-Both commands use the regular files already under `dotfiles/` as the list of paths to sync. Paths are walked recursively, including hidden entries. Only the first component gets a leading dot if it lacks one: `dotfiles/bashrc` maps to `$HOME/.bashrc`, and `dotfiles/config/app/.settings` maps to `$HOME/.config/app/.settings`. `dotfiles/.config/app/.settings` maps to the same destination; do not include both spellings.
+Both commands use the regular files already under `dotfiles/` as the list of paths to sync. Paths are walked recursively, including hidden entries, but `.dot-sync.*` directories are skipped. Only the first component gets a leading dot if it lacks one: `dotfiles/bashrc` maps to `$HOME/.bashrc`, and `dotfiles/config/app/.settings` maps to `$HOME/.config/app/.settings`. `dotfiles/.config/app/.settings` maps to the same destination; do not include both spellings. If any file maps to `$HOME/.dotfiles-backup` or below, the command rejects the entire batch.
 
 ## Review collected changes
 
@@ -19,6 +19,6 @@ Both commands use the regular files already under `dotfiles/` as the list of pat
 
 ## Platform and tests
 
-Requires Linux, Bash 5.2+, GNU findutils, and ACL-enabled GNU coreutils. Debian 13 is verified; Ubuntu 26.04 is a target but is not yet verified. macOS is unsupported.
+Requires Linux, Bash 5.2+, GNU findutils, GNU diffutils (`cmp`), and ACL-enabled GNU coreutils. Debian 13 is verified; Ubuntu 26.04 is a target but is not yet verified. macOS is unsupported.
 
 Run `./test_dot_sync.sh` from the repository root. It uses an isolated temporary home and does not touch your Git state.
