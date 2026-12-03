@@ -1,0 +1,23 @@
+[init]
+  defaultBranch = main
+[color]
+  diff=auto
+  status=auto
+[core]
+  editor=vim
+  quotepath=false
+  autocrlf=input
+[pull]
+  rebase=true
+[alias]
+  st=status
+  ci=commit
+  lg=log -p
+  lol=log --graph --decorate --pretty=oneline --abbrev-commit --all
+[user]
+  name=Example User
+  email=user@example.invalid
+;[http]
+;  proxy = socks5://127.0.0.1:1080
+;[https]
+;  proxy = socks5://127.0.0.1:1080

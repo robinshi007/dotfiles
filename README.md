@@ -12,6 +12,21 @@ Both commands use the regular files already under `dotfiles/` as the list of pat
 2. Check `git status --short` and `git diff -- dotfiles/` before collecting so you know which edits are already in the working tree. Run `./dot_collect.sh`, then `./dot_collect.sh -r` if the plan is right.
 3. Review `git diff -- dotfiles/` again before staging or committing collected changes. The scripts do not run Git.
 
+## Git and Vim
+
+The shared Git config uses `Example User <user@example.invalid>`. In each repository, set your own identity with `git config --local user.name "<your name>"` and `git config --local user.email "<your email>"`. Leave the placeholders in the managed config so collection does not copy your identity into this repository.
+
+`dotfiles/gitignore` maps to `~/.gitignore`, which Git does not use by default. If you do not already have a global ignore file configured and want to use this one, run `git config --global core.excludesFile "$HOME/.gitignore"`.
+
+Vim starts without downloading anything. To opt in to plugins, install vim-plug manually:
+
+```sh
+curl -fLo "$HOME/.vim/autoload/plug.vim" --create-dirs \
+  https://raw.githubusercontent.com/junegunn/vim-plug/master/plug.vim
+```
+
+Then open Vim, run `:PlugInstall`, and restart Vim.
+
 ## Safety and limits
 
 - Setup creates missing files and saves originals it will replace under `$HOME/.dotfiles-backup/batch.XXXXXXXX/`, preserving paths relative to `$HOME`. Collect makes no backup, skips missing home files with a warning, and does not discover new configs. Neither command deletes configs or rewrites identical files.

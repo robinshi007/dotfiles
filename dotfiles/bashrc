@@ -1,0 +1,268 @@
+# ~/.bashrc: executed by bash(1) for non-login shells.
+
+# If not running interactively, don't do anything
+case $- in
+    *i*) ;;
+      *) return;;
+esac
+
+# == opts
+export HISTCONTROL=ignoreboth
+export HISTSIZE=1000
+export HISTFILESIZE=2000
+export HISTTIMEFORMAT="%d/%m/%y %T "
+# append to the history file, don't overwrite it
+shopt -s histappend
+# check the window size after each command and, if necessary,
+shopt -s checkwinsize
+# case-insensitive globbing (used in pathname expansion)
+shopt -s nocaseglob
+# autocorrect typos in path names when using `cd`
+shopt -s cdspell
+# * `autocd`, e.g. `**/qux` will enter `./foo/bar/qux`
+# * recursive globbing, e.g. `echo **/*.txt`
+for option in autocd globstar; do
+    shopt -s "$option" 2>/dev/null
+done
+
+# == alias
+alias reload='source ~/.bashrc'
+alias ll='ls -lh'
+alias la='ls -Ah'   # show hidden
+alias lla='ls -Alh'
+alias ..='cd ..'
+alias ...='cd ../..'
+alias md='mkdir -p'
+alias cls='clear'
+# alias python='python3'
+
+# == export
+export EDITOR='vim'
+export OS_NAME=$(uname -s)
+export GO111MODULE=on
+# disable chsh -s /bin/zsh warning message
+export BASH_SILENCE_DEPRECATION_WARNING=1
+
+# == dircolor
+if [ $OS_NAME == "Linux" ];then
+  eval "$(dircolors -b ~/.dircolors)"
+  alias ls='ls --color=auto'
+elif [ $OS_NAME == "Darwin" ];then
+  eval "$(gdircolors -b ~/.dircolors)"
+  #alias ls='ls -FHG'
+  alias ls='ls -F --show-control-chars --color=auto'
+fi
+if command grep --color=auto -q '^$' <<< '' 2>/dev/null; then
+  alias grep='grep --color=auto'
+fi
+alias fgrep='grep -F'
+alias egrep='grep -E'
+
+# == prompt colors
+prompt_color() {
+  tput setaf "$1" 2>/dev/null || :
+}
+RESET=$(prompt_color 7)
+YELLOW=$(prompt_color 3)
+RED=$(prompt_color 1)
+MAGENTA=$(prompt_color 5)
+BLUE=$(prompt_color 4)
+CYAN=$(prompt_color 6)
+GREEN=$(prompt_color 2)
+BLACK=$(prompt_color 2)
+BLACK=$(prompt_color 0)
+WHITE=$(prompt_color 7)
+ORANGE=$(prompt_color 3)
+HAPPY_CHAR=":)"
+UNHAPPY_CHAR=":("
+
+style_reset="\[${RESET}\]"
+style_user="\[${RESET}${ORANGE}\]"
+style_host="\[${RESET}${MAGENTA}\]"
+style_path="\[${RESET}${GREEN}\]"
+style_char="\[${RESET}\]"
+style_branch="\[${CYAN}\]"
+style_smily="\[${GREEN}\]"
+style_smily_alt="\[${RED}\]"
+
+function prompt_smily()
+{
+    if [[ "$1" -eq 0 ]];then
+	echo -ne "${style_smily}${HAPPY_CHAR}"
+    else
+	echo -ne "${style_smily_alt}${UNHAPPY_CHAR}"
+    fi
+}
+# Git status.
+# Adapted from: https://github.com/cowboy/dotfiles/
+function prompt_git() {
+  local output
+  output="$(git branch 2>/dev/null | grep '^*' | tr -d '* ' | tr -d '\n')"
+  if [ -z "$output" ];then
+    echo -ne ""
+  else
+    echo -ne "($output)"
+  fi
+}
+function set_bash_prompt()
+{
+  local exit_status="$?"
+    history -a
+    PS1=""
+    PS1+="${style_reset}[${style_user}\u"
+    PS1+="${style_reset}@${style_host}\h"
+    PS1+="${style_char}: "
+    PS1+="${style_path}\w${style_reset}]"
+    PS1+="${style_branch}$(prompt_git)${style_reset}" # Git details
+    PS1+="$(prompt_smily $exit_status)"
+    PS1+="${style_char}\$${style_reset}"
+    PS2="> "
+    PS3="> "
+    PS4="+ "
+}
+case ${PROMPT_COMMAND-} in
+  set_bash_prompt|set_bash_prompt\;*) ;;
+  *)
+    if (( BASH_VERSINFO[0] > 5 || (BASH_VERSINFO[0] == 5 && BASH_VERSINFO[1] >= 1) )); then
+      PROMPT_COMMAND=(set_bash_prompt "${PROMPT_COMMAND[@]}")
+    else
+      PROMPT_COMMAND="set_bash_prompt${PROMPT_COMMAND:+; $PROMPT_COMMAND}"
+    fi
+    ;;
+esac
+
+# == functions
+ips()
+{
+  local addresses
+  if command -v ip >/dev/null 2>&1; then
+    addresses=$(ip -o -4 addr show) || return
+    awk '$4 {split($4, addr, "/"); print addr[1]}' <<< "$addresses"
+  elif command -v ifconfig >/dev/null 2>&1; then
+    addresses=$(ifconfig) || return
+    awk '$1 == "inet" {sub(/^addr:/, "", $2); print $2}' <<< "$addresses"
+  else
+    printf 'ips: ip or ifconfig is required\n' >&2
+    return 1
+  fi
+}
+# test on macos
+port_used(){
+  if [[ -n "$1" ]];then
+    echo $(sudo lsof -nP -iTCP:$1 | grep LISTEN)
+  else
+    echo "please provide the port number"
+  fi
+}
+docker_ip(){
+  local addresses
+  if ! command -v ip >/dev/null 2>&1; then
+    printf 'docker_ip: ip is required\n' >&2
+    return 1
+  fi
+  addresses=$(ip -o -4 addr show dev docker0) || return
+  awk '$4 {split($4, addr, "/"); print addr[1]}' <<< "$addresses"
+}
+
+mkcd()
+{
+    mkdir -p "$1"
+    cd "$1"
+}
+# git checkout next commit
+function gcn() {
+  git log --reverse --pretty=%H master | grep -A 1 $(git rev-parse HEAD) | tail -n1 | xargs git checkout
+}
+# git checkout previouscommit
+function gcp() {
+  git checkout HEAD^1
+}
+# git diff last two commits
+function gdl(){
+  git diff HEAD^1..HEAD
+}
+# git shortlog --summary
+function gsl(){
+  git shortlog -s -n
+}
+# git log one line
+function gll(){
+  git log --graph --pretty=format:'%Cred%h%Creset -%C(yellow)%d%Creset %s %Cgreen(%cr) %C(bold blue)<%an>%Creset' --abbrev-commit
+}
+# == PATH
+_dotfiles_prepend_path() {
+  case ":$PATH:" in
+    *":$1:"*) ;;
+    *) export PATH="$1:$PATH" ;;
+  esac
+}
+if [ -d "/usr/bin" ]; then
+  _dotfiles_prepend_path "/usr/sbin"
+fi
+if [ -d "$HOME/bin" ]; then
+    _dotfiles_prepend_path "$HOME/bin"
+fi
+if [ -d "$HOME/.local/bin" ]; then
+    _dotfiles_prepend_path "$HOME/.local/bin"
+fi
+# for mac os
+if [ $OS_NAME == "Darwin" ];then
+  if [ -d "/usr/local/opt/coreutils/libexec/gnubin" ];then
+    _dotfiles_prepend_path "/usr/local/opt/coreutils/libexec/gnubin"
+  fi
+  _dotfiles_prepend_path "$HOME/Library/Python/3.7/bin"
+  ulimit -n 10000  # for limit of file descriptors
+fi
+if [ -f "$HOME/.cargo/env" ] && [ -r "$HOME/.cargo/env" ]; then
+    . "$HOME/.cargo/env"
+fi
+if [ -d "$HOME/.cargo/bin" ]; then
+    _dotfiles_prepend_path "$HOME/.cargo/bin"
+fi
+if [[ -d /usr/local/go ]];then
+    export GOROOT=/usr/local/go
+    _dotfiles_prepend_path "$GOROOT/bin"
+    # go proxy
+    export GOPROXY=https://goproxy.cn,https://goproxy.io,direct
+fi
+ if [[ $(type go 2>/dev/null) ]] && [ -d "$HOME/go" ]; then
+     export GOPATH="$HOME/go"
+     _dotfiles_prepend_path "$GOPATH/bin"
+ fi
+
+# 3rd party init
+# nvm init
+if [[ -d "$HOME/.nvm" ]]; then
+  export NVM_DIR="$HOME/.nvm"
+  [[ -s "$NVM_DIR/nvm.sh" ]] && \. "$NVM_DIR/nvm.sh"  # This loads nvm
+  [[ -s "$NVM_DIR/bash_completion" ]] && \. "$NVM_DIR/bash_completion"  # This loads nvm bash_completion
+fi
+# bun
+if [[ -d "$HOME/.bun" ]]; then
+  export BUN_INSTALL="$HOME/.bun"
+  _dotfiles_prepend_path "$BUN_INSTALL/bin"
+fi
+# pyenv
+if [[ -d "$HOME/.pyenv" ]]; then
+  export PYENV_ROOT="$HOME/.pyenv"
+  [[ -d "$PYENV_ROOT/bin" ]] && _dotfiles_prepend_path "$PYENV_ROOT/bin"
+  eval "$(pyenv init - bash)"
+  # Load pyenv-virtualenv automatically
+  eval "$(pyenv virtualenv-init -)"
+fi
+unset -f _dotfiles_prepend_path
+
+if [ $OS_NAME == "Darwin" ];then
+  alias free="top -l 1 -s 0 | awk ' /Processes/ || /PhysMem/ || /Load Avg/{print}'"
+fi
+
+# local custom
+if [ -f ~/.bash_local ]; then
+  . ~/.bash_local
+fi
+
+
+#if [ -f ~/.fzf.bash ]; then
+  #. ~/.fzf.bash
+#fi
+# alias kubectl='minikube kubectl --'
