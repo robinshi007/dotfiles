@@ -1,0 +1,24 @@
+# Dotfiles
+
+## Preview and apply
+
+From the repository root, run `./dot_setup.sh` to preview copying `dotfiles/` to `$HOME`, or `./dot_collect.sh` to preview copying changes back. Preview does not write files; rerun the chosen command with `-r` to apply.
+
+Both commands use the regular files already under `dotfiles/` as the list of paths to sync. Paths are walked recursively, including hidden entries. Only the first component gets a leading dot if it lacks one: `dotfiles/bashrc` maps to `$HOME/.bashrc`, and `dotfiles/config/app/.settings` maps to `$HOME/.config/app/.settings`. `dotfiles/.config/app/.settings` maps to the same destination; do not include both spellings.
+
+## Review collected changes
+
+1. For a new config, manually copy the selected file from `$HOME` to its mapped path under `dotfiles/`. Review it for secrets, then stage or commit it as the initial baseline before collecting; plain `git diff` does not show untracked files.
+2. Check `git status --short` and `git diff -- dotfiles/` before collecting so you know which edits are already in the working tree. Run `./dot_collect.sh`, then `./dot_collect.sh -r` if the plan is right.
+3. Review `git diff -- dotfiles/` again before staging or committing collected changes. The scripts do not run Git.
+
+## Safety and limits
+
+- Setup creates missing files and saves originals it will replace under `$HOME/.dotfiles-backup/batch.XXXXXXXX/`, preserving paths relative to `$HOME`. Collect makes no backup, skips missing home files with a warning, and does not discover new configs. Neither command deletes configs or rewrites identical files.
+- Symlinks on managed paths, non-regular file entries, mapping collisions, and home targets inside the repository are rejected. The batch is not transactional: a failure can leave some changes applied. Avoid concurrent edits during a run.
+
+## Platform and tests
+
+Requires Linux, Bash 5.2+, GNU findutils, and ACL-enabled GNU coreutils. Debian 13 is verified; Ubuntu 26.04 is a target but is not yet verified. macOS is unsupported.
+
+Run `./test_dot_sync.sh` from the repository root. It uses an isolated temporary home and does not touch your Git state.
