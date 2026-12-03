@@ -65,26 +65,24 @@ sudo apt install ca-certificates git python3.13 python3.13-venv
 ```
 
 Install [uv](https://docs.astral.sh/uv/getting-started/installation/) on your
-regular user's `PATH`. As that user, clone the trusted repository (or use an
-existing checkout) and select a reviewed commit that contains **both the
-installer and the Python 3.13 migration**. Substitute your repository URL and
-the reviewed commit ID:
+regular user's `PATH`. Run both root-level scripts as that user, not with
+`sudo`. The trusted checkout's reviewed, committed `HEAD` is authoritative;
+staged, unstaged, and untracked changes are not deployed. Neither script runs
+`git pull` or changes the checked-out commit. Select the reviewed commit
+yourself before previewing either operation:
 
 ```sh
 git clone REPOSITORY_URL dotfiles
 cd dotfiles
 git checkout --detach REVIEWED_COMMIT
-cd lhm
-./scripts/install-cli.sh --dry-run
-./scripts/install-cli.sh
+./lhm_install.sh
+./lhm_install.sh -r
 /opt/lhm/bin/lhm --help
 ```
 
-You can also invoke the checkout's script by absolute path from another
-directory. `--dry-run` checks the build prerequisites and shows the commit
-without building, writing files, or calling sudo. The live installer uses uv
-to build a wheel from a `git archive` of that commit, ignoring working-tree
-changes; the unprivileged build may download build dependencies. Trust the
+Without `-r`, the installer previews the plan without building, writing files,
+or calling sudo. With `-r`, it uses uv to build a wheel from a `git archive`
+of that commit; the unprivileged build may download build dependencies. Trust the
 build tools and dependency sources as well as the checkout. Verify the displayed commit
 and wheel SHA-256 before typing `y` at the terminal. The digest binds the bytes
 installed by root to the approved wheel; it is not a release signature.
@@ -101,22 +99,73 @@ Python environment.
 Use `sudo /opt/lhm/bin/lhm …` for root commands, including live `apply`,
 `ssh-confirm`, `ssh-recover`, and `rollback`; `query` and `check` can run
 unprivileged. Use the actual trusted absolute path for a separate deployment.
-This is a first-install command: it refuses an existing `/opt/lhm`, including
-a symlink or an interrupted installation.
+`lhm_install.sh` is for a first install: it refuses an existing `/opt/lhm`,
+including a symlink or an interrupted installation.
 
 The CLI install does not provision, start, or replace either independent
 worker. Before live APT or SSH changes, provision the applicable worker below
 from the same reviewed release.
 
+### Update an existing CLI
+
+`lhm_update.sh` replaces only the CLI at `/opt/lhm/bin/lhm`. Use it only for a
+supported existing root-controlled Debian 13 installation at `/opt/lhm` using
+the system Python 3.13. It is not a first installer, a repair command, or a
+migration path for Python 3.15 or custom deployments.
+
+From the repository root, run `./lhm_update.sh` to preview the update. Before
+applying it in a maintenance window, pause LHM automation and let running LHM
+commands finish. Stop automatic upgrades if the APT worker is installed
+(including `apt-daily-upgrade.timer` if active), and let any running upgrade
+finish. Prevent new SSH transactions and perform the
+[pending-transaction check below](#provision-the-ssh-watchdog). Do not replace
+the CLI or watchdog until any pending transaction is resolved.
+
+Run `./lhm_update.sh -r` to apply. The script does not update the APT security
+worker or SSH watchdog. Coordinate and verify matching CLI and worker releases
+separately before resuming the affected operations; a stale worker can block
+live changes. A CLI rollback restores only the previous CLI, not either
+worker, system configuration, packages, or LHM state. If reverting the CLI,
+verify that the workers match it before resuming. `lhm rollback FILE` does not
+roll back the CLI itself.
+
+Each update prints the saved launcher path:
+`/opt/lhm/releases/RELEASE_ID/previous-lhm`. If you missed the output, inspect
+the interpreter path in the active `/opt/lhm/bin/lhm` to identify its release
+directory. Keep the prior venv at its original path; the saved launcher uses
+that absolute path.
+
+To restore the saved launcher, use the same maintenance window precautions
+above and ensure no installer or updater is running. As root, verify the
+launcher, backup, and venv paths are root-owned and not writable by group or
+others. Use real launcher files and directories, not symlinks, and verify
+that the backup points to the preserved venv. Substitute the actual release
+ID below. The copy is staged beside the active launcher and renamed atomically
+without moving either venv or consuming the backup:
+
+```sh
+(
+    set -eu
+    previous=/opt/lhm/releases/RELEASE_ID/previous-lhm
+    candidate=$(mktemp /opt/lhm/bin/.lhm-rollback.XXXXXXXX)
+    trap 'rm -f -- "$candidate"' EXIT
+    install -m 0755 -- "$previous" "$candidate"
+    sync -- "$candidate"
+    mv --no-copy -T -- "$candidate" /opt/lhm/bin/lhm
+    sync -- /opt/lhm/bin
+    /opt/lhm/bin/lhm --help
+)
+```
+
+If the restore reports an error, verify which launcher is active before
+resuming automation. The smoke test checks only the CLI; verify the applicable
+workers separately before resuming.
+
 ### Migrate an existing Python 3.15 deployment
 
-These scripts do not upgrade in place. In a maintenance window, pause LHM
-automation and stop automatic upgrades (including `apt-daily-upgrade.timer`
-if active). Let any running upgrade finish before proceeding.
-If an SSH watchdog is installed, prevent new transactions and follow the
-[pending-transaction check below](#provision-the-ssh-watchdog) before replacing
-the CLI or watchdog. Keep the old pair in place until any pending transaction
-is resolved.
+Do not use `lhm_update.sh` for this migration. Follow the
+[maintenance and transaction precautions above](#update-an-existing-cli)
+before replacing the old deployment.
 
 Preserve the old CLI and helpers for rollback in root-controlled storage.
 If `/opt/lhm` or `/opt/lhm-ssh-rollback` holds the old deployment, move it

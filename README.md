@@ -6,6 +6,10 @@ From the repository root, run `./dot_setup.sh` to preview copying `dotfiles/` to
 
 Both commands use the regular files already under `dotfiles/` as the list of paths to sync. Paths are walked recursively, including hidden entries, but `.dot-sync.*` directories are skipped. Only the first component gets a leading dot if it lacks one: `dotfiles/bashrc` maps to `$HOME/.bashrc`, and `dotfiles/config/app/.settings` maps to `$HOME/.config/app/.settings`. `dotfiles/.config/app/.settings` maps to the same destination; do not include both spellings. If any file maps to `$HOME/.dotfiles-backup` or below, the command rejects the entire batch.
 
+## LHM CLI
+
+`./lhm_install.sh` and `./lhm_update.sh` preview by default; `-r` applies the selected operation. See [LHM installation and updates](lhm/README.md#install) for prerequisites and update safety.
+
 ## Review collected changes
 
 1. For a new config, manually copy the selected file from `$HOME` to its mapped path under `dotfiles/`. Review it for secrets, then stage or commit it as the initial baseline before collecting; plain `git diff` does not show untracked files.
