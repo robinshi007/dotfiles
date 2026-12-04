@@ -567,12 +567,15 @@ distro archive keyring and signed Release metadata. The keyring package is
 source, Debian uses its security archive; Ubuntu uses its security archive or
 Ubuntu Ports depending on architecture.
 Refuse unsafe source options, failed refreshes and missing or unverified native
-indexes. A configured but unloaded `<component>/binary-all/Packages` target
-may be skipped only when the signed `Architectures` field lists the native
-architecture and either omits `all` or the signed
-`No-Support-for-Architecture-all` field opts `Packages` out. This exception
-does not relax signed SHA-256 and size checks for loaded indexes (including
-`binary-all`) or native index verification and enabled-component coverage.
+indexes. Missing indexes can still be verified by a signed empty SHA-256
+digest and zero size, or skipped if optional and absent from the signed
+checksums. A separate architecture-based exception applies to a configured
+but unloaded `<component>/binary-all/Packages` target when the signed
+`Architectures` field lists the native architecture and either omits `all`
+or the signed `No-Support-for-Architecture-all` field opts `Packages` out.
+This exception does not relax signed SHA-256 and size checks for loaded indexes
+(including `binary-all`) or native index verification and enabled-component
+coverage.
 Live apply may add `lhm-security.sources` only when a security source
 is absent and it can derive components from a distro-keyring-scoped base source.
 The scheduled worker requires an existing scoped source and does not create one.
