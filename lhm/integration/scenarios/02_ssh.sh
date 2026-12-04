@@ -58,10 +58,10 @@ fi
 
 # Even the test bypass cannot confirm from a real SSH session without a TTY.
 if out=$(ssh "${SSH_OPTS[@]}" -T -p 22345 -i /root/deploy deploy@127.0.0.1 \
-        LHM_CONFIRM_BYPASS=1 sudo -n /usr/local/bin/lhm ssh-confirm "$LHM_SSH_ID" </dev/null 2>&1); then
-    fail "ssh-confirm accepted the test bypass without a TTY"
+        "LHM_CONFIRM_BYPASS=1 sudo -n /usr/local/bin/lhm apply ssh-hardening confirm '$LHM_SSH_ID'" </dev/null 2>&1); then
+    fail "SSH hardening confirmation accepted the test bypass without a TTY"
 else
-    assert_contains "$out" "TTY" "ssh-confirm refuses a non-TTY even with the test bypass"
+    assert_contains "$out" "TTY" "SSH hardening confirmation refuses a non-TTY even with the test bypass"
 fi
 confirm_ssh_pending || finish
 

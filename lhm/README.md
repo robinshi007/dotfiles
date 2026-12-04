@@ -14,9 +14,9 @@ Safety-first design:
   requires separate approvals for installation and activation. A refused
   confirmation exits **3** (`ABORTED`), never 0. `LHM_CONFIRM_BYPASS=1`
   (exactly `1`, no padding) skips only the prompt on operations that support
-  the bypass for unattended root runs / CI. `ssh-confirm`, `ssh-recover`, and
-  `apply cleanup-services` and `apply swap` do not honor it, nor does `ssh-hardening` when
-  its plan includes chmod.
+  the bypass for unattended root runs / CI. SSH hardening confirmation and
+  recovery, `apply cleanup-services`, and `apply swap` do not honor it, nor
+  does `apply ssh-hardening` when its plan includes chmod.
 - **Backups before edits** — any modified file is backed up first (`name.ext.bak`,
   then `.bak.1`, `.bak.2`...; existing backups are never overwritten).
 - **Drop-in configs preferred** — sshd/sysctl/systemd/audit use `.d/` drop-ins
@@ -97,9 +97,10 @@ installation, then checks the packaged templates and runs `lhm --help` before
 allowing other users to access `/opt/lhm`. The published launcher keeps the
 caller's working directory but does not import from it or from the caller's
 Python environment.
-Use `sudo /opt/lhm/bin/lhm …` for root commands, including live `apply`,
-`ssh-confirm`, `ssh-recover`, and `rollback`; `query` and `check` can run
-unprivileged. Use the actual trusted absolute path for a separate deployment.
+Use `sudo /opt/lhm/bin/lhm …` for root commands, including live `apply`
+(also SSH hardening confirmation and recovery) and `rollback`; `query` and
+`check` can run unprivileged. Use the actual trusted absolute path for a
+separate deployment.
 `lhm_install.sh` is for a first install: it refuses an existing `/opt/lhm`,
 including a symlink or an interrupted installation.
 
@@ -269,11 +270,19 @@ files or modes are changed.
 Before redeploying either component, prevent new SSH transactions and verify
 as root that `/run/lhm-ssh-rollback/pending.json` is absent. If it exists or
 cannot be inspected, stop; never overwrite or delete the marker to proceed.
-When upgrading from protocol v4 to v5, leave the existing CLI and worker in
-place until any pending transaction is resolved.
+Before upgrading, resolve any pending transaction using the installed
+release's commands; leave the existing CLI and watchdog in place until then.
+After upgrading, use the `apply ssh-hardening confirm` and
+`apply ssh-hardening recover` subcommands; there are no legacy aliases.
 For a failed transaction, see [Recover a failed SSH transaction](#recover-a-failed-ssh-transaction).
 Preserve the previous runtime separately in a root-controlled location before
 provisioning the matching replacement.
+
+**Audit sudoers before updating.** Existing wildcard rules for
+`lhm apply ssh-hardening *` or `lhm apply *` can now also authorize `confirm`
+and `recover`. Narrow these rules before updating: authorize starting,
+confirming, and recovering transactions separately by role. Do not grant
+`recover` to a confirmation-only role.
 
 ## Usage
 
@@ -303,8 +312,8 @@ lhm apply updates [--security-only]
 lhm apply updates --maintenance-window 'Sun 03:00-04:00' --timezone UTC
 lhm apply ssh-user NAME --key FILE [--sudo]
 lhm apply ssh-hardening [--port 22345] [--ssh-user NAME] [--allow-user NAME]...
-lhm ssh-confirm ID              # from a new SSH key login on the target port
-lhm ssh-recover ID              # resolve a failed SSH transaction; use the console
+lhm apply ssh-hardening confirm ID  # from a new SSH key login on the target port
+lhm apply ssh-hardening recover ID  # resolve a failed SSH transaction; use the console
 lhm apply firewall [--allow PORT/PROTO]...
 lhm --dry-run apply firewall --docker-policy FILE
 lhm apply fail2ban [--bantime 8h] [--findtime 30m] [--maxretry 3] [--caddy-maxretry 5]
@@ -1149,7 +1158,7 @@ make sure it permits the target SSH port before starting.
    For a drop-in or permissions change, LHM arms and verifies a
    **10-minute systemd recovery timer** before writing the drop-in or changing
    modes, and prints the transaction ID. A failed or unknown timer check
-   blocks the change. A permissions-only change still requires `ssh-confirm`
+   blocks the change. A permissions-only change still requires confirmation
    from a fresh key login, even though sshd is not reloaded.
 2. After local verification, apply immediately prints the client command to
    stderr and waits in the original terminal. Leave it running. In a second
@@ -1161,7 +1170,7 @@ make sure it permits the target SSH port before starting.
    to run confirmation via sudo. For example:
 
    ```sh
-   ssh -tt -o ControlPath=none -o PreferredAuthentications=publickey -p 22345 admin@HOST 'sudo --preserve-env=SSH_CONNECTION /opt/lhm/bin/lhm ssh-confirm ID'
+   ssh -tt -o ControlPath=none -o PreferredAuthentications=publickey -p 22345 admin@HOST 'sudo --preserve-env=SSH_CONNECTION /opt/lhm/bin/lhm apply ssh-hardening confirm ID'
    ```
 
     `/opt/lhm/bin/lhm` is the Debian 13 installer's path. If deployed
@@ -1170,7 +1179,7 @@ make sure it permits the target SSH port before starting.
     sudo and preserves the remote session's `SSH_CONNECTION`. Add
    `-i ~/.ssh/admin_ed25519` before the destination if you need a specific
    key, and `-v` to see which authentication method was used. Verify the
-   target port and key login, then answer the single `ssh-confirm` prompt with
+   target port and key login, then answer the single confirmation prompt with
    `y`; there is no bypass.
 
    If the CLI path is hard to quote inside the one-liner or sudo relies on
@@ -1181,7 +1190,7 @@ make sure it permits the target SSH port before starting.
    ```sh
    ssh -tt -o ControlPath=none -o PreferredAuthentications=publickey -p 22345 admin@HOST
    # In the new server shell, with the actual trusted path and transaction ID:
-   sudo --preserve-env=SSH_CONNECTION '/opt/lhm custom/bin/lhm' ssh-confirm ID
+   sudo --preserve-env=SSH_CONNECTION '/opt/lhm custom/bin/lhm' apply ssh-hardening confirm ID
    ```
 
    If the existing sudo policy already keeps `SSH_CONNECTION` with `env_keep`,
@@ -1206,8 +1215,8 @@ check; it does not prove the actual destination port, key or authentication
 factor. Verify the target port and key from the client. If an old SSH session
 is available, keep it until the original apply reports verified confirmation.
 Pressing Ctrl-C while apply waits exits **130** without disarming the watchdog.
-Killing the separate `ssh-confirm` during finalization is different: the timer
-may already be stopped, but a durable `failed` marker was written before
+Killing the separate confirmation command during finalization is different:
+the timer may already be stopped, but a durable `failed` marker was written before
 disarming. If that marker remains, use the recovery procedure below. Watchdog
 protection is **same-boot only**; do not reboot while confirmation is pending.
 LHM records the original modes and inode identities, then journals intent
@@ -1250,7 +1259,7 @@ journal on failure.
 ### Recover a failed SSH transaction
 
 If LHM reports a failed transaction (for example, `pending (failed)`), the
-outcome has not been finalized and `ssh-confirm` cannot be retried. This does
+outcome has not been finalized and confirmation cannot be retried. This does
 not diagnose an account or SSH key problem. The service journal may be empty
 if the worker never ran. Check the original apply and confirmation output,
 including stderr, as well as the service journal.
@@ -1269,13 +1278,13 @@ An expired transient unit may no longer appear in `systemctl`; check the
 journal. You may need to fix the underlying problem before retrying. Stay in the
 current boot and leave `pending.json` untouched.
 
-`ssh-recover` checks the matching failed marker for a terminal receipt. A valid
+Recovery checks the matching failed marker for a terminal receipt. A valid
 receipt lets it finish cleanup after verifying the timer is inactive, without
 replaying confirmation or rollback. With no receipt it attempts the original
 rollback. An invalid receipt blocks recovery; leave the marker and receipt
 untouched and investigate.
 
-If an SSH permission change was attempted, `ssh-recover` requires a verified
+If an SSH permission change was attempted, recovery requires a verified
 Linux console, virtual terminal or serial console (not an SSH PTY), even for
 receipt cleanup. If rollback requires restoring modes, quiesce all writers
 to the account's home and key paths. Compare the reported device, inode, owner, group
@@ -1285,14 +1294,14 @@ Review the file contents for untrusted keys. For each attempted inode, if its
 identity matches and the recorded original mode is still safe, leave it alone
 if already at that mode or restore it with the printed `chmod MODE -- PATH`
 as the owning account. Do not chmod a replacement or an unattempted file.
-`ssh-recover` on the console verifies the restored modes and finishes the
-original rollback without chmod. If identity or safety cannot be verified,
+The recovery command on the console verifies the restored modes and finishes
+the original rollback without chmod. If identity or safety cannot be verified,
 stop and keep the marker for manual investigation.
 
 Using the absolute path to your trusted CLI, run:
 
 ```sh
-sudo /opt/lhm/bin/lhm ssh-recover ID
+sudo /opt/lhm/bin/lhm apply ssh-hardening recover ID
 ```
 
 For permission recovery, run the same command without `sudo` from the root
@@ -1304,8 +1313,8 @@ verified, the pending marker is retained. If LHM refuses an unsafe drop-in or
 backup, investigate from the console; do not change ownership or permissions
 just to bypass the refusal.
 
-If the installed CLI lacks `ssh-recover`, independently deploy a trusted,
-root-controlled CLI from this release at a separate path and use that path
+If the installed release has no recovery command, independently deploy a
+trusted, root-controlled CLI from this release at a separate path and use it
 for the command. It can retry recovery from a compatible v1 marker in the same
 boot, even if the marker lacks the SSH session freshness field used for
 confirmation. Do not replace the installed CLI or worker, and do not edit or

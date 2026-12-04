@@ -35,8 +35,8 @@ lhm apply updates [--security-only]
 lhm apply updates --maintenance-window 'Sun 03:00-04:00' --timezone UTC
 lhm apply ssh-user NAME --key FILE [--sudo]
 lhm apply ssh-hardening [--port 22345] [--ssh-user NAME] [--allow-user NAME]...
-lhm ssh-confirm ID                           # accept a pending live SSH change
-lhm ssh-recover ID                           # resolve a failed SSH transaction
+lhm apply ssh-hardening confirm ID           # accept a pending live SSH change
+lhm apply ssh-hardening recover ID           # resolve a failed SSH transaction
 lhm apply firewall [--allow PORT/PROTO]...   # 22345/tcp pre-allowed by default
 lhm --dry-run apply firewall --docker-policy FILE
 lhm apply fail2ban [--bantime 8h] [--findtime 30m] [--maxretry 3] [--caddy-maxretry 5]
@@ -255,7 +255,7 @@ For `apply cleanup-services`, selecting units is input to the plan, not confirma
 `LHM_CONFIRM_BYPASS=1` (env, exact value `1`) skips the single confirmation prompt
 where supported for unattended root runs and the integration suite
 (`lhm/integration/`). It is not a CLI flag and never bypasses the idempotency
-check or the dry-run guarantee. `ssh-confirm`, `ssh-recover`,
+check or the dry-run guarantee. SSH hardening confirmation and recovery,
 `apply cleanup-services`, `apply swap`, SSH chmod plans, and both phases of
 the missing-UFW workflow do not honor it.
 
@@ -381,11 +381,11 @@ not actual activation after reboot.
    keep that console available. The console and unit state are checked before
    confirmation and again before chmod; confirmation bypass is disabled.
    Permission-only transactions do not reload sshd, but still require a fresh
-   login and `ssh-confirm`. Recovery never chmods or widens permissions. After a
+   login and confirmation. Recovery never chmods or widens permissions. After a
    journaled chmod attempt, automatic recovery can restore sshd but retains the
    failed marker and reports the targets for manual review. On an independent
    Linux console, the operator can restore the recorded original modes of
-   attempted inodes after verifying identity and safety; `ssh-recover`
+   attempted inodes after verifying identity and safety; the recovery command
    verifies the modes and finishes rollback without chmod.
    Do not modify replacements or unattempted targets.
 
@@ -400,8 +400,9 @@ not actual activation after reboot.
    (see [README](README.md#provision-the-ssh-watchdog)).
    Arming requires matching protocol, schema and source fingerprint. This
    worker uses protocol v5 (previously v4); the journal schema remains v1.
-   Leave the installed CLI and worker in place until any pending transaction
-   has been resolved before upgrading both to the matching release.
+   Resolve any pending transaction with the installed release's commands before
+   upgrading the CLI and worker to a matching release. The new commands have
+   no legacy aliases.
 
    Have local or out-of-band console access and keep any old SSH session open.
    As soon as local verification succeeds, apply flushes a client command to
@@ -413,18 +414,19 @@ not actual activation after reboot.
    path. The quoted remote command runs the authorized CLI directly through
    sudo and preserves the new session's `SSH_CONNECTION`. The new login is
    an operator test, not another CLI prompt.
-   `ssh-confirm` requires root via an authorized administrator, a TTY, and one
-   exact `y`, with no bypass. It checks the stock OpenSSH process ancestry for
-   a transport that started strictly after local verification in this boot. It
-   rechecks the transaction, reported target port and local listener before
-   accepting. Neither the apply output nor `SSH_CONNECTION` proves the actual
-   destination port or that public-key authentication took place.
+   `lhm apply ssh-hardening confirm ID` requires root via an authorized
+   administrator, a TTY, and one exact `y`, with no bypass. It checks the
+   stock OpenSSH process ancestry for a transport that started strictly after
+   local verification in this boot. It rechecks the transaction, reported
+   target port and local listener before accepting. Neither the apply output
+   nor `SSH_CONNECTION` proves the actual destination port or that
+   public-key authentication took place.
 
    Terminal outcome receipts are retained for each transaction ID in the
    current boot. The original apply requires verified confirmation for its own
    ID and boot to exit zero; an absent pending marker is not proof of success.
    Verified rollback and unknown outcomes exit nonzero. Ctrl-C during this wait
-   exits 130 without disarming the watchdog. In contrast, `ssh-confirm` durably
+   exits 130 without disarming the watchdog. In contrast, confirmation durably
    writes a `failed` marker before it stops the timer; killing confirmation
    can leave that marker with the timer already stopped.
 5. Firewall order: probe the ports sshd listens on NOW (`ss -tlnp`, fallback
@@ -502,10 +504,11 @@ not actual activation after reboot.
    Corrupt recovery state or external drift in the managed configuration
    instead retains the pending marker for manual recovery without overwriting
    external changes or triggering a restart loop. The `failed` phase blocks
-   `ssh-confirm` until the transaction is resolved; it does not diagnose an
+   confirmation until the transaction is resolved; it does not diagnose an
    account or SSH key problem. Check the apply and confirmation output
    (including stderr) and the current boot's journal for `lhm-ssh-rollback-<id>.service`.
-   `ssh-recover ID` requires root, a TTY, and one exact `y` with no bypass.
+   `lhm apply ssh-hardening recover ID` requires root, a TTY, and one exact `y`
+   with no bypass.
    For a matching failed transaction in the same boot, it finalizes a valid
    receipt after verifying the timer is inactive, without replaying confirmation
    or rollback. If no receipt exists, it attempts the original rollback. An
@@ -739,7 +742,7 @@ lhm/tests/*                   # host-management commands use a fake runner
 - `--dry-run` performs zero writes (tested).
 - Non-TTY apply fails closed (tested).
 - `LHM_CONFIRM_BYPASS=1` skips only the single prompt where supported; it
-  never skips the `ssh-confirm` or `ssh-recover` prompt.
+  never skips the SSH hardening confirmation or recovery prompt.
 - Backup naming/rotation tested; marked-block append idempotency tested.
 - sshd drop-in content validated against `sshd -T` semantics in unit tests.
 - `lhm/integration/run.sh` runs the scenarios against real Ubuntu containers

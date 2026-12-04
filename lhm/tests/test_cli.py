@@ -14,6 +14,8 @@ from lhm.core.confirm import BYPASS_ENV
 from lhm.core.report import Status, StepResult
 from lhm.core.runner import Runner
 
+SSH_HARDENING = ("apply", "ssh-hardening")
+
 
 @pytest.fixture(autouse=True)
 def _isolate_ssh_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -553,12 +555,12 @@ def test_apply_ssh_hardening_dry_run_prints_banner_and_port(
     assert "Port 22345" in out
     assert "SSH permissions account: ops" in out
     assert "key validation deferred until live apply" in out
-    assert "ssh-confirm" not in out
+    assert "apply ssh-hardening confirm" not in out
     assert cli.main(["apply", "ssh-hardening", "--dry-run", "--json"]) == 0
     output = capsys.readouterr()
     assert all(step["status"] == "PLANNED" for step in json.loads(output.out))
     assert "Port 22345" in output.err
-    assert "ssh-confirm" not in output.out + output.err
+    assert "apply ssh-hardening confirm" not in output.out + output.err
     assert fake_exec.calls == []
     wait.assert_not_called()
 
@@ -568,35 +570,109 @@ def test_apply_ssh_hardening_forwards_ssh_user(monkeypatch: pytest.MonkeyPatch) 
     monkeypatch.setattr(cli, "_run_module", run_module)
     runner = Runner(dry_run=True)
     monkeypatch.setattr(cli, "Runner", lambda **_kwargs: runner)
-    args = ["apply", "ssh-hardening", "--ssh-user", "ops", "--allow-user", "audit", "--dry-run"]
+    args = [
+        *SSH_HARDENING,
+        "--ssh-user=ops",
+        "--allow-user=audit",
+        "--allow-user=admin",
+        "--port=2200",
+        "--dry-run",
+    ]
     assert cli.main(args) == cli.EXIT_OK
     run_module.assert_called_once_with(
         "ssh",
         runner,
         False,
         command="ssh-hardening",
-        port=22345,
-        allow_users=["audit"],
+        port=2200,
+        allow_users=["audit", "admin"],
         ssh_user="ops",
     )
 
 
+def test_ssh_watchdog_help_exposes_only_nested_actions(capsys: pytest.CaptureFixture[str]) -> None:
+    with pytest.raises(SystemExit, match="^0$"):
+        cli.main(["--help"])
+    help_text = capsys.readouterr().out
+    assert "ssh-confirm" not in help_text and "ssh-recover" not in help_text
+
+    with pytest.raises(SystemExit, match="^0$"):
+        cli.main([*SSH_HARDENING, "--help"])
+    help_text = capsys.readouterr().out
+    assert "omit to apply hardening" in help_text
+    assert "confirm an SSH watchdog" in help_text
+    assert "recover a failed or interrupted SSH watchdog" in help_text
+    assert all(flag in help_text for flag in ("--port", "--allow-user", "--ssh-user"))
+
+    for action in ("confirm", "recover"):
+        with pytest.raises(SystemExit, match="^0$"):
+            cli.main([*SSH_HARDENING, action, "--help"])
+        help_text = capsys.readouterr().out
+        assert f"usage: lhm apply ssh-hardening {action}" in help_text
+        assert "ID" in help_text
+        assert all(flag in help_text for flag in ("--dry-run", "--json", "--verbose", "--color"))
+        assert all(flag not in help_text for flag in ("--port", "--allow-user", "--ssh-user"))
+
+
+@pytest.mark.parametrize("action", ["confirm", "recover"])
+def test_ssh_watchdog_rejects_old_commands_and_missing_id(
+    action: str, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    runner = Mock(side_effect=AssertionError("usage errors must not reach the runner"))
+    monkeypatch.setattr(cli, "Runner", runner)
+    with pytest.raises(SystemExit, match=f"^{cli.EXIT_USAGE}$"):
+        cli.main([f"ssh-{action}", "txid", "--dry-run"])
+    assert "invalid choice" in capsys.readouterr().err
+    with pytest.raises(SystemExit, match=f"^{cli.EXIT_USAGE}$"):
+        cli.main([*SSH_HARDENING, action, "--dry-run"])
+    assert "the following arguments are required: ID" in capsys.readouterr().err
+    runner.assert_not_called()
+
+
+@pytest.mark.parametrize("action", ["confirm", "recover"])
+@pytest.mark.parametrize("before_action", [True, False])
 @pytest.mark.parametrize(
-    ("command", "operation", "hint"),
+    "hardening_args",
+    [("--port", "22345"), ("--port=22345",), ("--allow-user", "audit"), ("--ssh-user=ops",)],
+)
+def test_ssh_watchdog_rejects_explicit_hardening_flags(
+    action: str,
+    before_action: bool,
+    hardening_args: tuple[str, ...],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    runner = Mock(side_effect=AssertionError("usage errors must not reach the runner"))
+    monkeypatch.setattr(cli, "Runner", runner)
+    transaction = (action, "txid")
+    tail = (*hardening_args, *transaction) if before_action else (*transaction, *hardening_args)
+    with pytest.raises(SystemExit, match=f"^{cli.EXIT_USAGE}$"):
+        cli.main([*SSH_HARDENING, *tail, "--dry-run"])
+    assert hardening_args[0].split("=", 1)[0] in capsys.readouterr().err
+    runner.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("action", "operation", "hint"),
     [
-        ("ssh-confirm", "confirm_watchdog", "independent, non-multiplexed SSH key login"),
-        ("ssh-recover", "recover_failed_watchdog", "console: your SSH connection may drop"),
+        ("confirm", "confirm_watchdog", "independent, non-multiplexed SSH key login"),
+        ("recover", "recover_failed_watchdog", "console: your SSH connection may drop"),
     ],
 )
 @pytest.mark.parametrize(
-    ("args", "exit_code", "status"),
-    [([], cli.EXIT_FAIL, "FAIL"), (["--dry-run"], cli.EXIT_OK, "PLANNED")],
+    ("placement", "exit_code", "status"),
+    [
+        (None, cli.EXIT_FAIL, "FAIL"),
+        ("global", cli.EXIT_OK, "PLANNED"),
+        ("hardening", cli.EXIT_OK, "PLANNED"),
+        ("action", cli.EXIT_OK, "PLANNED"),
+    ],
 )
 def test_ssh_watchdog_root_gate_and_dry_run(
-    command: str,
+    action: str,
     operation: str,
     hint: str,
-    args: list[str],
+    placement: str | None,
     exit_code: int,
     status: str,
     monkeypatch: pytest.MonkeyPatch,
@@ -608,33 +684,49 @@ def test_ssh_watchdog_root_gate_and_dry_run(
     monkeypatch.setattr(cli, "is_root", is_root)
     monkeypatch.setattr(cli, "confirm_once", confirm)
     monkeypatch.setattr(cli.ssh_module, operation, dispatch)
-    assert cli.main([command, "txid", "--json", *args]) == exit_code
+    runner = Mock(wraps=Runner)
+    configure = Mock(wraps=cli.colors.configure)
+    monkeypatch.setattr(cli, "Runner", runner)
+    monkeypatch.setattr(cli.colors, "configure", configure)
+    args = [*SSH_HARDENING, action, "txid"]
+    flags = ["--dry-run", "--verbose", "--color", "never", "--json"]
+    if placement is None:
+        args.append("--json")
+    else:
+        offset = {"global": 0, "hardening": 2, "action": 4}[placement]
+        args[offset:offset] = flags
+    assert cli.main(args) == exit_code
     captured = capsys.readouterr()
     (step,) = json.loads(captured.out)
-    assert step["name"] == command
+    assert step["name"] == f"ssh-{action}"
     assert step["status"] == status
-    if args:
+    if placement is not None:
+        runner.assert_called_once_with(dry_run=True, verbose=True)
+        configure.assert_called_once_with("never", verbose=True, quiet=True)
         is_root.assert_not_called()
         assert "txid" in step["detail"]
         assert hint in step["detail"]
         assert captured.err == ""
-        if command == "ssh-recover":
+        if action == "recover":
             assert "failed or interrupted" in step["detail"]
             assert "restore pre-change SSH configuration and listeners" in step["detail"]
             assert "finalize a verified outcome" in step["detail"]
     else:
-        assert "requires root" in step["detail"]
+        assert f"apply ssh-hardening {action} requires root" in step["detail"]
     confirm.assert_not_called()
     dispatch.assert_not_called()
 
 
 @pytest.mark.parametrize(
-    ("command", "operation"),
-    [("ssh-confirm", "confirm_watchdog"), ("ssh-recover", "recover_failed_watchdog")],
+    ("action", "operation"),
+    [("confirm", "confirm_watchdog"), ("recover", "recover_failed_watchdog")],
 )
-@pytest.mark.parametrize(("tty", "answers"), [(False, []), (True, ["n"]), (True, [EOFError()])])
+@pytest.mark.parametrize(
+    ("tty", "answers"),
+    [(False, []), (True, ["n"]), (True, ["Y"]), (True, ["y "]), (True, [EOFError()])],
+)
 def test_ssh_watchdog_aborts_without_tty_or_confirmation_even_with_bypass(
-    command: str,
+    action: str,
     operation: str,
     tty: bool,
     answers: list[str | EOFError],
@@ -649,7 +741,7 @@ def test_ssh_watchdog_aborts_without_tty_or_confirmation_even_with_bypass(
     monkeypatch.setattr("builtins.input", prompt)
     monkeypatch.setattr(cli.ssh_module, operation, dispatch)
 
-    assert cli.main([command, "txid", "--json"]) == cli.EXIT_ABORT
+    assert cli.main([*SSH_HARDENING, action, "txid", "--json"]) == cli.EXIT_ABORT
     captured = capsys.readouterr()
     assert json.loads(captured.out)[0]["status"] == "ABORTED"
     assert BYPASS_ENV not in captured.err
@@ -657,27 +749,40 @@ def test_ssh_watchdog_aborts_without_tty_or_confirmation_even_with_bypass(
     dispatch.assert_not_called()
 
 
-def test_ssh_recover_aborts_if_confirmation_is_interrupted(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+@pytest.mark.parametrize(
+    ("action", "operation", "exit_code"),
+    [("confirm", "confirm_watchdog", 130), ("recover", "recover_failed_watchdog", cli.EXIT_ABORT)],
+)
+def test_ssh_watchdog_preserves_interrupted_confirmation_result(
+    action: str,
+    operation: str,
+    exit_code: int,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
     monkeypatch.setattr(cli, "is_root", lambda: True)
     monkeypatch.setattr("sys.stdin.isatty", lambda: True)
     prompt = Mock(side_effect=KeyboardInterrupt)
     dispatch = Mock()
     monkeypatch.setattr("builtins.input", prompt)
-    monkeypatch.setattr(cli.ssh_module, "recover_failed_watchdog", dispatch)
+    monkeypatch.setattr(cli.ssh_module, operation, dispatch)
 
-    assert cli.main(["ssh-recover", "txid", "--json"]) == cli.EXIT_ABORT
-    assert json.loads(capsys.readouterr().out)[0]["status"] == "ABORTED"
+    assert cli.main([*SSH_HARDENING, action, "txid", "--json"]) == exit_code
+    captured = capsys.readouterr()
+    if action == "recover":
+        assert json.loads(captured.out)[0]["status"] == "ABORTED"
+    else:
+        assert captured.out == ""
+        assert "lhm: interrupted" in captured.err
     prompt.assert_called_once()
     dispatch.assert_not_called()
 
 
 @pytest.mark.parametrize(
-    ("command", "operation", "hint"),
+    ("action", "operation", "hint"),
     [
-        ("ssh-confirm", "confirm_watchdog", "independent, non-multiplexed SSH key login"),
-        ("ssh-recover", "recover_failed_watchdog", "console: your SSH connection may drop"),
+        ("confirm", "confirm_watchdog", "independent, non-multiplexed SSH key login"),
+        ("recover", "recover_failed_watchdog", "console: your SSH connection may drop"),
     ],
 )
 @pytest.mark.parametrize(
@@ -685,11 +790,12 @@ def test_ssh_recover_aborts_if_confirmation_is_interrupted(
     [
         (Status.CHANGED, "CHANGED", cli.EXIT_OK),
         (Status.FAIL, "FAIL", cli.EXIT_FAIL),
+        (Status.ABORTED, "ABORTED", cli.EXIT_ABORT),
         ("exception", "FAIL", cli.EXIT_FAIL),
     ],
 )
 def test_ssh_watchdog_dispatches_after_one_confirmation_and_reports_result(
-    command: str,
+    action: str,
     operation: str,
     hint: str,
     outcome: str,
@@ -716,14 +822,16 @@ def test_ssh_watchdog_dispatches_after_one_confirmation_and_reports_result(
         calls.append(txid)
         if outcome == "exception":
             raise cli.ssh_watchdog.WatchdogError("invalid watchdog state")
-        return [StepResult(command, Status(outcome), "result from watchdog")]
+        return [StepResult(operation, Status(outcome), "result from watchdog")]
 
     monkeypatch.setattr(cli.ssh_module, operation, dispatch)
-    assert cli.main([command, "txid", "--json"]) == exit_code
+    assert cli.main([*SSH_HARDENING, action, "txid", "--json"]) == exit_code
     captured = capsys.readouterr()
     (step,) = json.loads(captured.out)
     detail = "invalid watchdog state" if outcome == "exception" else "result from watchdog"
-    assert step == {"name": command, "status": status, "detail": detail}
+    name = f"ssh-{action}" if outcome == "exception" else operation
+    assert step == {"name": name, "status": status, "detail": detail}
+    assert f"Plan (apply ssh-hardening {action}):" in captured.err
     assert hint in captured.err
     assert "Apply this plan?" in captured.err
     prompt.assert_called_once()

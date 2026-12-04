@@ -153,6 +153,7 @@ def test_ambiguous_disarm_leaves_failed_marker_and_no_receipt(
     assert list(state.iterdir()) == [state / "pending.json"]
     status, detail = wait(ticket, clock)
     assert status is Status.FAIL and "recovery required" in detail
+    assert f"`lhm apply ssh-hardening recover {TXID}`" in detail
     assert "rolled back" not in detail
 
 

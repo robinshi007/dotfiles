@@ -3076,7 +3076,7 @@ def awaiting_watchdog(
     assert pending is not None and pending.phase == "awaiting-confirm"
     assert pending.data["freshness"] == [BOOT_ID, watchdog.cutoff_tick]
     waiting = capsys.readouterr()
-    assert f"lhm ssh-confirm {pending.id}" in waiting.err
+    assert f"lhm apply ssh-hardening confirm {pending.id}" in waiting.err
     assert "60s until automatic rollback" in waiting.err
     assert "ssh -tt" not in waiting.out
     assert watchdog.arms == 1 and watchdog.clears == 0
@@ -3156,7 +3156,9 @@ def test_hardening_reports_one_client_command_with_direct_sudo_target(
         remote_connection,
         "--preserve-env=SSH_CONNECTION",
         "/opt/lhm/bin/lhm",
-        "ssh-confirm",
+        "apply",
+        "ssh-hardening",
+        "confirm",
         watchdog.pending.id,
     ]
 
@@ -3198,7 +3200,7 @@ def test_hardening_json_waits_for_the_terminal_result(
         early = capsys.readouterr()
         assert not early.out
         assert "Run now from a second terminal" in early.err
-        assert f"lhm ssh-confirm {pending.id}" in early.err
+        assert f"lhm apply ssh-hardening confirm {pending.id}" in early.err
         with locked_target(ssh.SSHD_DROPIN):
             pass  # Verify the waiter does not hold the writer's lock.
         if outcome == "interrupted":
@@ -3311,7 +3313,7 @@ def test_watchdog_confirmation_rejects_unverified_sessions_or_state(
     if retry:
         assert lines[0].endswith(
             "robin@HOST 'sudo --preserve-env=SSH_CONNECTION "
-            f"/opt/lhm/bin/lhm ssh-confirm {txid}'"
+            f"/opt/lhm/bin/lhm apply ssh-hardening confirm {txid}'"
         )
     if retry or case == "already-expired":
         assert len(runner.history) == history  # No NSS, sshd or listener probes.
@@ -3329,7 +3331,7 @@ def test_watchdog_rejects_old_transport_even_if_original_ssh_connection_was_miss
     assert results[0].status is Status.FAIL and "predates" in results[0].detail
     assert "\nssh -tt -o ControlPath=none " in results[0].detail
     assert "robin@HOST 'sudo --preserve-env=SSH_CONNECTION " in results[0].detail
-    assert f"/opt/lhm/bin/lhm ssh-confirm {txid}'" in results[0].detail
+    assert f"/opt/lhm/bin/lhm apply ssh-hardening confirm {txid}'" in results[0].detail
     assert watchdog.freshness_checks == [(BOOT_ID, watchdog.cutoff_tick, "robin")]
     assert watchdog.pending is not None and watchdog.clears == 0
     watchdog.transport_tick = watchdog.cutoff_tick + 1
@@ -3424,7 +3426,7 @@ def test_watchdog_confirmation_directs_failed_transaction_to_recovery(
         assert "console" in failure.detail
         assert f"journalctl -u lhm-ssh-rollback-{txid}.service" in failure.detail
         assert "original apply output/stderr" in failure.detail
-        assert f"lhm ssh-recover {txid}" in failure.detail
+        assert f"lhm apply ssh-hardening recover {txid}" in failure.detail
 
 
 @pytest.mark.parametrize("source", ["foreground", "worker"])
@@ -3651,7 +3653,7 @@ def test_foreground_watchdog_recovery_retries_legacy_failed_transaction(
     assert [step.status for step in results] == [Status.SKIPPED, Status.FAIL, Status.FAIL]
     assert "previous listener not verified" in results[1].detail
     assert "console" in results[-1].detail and "journalctl" in results[-1].detail
-    assert f"lhm ssh-recover {txid}" in results[-1].detail
+    assert f"lhm apply ssh-hardening recover {txid}" in results[-1].detail
     assert watchdog.pending == failed and watchdog.clears == 0
     assert [entry.cmd for entry in runner.history[history:]].count(SSH_SERVICE_RELOAD) == 1
 
@@ -3698,7 +3700,8 @@ def test_foreground_watchdog_recovery_refuses_without_a_matching_failed_marker(
     result = ssh.recover_failed_watchdog(runner, requested)[0]
 
     assert result.status is Status.FAIL and expected in result.detail
-    assert "lhm ssh-recover " not in result.detail and "../foreign" not in result.detail
+    assert "lhm apply ssh-hardening recover " not in result.detail
+    assert "../foreign" not in result.detail
     assert watchdog.pending == marker and watchdog.clears == 0
     assert ssh.SSHD_DROPIN.read_bytes() == candidate
     assert runner.history == [] and runner.planned == []
@@ -3738,7 +3741,7 @@ def test_foreground_watchdog_recovery_leaves_state_untouched_on_conflict(
             assert all("private-manifest-value" not in step.detail for step in results)
 
     assert results[-1].status is Status.FAIL
-    assert f"lhm ssh-recover {txid}" in results[-1].detail
+    assert f"lhm apply ssh-hardening recover {txid}" in results[-1].detail
     assert watchdog.pending == failed and watchdog.clears == 0
     assert ssh.SSHD_DROPIN.read_bytes() == candidate and len(runner.history) == history
 

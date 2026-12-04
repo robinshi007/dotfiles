@@ -93,7 +93,7 @@ def transport(
         _process(proc, 50, 40, 120, 1000, "-bash")
         _process(proc, 60, 50, 121, 1000, "sudo")
         _process(proc, 70, 60, 122, 0, "sudo")
-        _process(proc, 80, 70, 123, 0, "lhm ssh-confirm")
+        _process(proc, 80, 70, 123, 0, "lhm apply ssh-hardening confirm")
 
     return build
 

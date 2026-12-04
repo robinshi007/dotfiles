@@ -932,7 +932,8 @@ def wait_for_outcome(
                     step,
                     Status.FAIL,
                     f"{ticket.txid}: watchdog failed; recovery required "
-                    f"(check the watchdog journal and run `lhm ssh-recover {ticket.txid}` "
+                    "(check the watchdog journal and run "
+                    f"`lhm apply ssh-hardening recover {ticket.txid}` "
                     "from the local console once blockers are resolved)",
                 )
             return StepResult(step, Status.FAIL, f"{ticket.txid}: watchdog outcome unverified")

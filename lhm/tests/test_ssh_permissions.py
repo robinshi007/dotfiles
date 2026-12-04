@@ -201,7 +201,7 @@ def test_modes_only_uses_sudo_nss_home_with_one_confirmation(
         hint = capsys.readouterr().err
         assert "\nssh -tt -o ControlPath=none " in hint
         assert "operator@HOST 'sudo --preserve-env=SSH_CONNECTION " in hint
-        assert f"/opt/lhm/bin/lhm ssh-confirm {pending.id}'" in hint
+        assert f"/opt/lhm/bin/lhm apply ssh-hardening confirm {pending.id}'" in hint
         assert ssh.confirm_watchdog(runner, pending.id)[0].status is Status.FAIL  # No connection.
         monkeypatch.setenv("SSH_CONNECTION", "127.0.0.1 43210 127.0.0.1 22345")
         assert ssh.confirm_watchdog(runner, pending.id)[-1].status is Status.CHANGED

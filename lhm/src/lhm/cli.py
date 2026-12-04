@@ -129,22 +129,6 @@ def build_parser() -> argparse.ArgumentParser:
     rollback.add_argument("file")
     _add_global_flags(rollback, suppress=True)
 
-    ssh_confirm = commands.add_parser(
-        "ssh-confirm",
-        help="confirm an SSH watchdog transaction (root only)",
-        description=_SSH_CONFIRM_HINT,
-    )
-    ssh_confirm.add_argument("txid", metavar="ID", help="SSH watchdog transaction ID")
-    _add_global_flags(ssh_confirm, suppress=True)
-
-    ssh_recover = commands.add_parser(
-        "ssh-recover",
-        help="recover a failed or interrupted SSH watchdog transaction (root only)",
-        description=_SSH_RECOVER_HINT,
-    )
-    ssh_recover.add_argument("txid", metavar="ID", help="failed or interrupted transaction ID")
-    _add_global_flags(ssh_recover, suppress=True)
-
     for action in _SINGBOX_ACTIONS:
         lifecycle = commands.add_parser(
             action, help=f"{action} managed software", allow_abbrev=False
@@ -219,21 +203,49 @@ def build_parser() -> argparse.ArgumentParser:
                 "--sudo", action="store_true", help="add the user to the sudo group"
             )
             hardening_leaf = apply_targets.add_parser(
-                "ssh-hardening", help="write the sshd drop-in and reload sshd"
+                "ssh-hardening",
+                help="write the sshd drop-in and reload sshd, or resolve its watchdog transaction",
+                epilog="Use --port, --allow-user and --ssh-user only without a transaction action.",
             )
             _add_global_flags(hardening_leaf, suppress=True)
+            # Remember explicit use, even if a supplied value equals the usual default.
             hardening_leaf.add_argument(
-                "--port", type=int, default=ssh_module.DEFAULT_PORT, help="SSH port (default 22345)"
+                "--port", type=int, default=argparse.SUPPRESS, help="SSH port (default 22345)"
             )
             hardening_leaf.add_argument(
                 "--allow-user",
                 action="append",
-                default=[],
+                default=argparse.SUPPRESS,
                 help="add a user to the lhm-managed SSH allowlist (repeatable)",
             )
             hardening_leaf.add_argument(
-                "--ssh-user", metavar="NAME", help="account whose SSH key permissions to tighten"
+                "--ssh-user",
+                metavar="NAME",
+                default=argparse.SUPPRESS,
+                help="account whose SSH key permissions to tighten",
             )
+            ssh_actions = hardening_leaf.add_subparsers(
+                dest="ssh_action",
+                title="transaction actions (omit to apply hardening)",
+                metavar="[confirm|recover]",
+            )
+            ssh_confirm = ssh_actions.add_parser(
+                "confirm",
+                help="confirm an SSH watchdog transaction (root only)",
+                description=_SSH_CONFIRM_HINT,
+            )
+            ssh_confirm.add_argument("txid", metavar="ID", help="SSH watchdog transaction ID")
+            _add_global_flags(ssh_confirm, suppress=True)
+
+            ssh_recover = ssh_actions.add_parser(
+                "recover",
+                help="recover a failed or interrupted SSH watchdog transaction (root only)",
+                description=_SSH_RECOVER_HINT,
+            )
+            ssh_recover.add_argument(
+                "txid", metavar="ID", help="failed or interrupted transaction ID"
+            )
+            _add_global_flags(ssh_recover, suppress=True)
             continue
         apply_name = "cleanup-services" if module.name == "services" else module.name
         leaf = apply_targets.add_parser(apply_name, help=module.description)
@@ -1286,23 +1298,27 @@ def _handle_rollback(args: argparse.Namespace, runner: Runner) -> int:
 
 
 def _handle_ssh_watchdog(args: argparse.Namespace, runner: Runner, as_json: bool) -> int:
-    name = args.command
-    recovering = name == "ssh-recover"
+    # Keep report step names stable; the command path is for operator instructions.
+    name = f"ssh-{args.ssh_action}"
+    command = f"apply ssh-hardening {args.ssh_action}"
+    recovering = args.ssh_action == "recover"
     if recovering:
         action = (
             f"resolve failed or interrupted SSH watchdog transaction {args.txid!r}; "
             "finalize a verified outcome, or restore pre-change SSH configuration and listeners"
         )
         hint = _SSH_RECOVER_HINT
+        operation = ssh_module.recover_failed_watchdog
     else:
         action = f"disarm SSH watchdog transaction {args.txid!r}"
         hint = _SSH_CONFIRM_HINT
+        operation = ssh_module.confirm_watchdog
     if runner.dry_run:
         results = [StepResult(name, Status.PLANNED, f"Would {action}. {hint}")]
     elif not is_root():
-        results = [StepResult(name, Status.FAIL, f"{name} requires root")]
+        results = [StepResult(name, Status.FAIL, f"{command} requires root")]
     else:
-        plan = [f"Plan ({name}): {action}", f"  - {hint}"]
+        plan = [f"Plan ({command}): {action}", f"  - {hint}"]
         try:
             with redirect_stdout(sys.stderr) if as_json else nullcontext():
                 confirmed = confirm_once(plan, allow_bypass=False)
@@ -1314,10 +1330,7 @@ def _handle_ssh_watchdog(args: argparse.Namespace, runner: Runner, as_json: bool
             results = [StepResult(name, Status.ABORTED, "confirmation not granted")]
         else:
             try:
-                if recovering:
-                    results = ssh_module.recover_failed_watchdog(runner, args.txid)
-                else:
-                    results = ssh_module.confirm_watchdog(runner, args.txid)
+                results = operation(runner, args.txid)
             except (ssh_watchdog.WatchdogError, ssh_module.SshError, CommandError, OSError) as exc:
                 results = [StepResult(name, Status.FAIL, str(exc))]
     print_steps(results, as_json=as_json)
@@ -1449,10 +1462,12 @@ def _handle_apply(args: argparse.Namespace, runner: Runner, as_json: bool) -> in
         options["sudo"] = args.sudo
         name = "ssh"
     elif name == "ssh-hardening":
+        if args.ssh_action in ("confirm", "recover"):
+            return _handle_ssh_watchdog(args, runner, as_json)
         options["command"] = "ssh-hardening"
-        options["port"] = args.port
-        options["allow_users"] = list(args.allow_user)
-        if args.ssh_user is not None:
+        options["port"] = getattr(args, "port", ssh_module.DEFAULT_PORT)
+        options["allow_users"] = list(getattr(args, "allow_user", ()))
+        if hasattr(args, "ssh_user"):
             options["ssh_user"] = args.ssh_user
         name = "ssh"
     elif name == "cleanup-services":
@@ -1642,6 +1657,10 @@ def _handle_singbox(args: argparse.Namespace, runner: Runner, as_json: bool) -> 
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+    if args.command == "apply" and args.module == "ssh-hardening" and args.ssh_action:
+        for flag in ("--port", "--allow-user", "--ssh-user"):
+            if hasattr(args, flag[2:].replace("-", "_")):
+                parser.error(f"{flag} cannot be used with apply ssh-hardening {args.ssh_action}")
     if args.command == "install":
         vless, trojan = args.vless_domain, args.trojan_domain
         if (vless is None) != (trojan is None):
@@ -1727,8 +1746,6 @@ def main(argv: list[str] | None = None) -> int:
                 return _handle_check(args, runner, as_json)
             if args.command == "rollback":
                 return _handle_rollback(args, runner)
-            if args.command in ("ssh-confirm", "ssh-recover"):
-                return _handle_ssh_watchdog(args, runner, as_json)
             if args.command in _SINGBOX_ACTIONS:
                 return _handle_singbox(args, runner, as_json)
             return _handle_apply(args, runner, as_json)

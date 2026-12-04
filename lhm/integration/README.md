@@ -1,7 +1,8 @@
 # lhm integration tests (Docker)
 
-Black-box tests of `lhm apply`/`lhm ssh-confirm`/`lhm check`/`lhm rollback`
-against a real Ubuntu 24.04 + systemd + apt + sshd + ufw + fail2ban + auditd.
+Black-box tests of `lhm apply` (including `lhm apply ssh-hardening confirm ID`),
+`lhm check`, and `lhm rollback` against a real Ubuntu 24.04 + systemd + apt +
+sshd + ufw + fail2ban + auditd.
 The unit suite fakes host-management commands and cannot observe systemd unit
 semantics, `sshd -T` vs. the socket unit, ufw rule order, fail2ban's nftables
 action, or whether an archive is actually written — these scenarios can.
@@ -61,12 +62,13 @@ supported (the plan still prints, idempotency checks still run first, and
 `--dry-run` still writes nothing). It is the documented hatch for this suite
 and for root-owned unattended scripts; it is not a CLI flag. See
 [`confirm.py`](../src/lhm/core/confirm.py).
-It does not bypass `ssh-confirm`. Scenarios 02, 03, and 08 start apply on port
-22 in the background and wait up to 30 seconds for the actual client hint.
+It does not bypass SSH hardening confirmation. Scenarios 02, 03, and 08 start
+apply on port 22 in the background and wait up to 30 seconds for the actual
+client hint.
 While apply is still running, they confirm via a fresh, non-multiplexed key
 login on port 22345 using the pinned ephemeral host key. They use the test
 account's actual sudo on a TTY to run the image's trusted `/usr/local/bin/lhm`,
-with one `y` for apply and one `y` for `ssh-confirm`. Both the confirmation and
+with one `y` for apply and one `y` for confirmation. Both the confirmation and
 the original apply must exit zero within the test bounds. Their sudo policy is
 installed only inside the test container. These are drop-in-only changes. On
 a real host, keep independent console access and wait for verified
@@ -137,7 +139,7 @@ timer, reboot, or manually restart SSH during the test.
    `/opt/lhm/bin/lhm apply ssh-hardening --ssh-user NAME --dry-run` and verify
    that no permission changes are planned. Run the same command without
    `--dry-run`, answer `y` once, and wait for the client hint. Leave apply
-   running in that console and do not run `ssh-confirm`.
+   running in that console and do not run `lhm apply ssh-hardening confirm ID`.
 3. At the independent console verify the old listener is gone, the candidate
    listens on 22345, and `systemctl list-timers --all` shows the newly armed SSH
    rollback timer and its activation unit. Record those unit names.

@@ -1811,7 +1811,7 @@ def _watchdog_recovery_instructions(txid: str) -> str:
     return (
         f"from the local console, check `journalctl -u lhm-ssh-rollback-{txid}.service` "
         "(if no worker journal is available, check the original apply output/stderr) "
-        f"and resolve any blockers before running `lhm ssh-recover {txid}` as root"
+        f"and resolve any blockers before running `lhm apply ssh-hardening recover {txid}` as root"
     )
 
 
@@ -1851,7 +1851,7 @@ def _require_chmod_maintenance(runner: Runner) -> None:
     raise SshError(
         "automatic SSH chmod requires a verified local rescue/emergency console; "
         "otherwise quiesce all key writers, inspect ownership and keys, set the modes "
-        "manually from the console, and rerun ssh-hardening --dry-run"
+        "manually from the console, and rerun `lhm apply ssh-hardening --dry-run`"
     )
 
 
@@ -1863,7 +1863,7 @@ def recover_failed_watchdog(runner: Runner, txid: str) -> list[StepResult]:
     if runner.dry_run or not mutations_allowed():
         return [StepResult(step, Status.FAIL, "SSH watchdog recovery is not allowed in dry-run")]
     if geteuid() != 0:
-        return [StepResult(step, Status.FAIL, "ssh-recover requires root")]
+        return [StepResult(step, Status.FAIL, "apply ssh-hardening recover requires root")]
 
     results: list[StepResult] = []
     try:
@@ -1920,7 +1920,17 @@ def _confirmation_instructions(txid: str, port: int, account: str) -> str:
     # The account and port are validated by the caller. SSH_CONNECTION gives
     # server-side addresses, not the client's destination (e.g. behind NAT).
     cli_path = "/opt/lhm/bin/lhm"
-    remote = shlex.join(["sudo", "--preserve-env=SSH_CONNECTION", cli_path, "ssh-confirm", txid])
+    remote = shlex.join(
+        [
+            "sudo",
+            "--preserve-env=SSH_CONNECTION",
+            cli_path,
+            "apply",
+            "ssh-hardening",
+            "confirm",
+            txid,
+        ]
+    )
     return (
         "Run now from a second terminal on your SSH CLIENT. Replace HOST with the server address "
         "or SSH alias reachable from your client. Use an approved account authorized to "
