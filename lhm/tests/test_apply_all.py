@@ -357,6 +357,7 @@ def test_check_lists_all_eleven_areas_without_unknown(
     capsys: pytest.CaptureFixture[str],
     tmp_path: Path,
 ) -> None:
+    fake_exec.responses.append(("ufw status verbose", 0, "Status: inactive\n", ""))
     monkeypatch.setattr(cli, "Runner", lambda **kw: Runner(exec_fn=fake_exec, **kw))
     monkeypatch.setattr(cli.ssh_module, "HOME_ROOT", tmp_path / "absent-home")
     monkeypatch.setattr(

@@ -8,6 +8,7 @@ import stat
 from contextlib import ExitStack
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Literal
 
 from lhm.core.network import Family
 from lhm.core.runner import Runner
@@ -321,22 +322,13 @@ def user_coverage(entries: list[str], desired: list[str]) -> set[str] | None:
     return covered
 
 
-def runtime_coverage(
-    runner: Runner, family: Family, desired: list[str], *, active: bool
-) -> set[str] | None:
+def _runtime_filter(runner: Runner, family: Family) -> Filter | None:
     exe = "iptables" if family == 4 else "ip6tables"
     text = read(runner, exe, "-w", "2", "-S")
-    table = None if text is None else _filter(text)
-    if table is None:
-        return None
-    if not active:
-        # No unseen rules may precede the hooks installed on first enable.
-        if all(
-            table.policies.get(direction) == "ACCEPT" and table.chains.get(direction) == []
-            for direction in ("INPUT", "OUTPUT")
-        ):
-            return set()
-        return None
+    return None if text is None else _filter(text)
+
+
+def _active_user_chain(table: Filter, family: Family) -> list[str] | None:
     prefix = "ufw" if family == 4 else "ufw6"
     hooks = ["before-logging", "before", "after", "after-logging", "reject", "track"]
     before = table.chains.get(f"{prefix}-before-input", [])
@@ -359,7 +351,52 @@ def runtime_coverage(
         or user is None
     ):
         return None
-    return user_coverage(user, desired)
+    return user
+
+
+def runtime_coverage(
+    runner: Runner, family: Family, desired: list[str], *, active: bool
+) -> set[str] | None:
+    table = _runtime_filter(runner, family)
+    if table is None:
+        return None
+    if not active:
+        # No unseen rules may precede the hooks installed on first enable.
+        if all(
+            table.policies.get(direction) == "ACCEPT" and table.chains.get(direction) == []
+            for direction in ("INPUT", "OUTPUT")
+        ):
+            return set()
+        return None
+    user = _active_user_chain(table, family)
+    return None if user is None else user_coverage(user, desired)
+
+
+def audit_runtime_rule(
+    runner: Runner, family: Family, rule: str
+) -> Literal["allowed", "missing", "denied"] | None:
+    table = _runtime_filter(runner, family)
+    user = None if table is None else _active_user_chain(table, family)
+    if user is None:
+        return None
+    coverage = user_coverage(user, [rule])
+    if coverage is not None:
+        return "allowed" if rule in coverage else "missing"
+
+    # A DROP proves drift only if no unknown or overlapping entry precedes it.
+    port, protocol = rule.split("/")
+    port_number = int(port)
+    for entry in user:
+        match = _USER_RULE.fullmatch(entry)
+        if match is None:
+            break
+        scope, proto, ports, action = match.groups()
+        if proto != protocol or not ports_match(ports, port_number):
+            continue
+        if not scope and ports == port and action == "DROP":
+            return "denied"
+        break
+    return None
 
 
 def saved_coverage(

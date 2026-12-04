@@ -353,6 +353,14 @@ does not fail the check, but a confirmed logging conflict (such as an
 overridden journal budget) exits **1**. `UNKNOWN` means the state could not
 be verified and also exits **1**.
 
+The read-only UFW check reports `OK` when UFW is active, defaults to deny
+incoming, and shows an unrestricted inbound allow for `22345/tcp` in both
+UFW status and the live rules for IPv4 (and IPv6 when locally enabled).
+Inactive UFW, a known non-deny incoming default, a verified missing allow,
+or a confirmed deny is `needs-change`, even if other evidence is inconclusive.
+Without confirmed drift, unavailable or inconclusive evidence is `UNKNOWN`.
+The check never adds or changes firewall rules.
+
 ### Manage sing-box
 
 `lhm install sing-box` defaults to **client**: install the CLI at

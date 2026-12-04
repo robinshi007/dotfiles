@@ -998,18 +998,24 @@ def _check_ssh(runner: Runner) -> tuple[bool, str]:
     return not problems, ", ".join(problems) if problems else "key-only ssh on port 22345"
 
 
-def _check_firewall(runner: Runner) -> tuple[bool, str]:
+def _check_firewall(runner: Runner) -> tuple[bool | None, str]:
     state = firewall_module.inspect(runner)
-    problems = []
     if not state["available"]:
-        problems.append("ufw unavailable")
+        return None, "ufw status unavailable"
     if not state["active"]:
-        problems.append("ufw inactive")
-    if state["default_incoming"] != "deny":
-        problems.append(f"default incoming {state['default_incoming'] or 'unknown'}")
-    if not state["ssh_allowed"]:
-        problems.append(f"{firewall_module.SSH_RULE} not allowed")
-    return not problems, ", ".join(problems) if problems else "active, deny incoming, ssh allowed"
+        return False, "ufw inactive"
+    problems = []
+    incoming = state["default_incoming"]
+    if incoming != "deny":
+        problems.append(f"default incoming {incoming or 'unknown'}")
+    ssh_allowed = state["ssh_allowed"]
+    if ssh_allowed is not True:
+        problems.append(str(state["ssh_detail"]))
+    if ssh_allowed is False or (incoming and incoming != "deny"):
+        return False, ", ".join(problems)
+    if ssh_allowed is None or not incoming:
+        return None, ", ".join(problems)
+    return True, "active, deny incoming, ssh allowed"
 
 
 def _check_fail2ban(runner: Runner) -> tuple[bool, str]:

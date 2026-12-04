@@ -236,6 +236,7 @@ def test_check_reports_needs_change_areas(
 ) -> None:
     from lhm.modules import updates
 
+    fake_exec.responses.append(("ufw status verbose", 0, "Status: inactive\n", ""))
     monkeypatch.setattr(
         updates, "inspect", lambda _runner: {"installed": False, "apt_conf_current": False}
     )
@@ -272,6 +273,7 @@ def test_updates_policy_status_for_query_and_check(
     reason = "private apt-daily runtime unverified; retry as root"
     if current is None:
         state["apt_policy_error"] = reason
+    fake_exec.responses.append(("ufw status verbose", 0, "Status: inactive\n", ""))
     monkeypatch.setattr(cli.updates_module, "inspect", lambda _runner: state)
     monkeypatch.setattr(cli, "Runner", _runner_factory(fake_exec))
 
@@ -953,6 +955,7 @@ def test_check_reports_new_modules(
 ) -> None:
     from lhm.modules import updates
 
+    fake_exec.responses.append(("ufw status verbose", 0, "Status: inactive\n", ""))
     monkeypatch.setattr(
         updates, "inspect", lambda _runner: {"installed": True, "apt_conf_current": True}
     )

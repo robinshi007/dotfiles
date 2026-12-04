@@ -4,6 +4,7 @@ import re
 import sys
 from collections.abc import Sequence
 from contextlib import ExitStack, nullcontext
+from ipaddress import ip_interface
 from pathlib import Path
 
 from lhm.core import checks, network
@@ -85,6 +86,10 @@ def _rule_decision(status: checks.UfwStatus | None, rule: str, family: Family) -
 def _block_may_intersect(existing: checks.UfwRule, rule: str, family: Family) -> bool:
     if family == 4 and (" (v6)" in existing.to or " (v6)" in existing.source):
         return False
+    return _port_may_intersect(existing, rule)
+
+
+def _port_may_intersect(existing: checks.UfwRule, rule: str) -> bool:
     port, proto = rule.split("/")
     target = existing.to.partition(" on ")[0].removesuffix(" (v6)")
     match = re.search(r"(?:^|\s)(Anywhere|[0-9,:]+)(?:/(tcp|udp))?$", target)
@@ -732,19 +737,80 @@ def _verify(runner: Runner, rules: list[str], families: Sequence[Family]) -> Ste
     )
 
 
+def _audit_status_family(entry: checks.UfwRule) -> Family | None:
+    target = entry.to.partition(" #")[0]
+    source = entry.source.partition(" #")[0]
+    versions: set[Family] = set()
+    for column in (target, source):
+        first, _, suffix = column.partition(" ")
+        endpoint = first.removesuffix("/tcp").removesuffix("/udp")
+        if suffix.split(maxsplit=1)[:1] == ["(v6)"] and re.fullmatch(
+            r"Anywhere|[0-9][0-9,:]*", endpoint
+        ):
+            versions.add(6)
+        try:
+            versions.add(ip_interface(endpoint).version)
+        except ValueError:
+            continue
+    if versions:
+        return next(iter(versions)) if len(versions) == 1 else None
+    if re.fullmatch(r"(?:Anywhere|[0-9][0-9,:]*)(?:/(?:tcp|udp))?", target) and re.fullmatch(
+        r"Anywhere(?: \(log(?:-all)?\))?", source
+    ):
+        return 4
+    return None
+
+
+def _status_denies_ssh(status: checks.UfwStatus, family: Family) -> bool:
+    target = f"{SSH_RULE} (v6)" if family == 6 else SSH_RULE
+    for entry in status.rules:
+        if entry.action not in INBOUND_ALLOW_ACTIONS | INBOUND_BLOCK_ACTIONS:
+            continue
+        entry_family = _audit_status_family(entry)
+        if entry_family is not None and entry_family != family:
+            continue
+        if _port_may_intersect(entry, SSH_RULE):
+            return (
+                entry.action in {"DENY", "DENY IN"}
+                and entry.to == target
+                and _rule_covers(entry, SSH_RULE, family)
+            )
+    return False
+
+
 def inspect(runner: Runner) -> dict[str, object]:
     status = _ufw_status(runner)
     ipv6 = _local_ipv6_capability()
     settings = firewall_ufw.settings(runner) if status is not None and status.active else None
     families: tuple[Family, ...] = (4, 6) if ipv6 == "enabled" else (4,)
-    live = (
-        {
-            family: firewall_ufw.runtime_coverage(runner, family, [SSH_RULE], active=True)
-            for family in families
-        }
-        if ipv6 != "unknown" and settings and settings.enabled and settings.ipv6 == (6 in families)
-        else {}
-    )
+    ipv6_verified = False
+    deviations: list[str] = []
+    unknown: list[str] = []
+    if status is not None and status.active:
+        if ipv6 == "unknown":
+            unknown.append("local IPv6 capability unverified")
+        elif settings is None or not settings.enabled:
+            unknown.append("effective UFW settings unverified")
+        elif settings.ipv6 != (6 in families):
+            unknown.append("UFW IPv6 setting does not match local IPv6 capability")
+        else:
+            for family in families:
+                evidence = firewall_ufw.audit_runtime_rule(runner, family, SSH_RULE)
+                if evidence == "denied" and not _status_denies_ssh(status, family):
+                    evidence = None
+                if family == 6:
+                    ipv6_verified = evidence is not None
+                if evidence is None:
+                    unknown.append(f"IPv{family} runtime rules or policy unverified")
+                elif evidence == "missing":
+                    deviations.append(
+                        f"IPv{family} UFW user chain lacks an unrestricted allow for {SSH_RULE}"
+                    )
+                elif evidence == "denied":
+                    deviations.append(f"IPv{family} UFW user chain denies {SSH_RULE}")
+                elif not _rule_present(status, SSH_RULE, family):
+                    unknown.append(f"IPv{family} UFW status does not confirm {SSH_RULE} allow")
+    checks_complete = status is not None and status.active and not unknown
     return {
         "available": status is not None,
         "active": None if status is None else status.active,
@@ -755,13 +821,11 @@ def inspect(runner: Runner) -> dict[str, object]:
             False
             if settings and not settings.ipv6 and ipv6 == "enabled"
             else True
-            if live.get(6) is not None
+            if ipv6_verified
             else None
         ),
-        "ssh_allowed": all(
-            live.get(family) == {SSH_RULE} and _rule_present(status, SSH_RULE, family)
-            for family in families
-        ),
+        "ssh_allowed": False if deviations else True if checks_complete else None,
+        "ssh_detail": ", ".join([*deviations, *unknown]),
     }
 
 

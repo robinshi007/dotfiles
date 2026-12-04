@@ -1,4 +1,5 @@
 import errno
+import json
 import os
 import subprocess
 from pathlib import Path
@@ -491,6 +492,180 @@ def test_verify_fails_when_only_a_forward_rule_exists(
 
 V6_SSH = "22345/tcp (v6)             ALLOW IN    Anywhere (v6)\n"
 UFW_DUAL_STACK = UFW_ENABLED_CLEAN + V6_SSH
+
+
+@pytest.mark.parametrize(
+    ("command", "returncode", "stderr"),
+    [
+        ("ufw status verbose", 1, "ERROR: You need to be root to run this script\n"),
+        (
+            "ip6tables -w 2 -S",
+            4,
+            "ip6tables v1.8.11 (nf_tables): Could not fetch rule set generation id: "
+            "Permission denied (you must be root)\n",
+        ),
+        ("ip6tables -w 2 -S", 0, ""),
+    ],
+    ids=["ufw-status-denied", "ipv6-runtime-denied", "ipv6-runtime-unsupported"],
+)
+def test_check_firewall_distinguishes_unavailable_probe_from_missing_live_allow(
+    command: str,
+    returncode: int,
+    stderr: str,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setattr(network, "read_ipv6_capability", lambda: "enabled")
+    monkeypatch.setattr(cli, "MODULES", (firewall.FirewallModule(),))
+    status = UFW_DUAL_STACK.replace("Default:", "Logging: on (low)\nDefault:").replace(
+        "(routed)\n", "(routed)\nNew profiles: skip\n"
+    )
+    exec_fn = UfwSequenceExec(final=status, initial=status, ipv6="yes")
+    live_allow = ["-p tcp -m tcp --dport 22345 -j ACCEPT"]
+    exec_fn.live_override = {"": live_allow, "6": live_allow}
+    unavailable = False
+
+    def exec_probe(cmd: list[str], timeout: float | None) -> subprocess.CompletedProcess[str]:
+        if unavailable and " ".join(cmd) == command:
+            if returncode != 0:
+                return subprocess.CompletedProcess(cmd, returncode, "", stderr)
+            result = exec_fn(cmd, timeout)
+            stdout = result.stdout.replace(
+                "-A INPUT -j ufw6-before-logging-input",
+                "-N YJ\n-A INPUT -j YJ\n-A INPUT -j ufw6-before-logging-input",
+            )
+            return subprocess.CompletedProcess(cmd, 0, stdout, "")
+        return exec_fn(cmd, timeout)
+
+    def check_firewall_row() -> tuple[int, dict[str, str]]:
+        code = cli.main(["check", "--json"])
+        (row,) = json.loads(capsys.readouterr().out)
+        assert row["area"] == "firewall"
+        return code, row
+
+    monkeypatch.setattr(cli, "Runner", lambda **kwargs: Runner(exec_fn=exec_probe, **kwargs))
+    code, row = check_firewall_row()
+    assert (code, row["state"]) == (cli.EXIT_OK, "OK"), row
+
+    exec_fn.live_override["6"] = []
+    code, missing_row = check_firewall_row()
+    assert (code, missing_row["state"]) == (cli.EXIT_OK, "needs-change"), missing_row
+
+    exec_fn.live_override["6"] = live_allow
+    unavailable = True
+    code, row = check_firewall_row()
+    assert (code, row["state"]) == (cli.EXIT_FAIL, "UNKNOWN"), row
+    assert "not allowed" not in row["detail"]
+    expected = "ufw status unavailable" if command.startswith("ufw") else "IPv6 runtime"
+    assert expected in row["detail"]
+    assert "IPv6 UFW user chain lacks an unrestricted allow for 22345/tcp" in missing_row["detail"]
+
+
+@pytest.mark.parametrize("drift", ["missing-allow", "default-allow", "after-chain-allow"])
+def test_check_firewall_reports_confirmed_drift_even_with_unverified_runtime(
+    drift: str,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setattr(network, "read_ipv6_capability", lambda: "enabled")
+    monkeypatch.setattr(cli, "MODULES", (firewall.FirewallModule(),))
+    status = UFW_DUAL_STACK
+    if drift == "default-allow":
+        status = status.replace("deny (incoming)", "allow (incoming)")
+    exec_fn = UfwSequenceExec(final=status, initial=status, ipv6="yes")
+    if drift != "default-allow":
+        exec_fn.live_override[""] = []
+
+    def exec_probe(cmd: list[str], timeout: float | None) -> subprocess.CompletedProcess[str]:
+        result = exec_fn(cmd, timeout)
+        if cmd == ["ip6tables", "-w", "2", "-S"] and drift != "after-chain-allow":
+            return subprocess.CompletedProcess(cmd, 4, "", "IPv6 rules unavailable\n")
+        if cmd == ["iptables", "-w", "2", "-S"]:
+            if drift == "after-chain-allow":
+                result.stdout += "\n-A ufw-after-input -p tcp -m tcp --dport 22345 -j ACCEPT\n"
+            elif drift == "default-allow":
+                result.stdout = result.stdout.replace("-P INPUT DROP", "-P INPUT ACCEPT")
+        return result
+
+    monkeypatch.setattr(cli, "Runner", lambda **kwargs: Runner(exec_fn=exec_probe, **kwargs))
+    code = cli.main(["check", "--json"])
+    (row,) = json.loads(capsys.readouterr().out)
+    assert (code, row["state"]) == (cli.EXIT_OK, "needs-change"), row
+    if drift != "after-chain-allow":
+        assert "IPv6 runtime rules or policy unverified" in row["detail"]
+    expected = (
+        "default incoming allow"
+        if drift == "default-allow"
+        else "IPv4 UFW user chain lacks an unrestricted allow for 22345/tcp"
+    )
+    assert expected in row["detail"]
+    assert "not allowed" not in row["detail"]
+
+
+@pytest.mark.parametrize(
+    ("preceding", "verdict"),
+    [
+        ("none", "needs-change"),
+        ("ipv4-status-overlap", "needs-change"),
+        ("input-jump", "UNKNOWN"),
+        ("status-overlap", "UNKNOWN"),
+        ("runtime-overlap", "UNKNOWN"),
+        ("unconfirmed-status", "UNKNOWN"),
+    ],
+)
+def test_check_firewall_requires_unambiguous_status_and_runtime_deny(
+    preceding: str,
+    verdict: str,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setattr(network, "read_ipv6_capability", lambda: "enabled")
+    monkeypatch.setattr(cli, "MODULES", (firewall.FirewallModule(),))
+    status = UFW_ENABLED_CLEAN
+    user_chain = []
+    if preceding == "ipv4-status-overlap":
+        status = status.replace(
+            "22345/tcp                  ALLOW IN    Anywhere\n",
+            "22345/tcp                  ALLOW IN    192.0.2.1\n"
+            "22345/tcp                  ALLOW IN    Anywhere\n",
+        )
+    if preceding == "status-overlap":
+        status += "22345/tcp                  ALLOW IN    2001:db8::/64\n"
+    if preceding == "runtime-overlap":
+        user_chain.append("-s 2001:db8::/64 -p tcp -m tcp --dport 22345 -j ACCEPT")
+    if preceding != "unconfirmed-status":
+        status += "22345/tcp (v6)             DENY IN     Anywhere (v6)\n"
+    status += V6_SSH
+    user_chain += [
+        "-p tcp -m tcp --dport 22345 -j DROP",
+        "-p tcp -m tcp --dport 22345 -j ACCEPT",
+    ]
+    exec_fn = UfwSequenceExec(final=status, initial=status, ipv6="yes")
+    exec_fn.live_override[""] = ["-p tcp -m tcp --dport 22345 -j ACCEPT"]
+    if preceding == "ipv4-status-overlap":
+        exec_fn.live_override[""].insert(0, "-s 192.0.2.1/32 -p tcp -m tcp --dport 22345 -j ACCEPT")
+    exec_fn.live_override["6"] = user_chain
+
+    def exec_probe(cmd: list[str], timeout: float | None) -> subprocess.CompletedProcess[str]:
+        result = exec_fn(cmd, timeout)
+        if cmd == ["ip6tables", "-w", "2", "-S"] and preceding == "input-jump":
+            result.stdout = result.stdout.replace(
+                "-A INPUT -j ufw6-before-logging-input",
+                "-N YJ\n-A INPUT -j YJ\n-A INPUT -j ufw6-before-logging-input",
+            )
+        return result
+
+    monkeypatch.setattr(cli, "Runner", lambda **kwargs: Runner(exec_fn=exec_probe, **kwargs))
+    code = cli.main(["check", "--json"])
+    (row,) = json.loads(capsys.readouterr().out)
+    expected_code = cli.EXIT_FAIL if verdict == "UNKNOWN" else cli.EXIT_OK
+    assert (code, row["state"]) == (expected_code, verdict), row
+    expected = (
+        "IPv6 runtime rules or policy unverified"
+        if verdict == "UNKNOWN"
+        else "IPv6 UFW user chain denies 22345/tcp"
+    )
+    assert expected in row["detail"]
 
 
 @pytest.mark.parametrize(
