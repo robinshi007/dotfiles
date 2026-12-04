@@ -79,7 +79,7 @@ require a verified rescue/emergency console.
 |---|----------------|
 | 01 updates | `lhm apply updates --security-only --dry-run` plans an isolated security upgrade without an ordinary upgrade fallback or writing `51-lhm` |
 | 02 ssh | user + key, drop-in, `sshd -T` agreement, listener on 22345, **real** key login and watchdog confirmation observed by the original apply, non-TTY bypass/wrong key/password refused |
-| 03 firewall | after fresh-session SSH confirmation, ufw active, default deny incoming, `22345/tcp` allowed and **first** in rule order |
+| 03 firewall | after fresh-session SSH confirmation, standalone rejects an unverified PTY; the shared firewall step activates UFW with default deny incoming and `22345/tcp` **first** in rule order |
 | 04 fail2ban | service active, `jail.d/99-lhm.local` written (strict sshd values, bantime.increment in `fail2ban-client -d`), legacy `jail.local` untouched by sha256, a ban really creates the nftables set; the live caddy jail is skipped (caddy is not in the image) |
 | 05 sysctl | live `kptr_restrict=2`, `dmesg_restrict=1`, `rp_filter=1`, second run is a no-op |
 | 06 audit | rules drop-in + `augenrules --check`; live audit only where the kernel allows it (see below) |

@@ -1,0 +1,231 @@
+"""Exercise Debian source migration through the CLI without running host commands."""
+
+import os
+import shlex
+import subprocess
+from dataclasses import dataclass
+from pathlib import Path
+from unittest.mock import Mock
+
+import pytest
+from conftest import FakeExec
+from test_updates import CONFIGURED_CMD, TARGET_CMD, UPDATE_CMD, AptFixture, signed_release
+
+from lhm import cli
+from lhm.core import apt_source_migration, backup, files
+from lhm.core.confirm import BYPASS_ENV, confirm_once
+from lhm.core.runner import Runner
+from lhm.modules import updates
+
+APPLY = ["apply", "updates"]
+BASE_URI = "http://deb.debian.org/debian/"
+TENCENT_SECURITY = "http://mirrors.cloud.tencent.com/debian-security/"
+DEBIAN_SECURITY = "http://security.debian.org/debian-security/"
+TRIXIE_RELEASE = "Origin: Debian\nLabel: Debian-Security\nCodename: trixie-security\n"
+UNRELATED = (b"# Keep this comment and its trailing spaces.  \n", b"\n", b"# Local notes.\n")
+ORIGINAL = (
+    f"deb {BASE_URI} trixie main\n".encode()
+    + UNRELATED[0]
+    + f"deb {TENCENT_SECURITY} trixie-security main\n".encode()
+    + b"".join(UNRELATED[1:])
+)
+
+
+@dataclass(frozen=True)
+class Source:
+    uri: str
+    suite: str
+    signed_by: str
+    entry: str
+
+
+class MigrationHost:
+    def __init__(self, apt: AptFixture) -> None:
+        self.apt = apt
+        self.source = apt.root / "sources.list"
+        self.fallback = apt.runner().exec_fn
+        self.refreshes: list[tuple[dict[Path, bytes], list[Source]]] = []
+
+    def source_files(self) -> dict[Path, bytes]:
+        return {
+            path.relative_to(self.apt.root): path.read_bytes()
+            for path in [*self.apt.root.glob("sources.list*"), *self.apt.parts.iterdir()]
+            if path.is_file()
+        }
+
+    def active_sources(self) -> list[Source]:
+        sources = []
+        for path in (self.source, *sorted(self.apt.parts.glob("*.list"))):
+            for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+                fields = shlex.split(line, comments=True)
+                if fields[:1] != ["deb"]:
+                    continue
+                signed_by = ""
+                if fields[1].startswith("["):
+                    end = next(i for i, field in enumerate(fields) if field.endswith("]"))
+                    options = " ".join(fields[1 : end + 1])[1:-1].split()
+                    signed_by = next(
+                        (opt.split("=", 1)[1] for opt in options if opt.startswith("signed-by=")),
+                        "",
+                    )
+                    fields = fields[:1] + fields[end + 1 :]
+                _, uri, suite, *_ = fields
+                sources.append(Source(uri.rstrip("/") + "/", suite, signed_by, f"{path}:{number}"))
+        for path in sorted(self.apt.parts.glob("*.sources")):
+            text = path.read_text(encoding="utf-8")
+            for number, stanza in enumerate(text.strip().split("\n\n"), 1):
+                fields = dict(
+                    line.split(": ", 1)
+                    for line in stanza.splitlines()
+                    if line and not line.startswith("#")
+                )
+                if fields.get("Types") == "deb" and fields.get("Enabled", "yes") != "no":
+                    sources.append(
+                        Source(
+                            fields["URIs"].rstrip("/") + "/",
+                            fields["Suites"],
+                            fields.get("Signed-By", ""),
+                            f"{path}:{number}",
+                        )
+                    )
+        return sources
+
+    def execute(self, cmd: list[str], timeout: float | None) -> subprocess.CompletedProcess[str]:
+        joined = " ".join(cmd)
+        if cmd[:2] == ["apt-config", "shell"]:
+            paths = {
+                "Dir::Etc::sourcelist": self.source,
+                "Dir::Etc::sourceparts": self.apt.parts,
+                "Dir::Etc::preferences": self.apt.root / "preferences",
+                "Dir::Etc::preferencesparts": self.apt.root / "preferences.d",
+            }
+            out = "".join(
+                f"{name}={shlex.quote(str(paths[key.partition('/')[0]]))}\n"
+                for name, key in zip(cmd[2::2], cmd[3::2], strict=True)
+            )
+        elif joined == CONFIGURED_CMD:
+            out = "\n".join(
+                self.apt.target(source.uri, source.suite, entry=source.entry)
+                for source in self.active_sources()
+            )
+        elif joined == TARGET_CMD:
+            out = "\n".join(
+                self.apt.index(
+                    self.apt.target(source.uri, source.suite, entry=source.entry),
+                    release=TRIXIE_RELEASE,
+                )
+                for source in self.active_sources()
+                if source.suite == "trixie-security"
+            )
+        elif cmd[0] in {"gpgv", "/usr/bin/gpgv"} and "lhm-apt-" not in cmd[-1]:
+            out = signed_release(TRIXIE_RELEASE)
+        elif joined.startswith(UPDATE_CMD + " "):
+            self.refreshes.append((self.source_files(), self.active_sources()))
+            out = ""
+        else:
+            return self.fallback(cmd, timeout)
+        return subprocess.CompletedProcess(cmd, 0, out, "")
+
+
+@pytest.fixture
+def migration_host(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fake_exec: FakeExec
+) -> MigrationHost:
+    apt_dir = tmp_path / "etc/apt"
+    apt_dir.mkdir(mode=0o755, parents=True)
+    apt = AptFixture(apt_dir, fake_exec, monkeypatch)
+    apt.parts.chmod(0o755)
+    apt.keyring.chmod(0o644)
+    apt.base.unlink()
+    apt.source.unlink()
+    apt.os_release.write_text("ID=debian\nVERSION_CODENAME=trixie\n", encoding="ascii")
+    host = MigrationHost(apt)
+    host.source.write_bytes(ORIGINAL)
+    host.source.chmod(0o644)
+
+    def unexpected_process(*args: object, **kwargs: object) -> None:
+        pytest.fail(f"attempted to start a real process: {args}")
+
+    def sandbox_path(path: str | Path) -> Path:
+        target = Path(path)
+        assert target.is_relative_to(tmp_path) and ".." not in target.parts, target
+        return target
+
+    def runner(*, dry_run: bool = False, verbose: bool = False) -> Runner:
+        return Runner(dry_run=dry_run, verbose=verbose, exec_fn=host.execute)
+
+    monkeypatch.setattr(subprocess, "Popen", unexpected_process)
+    monkeypatch.setattr(files, "_checked_path", sandbox_path)
+    monkeypatch.setattr(backup, "_safe_path", sandbox_path)
+    monkeypatch.setattr(apt_source_migration, "APT_DIR", apt_dir)
+    monkeypatch.setattr(apt_source_migration, "_TRUST_ROOT", apt_dir)
+    monkeypatch.setattr(apt_source_migration, "_ROOT_UID", os.geteuid())
+    monkeypatch.setattr(cli, "Runner", runner)
+    monkeypatch.setattr(cli, "is_root", lambda: True)
+    monkeypatch.setattr(updates, "confirm_once", confirm_once)
+    monkeypatch.setattr("sys.stdin.isatty", lambda: True)
+    monkeypatch.setattr("builtins.input", lambda _: "y")
+    monkeypatch.delenv(BYPASS_ENV, raising=False)
+    return host
+
+
+def test_apply_updates_migrates_before_refresh_and_does_not_back_up_again(
+    migration_host: MigrationHost, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert cli.main(APPLY) == cli.EXIT_OK, capsys.readouterr().out
+    [(at_refresh, active)] = migration_host.refreshes
+    assert at_refresh[Path("sources.list.bak")] == ORIGINAL
+    lines = at_refresh[Path("sources.list")].splitlines(keepends=True)
+    assert all(line in lines for line in UNRELATED)
+    keyring = str(migration_host.apt.keyring)
+    assert [(item.uri, item.suite, item.signed_by) for item in active] == [
+        (BASE_URI, "trixie", keyring),
+        (DEBIAN_SECURITY, "trixie-security", keyring),
+    ]
+    assert migration_host.source_files() == at_refresh
+    assert cli.main(APPLY) == cli.EXIT_OK, capsys.readouterr().out
+    assert len(migration_host.refreshes) == 2
+    assert migration_host.refreshes[1] == (at_refresh, active)
+    assert migration_host.source_files() == at_refresh
+
+
+def test_apply_updates_declining_confirmation_does_not_write_sources(
+    migration_host: MigrationHost, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("builtins.input", lambda _: "n")
+    root = migration_host.apt.root
+    before = {path: path.read_bytes() for path in root.rglob("*") if path.is_file()}
+    assert cli.main(APPLY) == cli.EXIT_ABORT
+    assert {path: path.read_bytes() for path in root.rglob("*") if path.is_file()} == before
+    assert not migration_host.refreshes
+
+
+def test_apply_updates_declining_migration_after_approving_initial_plan_does_not_write_sources(
+    migration_host: MigrationHost,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    answer = Mock(side_effect=["y", "n"])
+    monkeypatch.setattr("builtins.input", answer)
+    before = migration_host.source_files()
+
+    assert cli.main(APPLY) == cli.EXIT_ABORT
+    assert answer.call_count == 2
+    output = capsys.readouterr().out
+    assert "Plan (updates):" in output
+    assert "Plan (Debian APT source migration):" in output
+    assert migration_host.source_files() == before
+    assert not migration_host.refreshes
+
+
+def test_apply_updates_rejects_unrecognized_security_mirror_without_writing_sources(
+    migration_host: MigrationHost, capsys: pytest.CaptureFixture[str]
+) -> None:
+    migration_host.source.write_bytes(
+        ORIGINAL.replace(b"mirrors.cloud.tencent.com", b"mirrors.example.com")
+    )
+    before = migration_host.source_files()
+    assert cli.main(APPLY) == cli.EXIT_FAIL
+    assert f"{migration_host.source}:3" in capsys.readouterr().out
+    assert migration_host.source_files() == before
+    assert not migration_host.refreshes

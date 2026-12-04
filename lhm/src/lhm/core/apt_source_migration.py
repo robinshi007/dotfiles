@@ -1,0 +1,625 @@
+"""Plan an in-place migration of the traditional Debian primary sources.list."""
+
+import os
+import re
+import shlex
+import stat
+from collections.abc import Iterator
+from dataclasses import dataclass
+from pathlib import Path
+from urllib.parse import urlsplit
+
+from lhm.core.apt_security import (
+    DEBIAN_MOVING_SECURITY,
+    AptSecurity,
+    Release,
+    _canonical_uri,
+    _deb822,
+    _list_line_options,
+    _list_options,
+    _source_is_scoped,
+)
+from lhm.core.backup import _access_acl
+from lhm.core.distro import DistroError
+from lhm.core.files import locked_target, write_dropin
+from lhm.core.mutations import mutations_allowed
+from lhm.core.runner import CommandError
+
+APT_DIR = Path("/etc/apt")
+_TRUST_ROOT = Path("/")
+_ROOT_UID = 0
+_TENCENT = {"mirrors.cloud.tencent.com", "mirrors.tencentyun.com", "mirrors.tencent.com"}
+_LINE = re.compile(
+    r"(?P<type>deb(?:-src)?)[ \t]+(?:\[(?P<options>[^]\n]*)\][ \t]+)?"
+    r"(?P<uri>[^ \t]+)[ \t]+(?P<suite>[^ \t]+)(?P<components>(?:[ \t]+.*)?)"
+)
+_MULTIVALUE = re.compile(r"(?:arch|lang)[+-]?")
+_SAFE_VALUES = {
+    "allow-insecure": {"no", "false", "0"},
+    "allow-weak": {"no", "false", "0"},
+    "allow-downgrade-to-insecure": {"no", "false", "0"},
+    "check-date": {"yes", "true", "1"},
+    "check-valid-until": {"yes", "true", "1"},
+}
+_ERRORS = (CommandError, DistroError, OSError, ValueError)
+
+
+def redact(text: str) -> str:
+    """Hide URL credentials and escape terminal controls in migration diagnostics."""
+    text = re.sub(r"(?<=://)[^/\s]*@", "[redacted]@", text)
+    text = re.sub(r"(\w+://[^\s?#]+)[?#]\S*", r"\1[redacted]", text)
+    return "".join(
+        char if char.isprintable() or char in "\n\t" else repr(char)[1:-1] for char in text
+    )
+
+
+def _uri_key(uri: str) -> str | None:
+    normalized = _canonical_uri(uri)
+    return normalized.removesuffix("/") if normalized is not None else None
+
+
+def _destination(release: Release, uri: str, suite: str) -> str | None:
+    normalized = _uri_key(uri)
+    if normalized is None:
+        return None
+    parsed = urlsplit(normalized)
+    if (
+        suite == release.codename
+        and parsed.path == "/debian"
+        and parsed.hostname in _TENCENT | {"deb.debian.org", "ftp.debian.org"}
+    ):
+        return uri if parsed.hostname == "deb.debian.org" else release.base_uri
+    if suite == release.suite and (
+        release.official_uri(uri)
+        or (parsed.path == "/debian-security" and parsed.hostname in _TENCENT)
+    ):
+        return uri if parsed.hostname == "security.debian.org" else release.uri
+    return None
+
+
+def _competing(release: Release, suite: str, uri: str) -> bool:
+    return suite in {release.codename, release.suite} | DEBIAN_MOVING_SECURITY or (
+        suite.endswith("-security") and release.official_uri(uri)
+    )
+
+
+@dataclass(frozen=True)
+class _File:
+    path: Path
+    identity: tuple[int, ...]
+    text: str
+    link: tuple[int, ...]
+
+    @property
+    def mode(self) -> int:
+        return stat.S_IMODE(self.identity[2])
+
+    @property
+    def owner(self) -> tuple[int, int]:
+        return self.identity[3], self.identity[4]
+
+
+def _identity(info: os.stat_result) -> tuple[int, ...]:
+    return info.st_dev, info.st_ino, info.st_mode, info.st_uid, info.st_gid
+
+
+def _file_identity(info: os.stat_result) -> tuple[int, ...]:
+    return (*_identity(info), info.st_nlink, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+
+def _read(path: Path, *, trusted: bool = True, reject_acl: bool = False) -> _File:
+    link = _file_identity(path.lstat())
+    flags = os.O_RDONLY | os.O_CLOEXEC | os.O_NONBLOCK
+    fd = os.open(path, flags | os.O_NOFOLLOW if trusted else flags)
+    with os.fdopen(fd, "rb") as handle:
+        info = os.fstat(handle.fileno())
+        if not stat.S_ISREG(info.st_mode) or (
+            trusted and (info.st_uid != _ROOT_UID or info.st_mode & 0o7022 or info.st_nlink != 1)
+        ):
+            raise DistroError(f"unsafe APT source file: {path}")
+        if reject_acl and _access_acl(handle.fileno()) is not None:
+            raise DistroError(f"APT source has an unsupported access ACL: {path}")
+        identity = _file_identity(info)
+        data = handle.read()
+        if identity != _file_identity(path.stat()) or link != _file_identity(path.lstat()):
+            raise DistroError(f"APT source changed while reading: {path}")
+    try:
+        text = data.decode("utf-8", errors="strict" if trusted else "surrogateescape")
+    except UnicodeError as exc:
+        raise DistroError(f"non-UTF-8 APT source file: {path}") from exc
+    return _File(path, identity, text, link)
+
+
+def _directories(parts: Path) -> tuple[tuple[int, ...], ...]:
+    identities = []
+    for path in (parts, *parts.parents):
+        info = path.lstat()
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != _ROOT_UID or info.st_mode & 0o022:
+            raise DistroError(f"unsafe APT source directory: {path}")
+        identities.append(_identity(info))
+        if path == _TRUST_ROOT:
+            return tuple(identities)
+    raise DistroError(f"unexpected APT source directory: {parts}")
+
+
+def _snapshot(
+    trusted_siblings: frozenset[Path] = frozenset(),
+) -> tuple[tuple[tuple[int, ...], ...], _File, tuple[_File, ...]]:
+    parts = APT_DIR / "sources.list.d"
+    dirs = _directories(parts)
+    siblings = tuple(
+        _read(path, trusted=path in trusted_siblings)
+        for path in sorted(parts.iterdir())
+        if re.fullmatch(r"[A-Za-z0-9_-][A-Za-z0-9_.-]*\.(?:list|sources)", path.name)
+        and path.is_file()
+    )
+    if _directories(parts) != dirs:
+        raise DistroError(f"APT source directories changed while reading: {parts}")
+    return dirs, _read(APT_DIR / "sources.list", reject_acl=True), siblings
+
+
+def _layout(apt: AptSecurity) -> None:
+    raw = apt.runner.capture(
+        [
+            "apt-config",
+            "shell",
+            "MAIN",
+            "Dir::Etc::sourcelist/f",
+            "PARTS",
+            "Dir::Etc::sourceparts/d",
+        ]
+    )
+    words = shlex.split(raw)
+    primary, parts = APT_DIR / "sources.list", APT_DIR / "sources.list.d"
+    if (
+        len(words) != 2
+        or f"MAIN={primary}" not in words
+        or not ({f"PARTS={parts}", f"PARTS={parts}/"} & set(words))
+    ):
+        raise DistroError(
+            f"unexpected effective APT source paths; expected {primary} and {parts}: "
+            + redact(raw.strip()).replace("\n", "; ")
+        )
+    path_keys = {
+        f"binary::apt-get::{key}"
+        for key in ("rootdir", "dir", "dir::etc", "dir::etc::sourcelist", "dir::etc::sourceparts")
+    }
+    dump = apt.runner.capture(
+        [
+            "apt-config",
+            "dump",
+            "-o",
+            "APT::Config::Dump::Format=%F%n",
+            "-o",
+            "APT::Config::Dump::EmptyValue=true",
+        ]
+    )
+    overrides = [key for key in dump.splitlines() if key.casefold() in path_keys]
+    if overrides:
+        # apt-get merges its subtree after apt-config resolves the generic paths.
+        # Even an empty ancestor in the dump can replace a generic prefix.
+        raise DistroError(f"unsupported apt-get source path overrides: {', '.join(overrides)}")
+
+
+def _potential_competitor(release: Release, content: str) -> bool:
+    try:
+        tokens = shlex.split(content, comments=True)
+    except ValueError:
+        return bool(
+            set(re.findall(r"[a-zA-Z0-9-]+", content))
+            & ({release.codename, release.suite} | DEBIAN_MOVING_SECURITY)
+        )
+    fields = iter(tokens[1:])
+    uri = next(fields, "")
+    if uri.startswith("["):
+        while uri and not uri.endswith("]"):
+            uri = next(fields, "")
+        uri = next(fields, "")
+    if uri.startswith("cdrom:["):
+        while uri and "]" not in uri:
+            uri = next(fields, "")
+    return _competing(release, next(fields, ""), uri)
+
+
+def _entries(
+    source: _File, release: Release, *, required: frozenset[int] = frozenset()
+) -> list[tuple[int, re.Match[str]]]:
+    entries = []
+    for number, line in enumerate(source.text.split("\n"), 1):
+        content = line.partition("#")[0].strip(" \t\r")
+        if not content:
+            continue
+        match = _LINE.fullmatch(content)
+        if (
+            match is None
+            or not content.isascii()
+            or re.search(r"[\x00-\x08\x0b-\x1f\x7f'\"\\]", content)
+        ):
+            if number in required or _potential_competitor(release, content):
+                raise DistroError(f"unsupported APT source syntax: {source.path}:{number}")
+            continue
+        entries.append((number, match))
+    return entries
+
+
+def _sibling_records(source: _File, release: Release) -> Iterator[tuple[int, dict[str, str]]]:
+    if source.path.suffix == ".list":
+        for number, entry in _entries(source, release):
+            record = _list_options(entry["options"] or "")
+            for option, field in (
+                ("arch", "architectures"),
+                ("arch+", "architectures-add"),
+                ("arch-", "architectures-remove"),
+            ):
+                record[field] = record.get(option, "").replace(",", " ")
+            record.update(
+                types=entry["type"],
+                suites=entry["suite"],
+                uris=entry["uri"],
+                components=entry["components"],
+            )
+            yield number, record
+        return
+    try:
+        records = _deb822(source.text)
+    except DistroError as exc:
+        raise DistroError(f"cannot inspect APT sources: {source.path}") from exc
+    for number, record in enumerate(records, 1):
+        if record.get("enabled", "").casefold() != "no":
+            yield number, record
+
+
+_SiblingTarget = tuple[str, str, str | None, str]
+
+
+def _check_siblings(
+    apt: AptSecurity, siblings: tuple[_File, ...], primary_suites: set[str]
+) -> tuple[dict[_SiblingTarget, dict[str, str]], frozenset[Path]]:
+    release = apt.release
+    pockets = {release.codename, release.suite}
+    complementary = {}
+    scopes: dict[tuple[str, str], list[tuple[str, dict[str, str]]]] = {}
+    trusted: set[Path] = set()
+    for source in siblings:
+        for number, record in _sibling_records(source, release):
+            location = f"{source.path}:{number}"
+            for suite in record.get("suites", "").split():
+                for uri in record.get("uris", "").split():
+                    if suite in primary_suites or (
+                        suite not in pockets and _competing(release, suite, uri)
+                    ):
+                        raise DistroError(f"competing Debian source: {location}")
+                    if suite not in pockets or "deb" not in record.get("types", "").split():
+                        continue
+                    if source.path not in trusted:
+                        if source.link != source.identity:
+                            raise DistroError(f"unsafe APT source link: {source.path}")
+                        if _read(source.path) != source:
+                            raise DistroError(f"APT source changed while planning: {source.path}")
+                        trusted.add(source.path)
+                    for component in record.get("components", "").split():
+                        scopes.setdefault((suite, component), []).append((location, record))
+                        complementary[location, suite, _uri_key(uri), component] = record
+
+    # APT can collapse identical declarations before reporting indextargets.
+    # Check the actual binary declarations, independent of their URI.
+    defaults: set[str] | None = None
+    for (suite, component), declarations in scopes.items():
+        if len(declarations) < 2:
+            continue
+        locations: dict[str, str] = {}
+        for location, record in declarations:
+            arches = set(record.get("architectures", "").split())
+            if not arches:
+                if defaults is None:
+                    dump = apt.runner.capture(["apt-config", "dump"])
+                    defaults = set(
+                        re.findall(r'^APT::Architectures::\S* "([a-z0-9-]+)";$', dump, re.MULTILINE)
+                    )
+                    if not defaults:
+                        raise DistroError(f"cannot determine APT architectures for {location}")
+                arches = defaults.copy()
+            arches.update(record.get("architectures-add", "").split())
+            arches.difference_update(record.get("architectures-remove", "").split())
+            for arch in sorted(arches):
+                if arch in locations:
+                    raise DistroError(
+                        f"overlapping Debian binary targets ({suite}/{component}/{arch}): "
+                        f"{locations[arch]}, {location}"
+                    )
+                locations[arch] = location
+    return complementary, frozenset(trusted)
+
+
+def _rewrite(entry: re.Match[str], line: str, uri: str, release: Release, location: str) -> str:
+    seen = set()
+    for option in (entry["options"] or "").split():
+        key, _, value = option.partition("=")
+        safe = (
+            (key == "signed-by" and value == str(release.keyring))
+            or (_MULTIVALUE.fullmatch(key) and re.fullmatch(r"[\w-]+(?:,[\w-]+)*", value, re.ASCII))
+            or value.casefold() in _SAFE_VALUES.get(key, ())
+        )
+        if not safe or key in seen:
+            raise DistroError(f"unsafe, divergent or unknown APT source option: {location}")
+        seen.add(key)
+    offset = len(line) - len(line.lstrip(" \t"))
+    start, end = entry.span("uri")
+    updated = line[: offset + start] + uri + line[offset + end :]
+    if "signed-by" in seen:
+        return updated
+    signed_by = f"signed-by={release.keyring}"
+    if entry["options"] is None:
+        return updated[: offset + start] + f"[{signed_by}] " + updated[offset + start :]
+    end = offset + entry.end("options")
+    options = entry["options"]
+    separator = "" if not options or options.endswith((" ", "\t")) else " "
+    return updated[:end] + separator + signed_by + updated[end:]
+
+
+_Target = tuple[str, str, str | None, str, str]
+
+
+def _targets(release: Release, targets: list[dict[str, str]]) -> tuple[_Target, ...]:
+    selected = [
+        (
+            target.get("sourcesentry", ""),
+            target.get("release", ""),
+            _uri_key(target.get("repo-uri", "")),
+            target.get("architecture", ""),
+            target.get("component", ""),
+        )
+        for target in targets
+        if _competing(release, target.get("release", ""), target.get("repo-uri", ""))
+    ]
+    return tuple(sorted(selected, key=repr))
+
+
+@dataclass(frozen=True)
+class PrimaryMigration:
+    directories: tuple[tuple[int, ...], ...]
+    source: _File
+    siblings: tuple[_File, ...]
+    trusted_siblings: frozenset[Path]
+    updated: str
+    changes: tuple[tuple[int, str, str, Path | None], ...]
+    expected: tuple[_Target, ...]
+
+    def consent(self) -> list[str]:
+        path = self.source.path
+        plan = [
+            "Plan (Debian APT source migration):",
+            f"  - edit {path} in place",
+            f"  - create a private numbered backup: {path}.bak (or .bak.N)",
+        ]
+        for number, old_uri, new_uri, keyring in self.changes:
+            plan.append(f"  {path}:{number}")
+            if old_uri != new_uri:
+                plan.append(f"    URI: {old_uri} -> {new_uri}")
+            if keyring is not None:
+                plan.append(f"    add signed-by={keyring}")
+        return plan
+
+
+def plan_primary_migration(apt: AptSecurity) -> PrimaryMigration | None:
+    if apt.release.distro != "debian" or apt.runner.dry_run or not mutations_allowed():
+        return None
+    release = apt.release
+    targets = apt._targets(configured=True)
+    primary = APT_DIR / "sources.list"
+    candidates = set()
+    for target in targets:
+        location = target.get("sourcesentry", "")
+        filename, _, number = location.rpartition(":")
+        uri = target.get("repo-uri", "")
+        if (
+            filename == str(primary)
+            and target.get("architecture") == release.arch
+            and _destination(release, uri, target.get("release", ""))
+            and number.isascii()
+            and number.isdecimal()
+        ):
+            candidates.add((int(number), uri))
+    if not candidates:
+        return None
+
+    probe = _read(primary, trusted=False)
+    original = probe.text.splitlines()
+    locations = set()
+    for number, uri in sorted(candidates):
+        options = _list_line_options(original[number - 1]) if 0 < number <= len(original) else None
+        if options is None:
+            raise DistroError(f"cannot identify the active Debian source: {primary}:{number}")
+        if not _source_is_scoped(release, uri, options):
+            locations.add(number)
+    if not locations:
+        return None
+
+    source = _read(primary)
+    if source != probe:
+        raise DistroError(f"APT source changed while planning: {primary}")
+    listed = _entries(source, release, required=frozenset(locations))
+    replacements = {}
+    for number, entry in listed:
+        if number in locations and entry["type"] == "deb":
+            uri, suite = entry["uri"], entry["suite"]
+            desired = _destination(release, uri, suite)
+            options = _list_options(entry["options"] or "")
+            if desired and not _source_is_scoped(release, uri, options):
+                replacements[suite] = desired
+    if not replacements:
+        return None
+
+    _layout(apt)
+    directories, current, siblings = _snapshot()
+    if current != source:
+        raise DistroError(f"APT source changed while planning: {primary}")
+    lines = source.text.split("\n")
+    changes = []
+    entries: dict[tuple[str, str], tuple[str, str | None]] = {}
+    expected: dict[str, tuple[str, str | None, str | None, set[str]]] = {}
+    for number, entry in listed:
+        kind, uri, suite = entry["type"], entry["uri"], entry["suite"]
+        if not _competing(release, suite, uri):
+            continue
+        location = f"{source.path}:{number}"
+        options = _list_options(entry["options"] or "")
+        desired = replacements.get(suite, uri)
+        if (
+            (suite in replacements and _destination(release, uri, suite) != desired)
+            or (
+                kind == "deb"
+                and suite not in replacements
+                and not _source_is_scoped(release, uri, options)
+            )
+            or suite not in {release.codename, release.suite}
+        ):
+            raise DistroError(f"divergent Debian source: {location}")
+        if (kind, suite) in entries:
+            raise DistroError(f"duplicate Debian source: {entries[kind, suite][0]}, {location}")
+        entries[kind, suite] = location, _uri_key(uri)
+        components = entry["components"].split()
+        if (
+            not components
+            or len(components) != len(set(components))
+            or not set(components) <= release.supported_components
+        ):
+            raise DistroError(f"unsupported Debian source components: {location}")
+        if kind == "deb":
+            expected[location] = suite, _uri_key(uri), _uri_key(desired), set(components)
+        if suite in replacements:
+            original = lines[number - 1]
+            rewritten = _rewrite(entry, original, desired, release, location)
+            if rewritten != original:
+                keyring = None if "signed-by" in options else release.keyring
+                changes.append((number, uri, desired, keyring))
+                lines[number - 1] = rewritten
+
+    primary_suites = {suite for _, suite in entries}
+    for (kind, suite), (location, uri) in entries.items():
+        if kind == "deb-src" and entries.get(("deb", suite), ("", None))[1] != uri:
+            raise DistroError(f"divergent Debian deb-src entry: {location}")
+    complementary, trusted_siblings = _check_siblings(apt, siblings, primary_suites)
+    effective = _targets(release, targets)
+    remaining = {location: spec[3].copy() for location, spec in expected.items()}
+    replacement = []
+    for target in effective:
+        location, suite, uri, arch, component = target
+        spec = expected.get(location)
+        options = complementary.get((location, suite, uri, component))
+        if (
+            spec is None
+            and options is not None
+            and uri is not None
+            and _source_is_scoped(release, uri, options)
+        ):
+            replacement.append(target)
+            continue
+        if spec is None or (suite, uri) != spec[:2] or component not in spec[3]:
+            raise DistroError(f"effective APT source/layout conflict: {location or source.path}")
+        if arch == release.arch:
+            remaining[location].discard(component)
+        replacement.append((location, suite, spec[2], arch, component))
+    missing = [location for location, components in remaining.items() if components]
+    if not effective or len(effective) != len(set(effective)) or missing:
+        raise DistroError(f"divergent effective APT targets: {', '.join(missing) or source.path}")
+    if not any(
+        suite == release.codename
+        and arch == release.arch
+        and component in release.supported_components
+        for _, suite, _, arch, component in replacement
+    ):
+        raise DistroError(f"no effective scoped Debian base source for {source.path}")
+    return PrimaryMigration(
+        directories,
+        source,
+        siblings,
+        trusted_siblings,
+        "\n".join(lines),
+        tuple(changes),
+        tuple(sorted(replacement, key=repr)),
+    )
+
+
+def apply_primary_migration(apt: AptSecurity, plan: PrimaryMigration) -> tuple[Path, set[str]]:
+    path = plan.source.path
+    backup = None
+
+    def unchanged() -> None:
+        if _snapshot(plan.trusted_siblings) != (plan.directories, plan.source, plan.siblings):
+            raise DistroError(f"APT sources changed since migration consent: {path}")
+
+    def backed_up(saved: Path) -> None:
+        nonlocal backup
+        backup = saved
+
+    def safe_to_replace() -> None:
+        if backup is None:
+            raise DistroError(f"missing required APT source backup: {path}")
+        copy = _read(backup)
+        if (
+            copy.text != plan.source.text
+            or copy.mode != (plan.source.mode & 0o600)
+            or copy.owner != plan.source.owner
+        ):
+            raise DistroError(f"APT backup does not match the approved snapshot: {backup}")
+        _layout(apt)
+        unchanged()
+
+    if apt.release.distro != "debian" or apt.runner.dry_run or not mutations_allowed():
+        raise DistroError("Debian source migration requires interactive apply")
+    try:
+        unchanged()
+        with locked_target(path):
+            if plan_primary_migration(apt) != plan:
+                raise DistroError(f"APT source migration plan changed since consent: {path}")
+            unchanged()
+            result = write_dropin(
+                path,
+                plan.updated,
+                mode=plan.source.mode,
+                secret=True,
+                on_backup=backed_up,
+                require_backup=True,
+                backup_mode=0o600,
+                owner=plan.source.owner,
+                before_replace=safe_to_replace,
+            )
+            directories, source, siblings = _snapshot(plan.trusted_siblings)
+            if (
+                result != "written"
+                or backup is None
+                or source.text != plan.updated
+                or source.mode != plan.source.mode
+                or source.owner != plan.source.owner
+                or (directories, siblings) != (plan.directories, plan.siblings)
+            ):
+                raise DistroError(f"APT migration file postcondition failed: {path}")
+            _layout(apt)
+            if _targets(apt.release, apt._targets(configured=True)) != plan.expected:
+                raise DistroError(f"migrated APT sources are not effective: {path}")
+            uris = apt.sources()
+            expected_uris = {
+                uri
+                for _, suite, uri, arch, _ in plan.expected
+                if suite == apt.release.suite and arch == apt.release.arch
+            }
+            expected_components = {
+                component
+                for _, suite, _, arch, component in plan.expected
+                if suite == apt.release.codename and arch == apt.release.arch
+            } & apt.release.supported_components
+            if (
+                {_uri_key(uri) for uri in uris} != expected_uris
+                or set(apt.components) != expected_components
+                or _snapshot(plan.trusted_siblings) != (directories, source, siblings)
+            ):
+                raise DistroError(f"APT source trust or layout changed during verification: {path}")
+            return backup, uris
+    except _ERRORS as exc:
+        if backup is not None:
+            message = f"{redact(str(exc))}; backup at {backup}; no upgrade"
+            raise DistroError(message) from exc
+        if isinstance(exc, CommandError):
+            raise DistroError(redact(str(exc))) from exc
+        raise

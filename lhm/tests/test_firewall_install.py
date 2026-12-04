@@ -1,10 +1,13 @@
 """Exercise the Debian UFW bootstrap without accessing host package or firewall state."""
 
 import hashlib
+import os
 import subprocess
 import tarfile
 from collections.abc import Callable, Mapping
+from dataclasses import replace
 from io import BytesIO, StringIO
+from ipaddress import IPv4Address
 from pathlib import Path, PurePosixPath
 from types import SimpleNamespace
 from typing import TextIO, cast
@@ -17,8 +20,19 @@ from lhm.core.apt_security import AptSecurity
 from lhm.core.confirm import BYPASS_ENV
 from lhm.core.report import Status
 from lhm.core.runner import Runner
-from lhm.modules import caddy, firewall, firewall_install, firewall_ufw, ssh, ssh_watchdog
+from lhm.core.userkeys import Account
+from lhm.modules import (
+    caddy,
+    firewall,
+    firewall_install,
+    firewall_ssh,
+    firewall_ufw,
+    ssh,
+    ssh_session,
+    ssh_watchdog,
+)
 from lhm.modules import firewall_install_guard as guard
+from lhm.modules.ssh_session import SshSessionError
 
 MISSING = "dpkg-query: no packages found matching ufw\n"
 NOT_INSTALLED = "unknown ok not-installed\t\n"
@@ -101,6 +115,10 @@ class Host:
         if stage == "rules":
             assert self.installed and not self.rules
             assert "  - current SSH port(s): 22/tcp" in plan
+            assert "  - allow 22/tcp" in plan
+            assert "  - default deny incoming" in plan
+            assert "  - default allow outgoing" in plan
+            assert "  - enable ufw --force" in plan
         return self.answers.pop(0)
 
     def _hook(self, cmd: list[str], root: Path) -> None:
@@ -236,11 +254,19 @@ class Host:
 def host(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Host:
     host = Host()
     monkeypatch.delenv(BYPASS_ENV, raising=False)
+    for var in ("SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY"):
+        monkeypatch.delenv(var, raising=False)
     monkeypatch.setattr(firewall, "UFW_LOCK_TARGET", tmp_path / "ufw.conf")
     monkeypatch.setattr(ssh, "SSHD_DROPIN", tmp_path / "ssh.conf")
-    monkeypatch.setattr(ssh, "_local_recovery_console", lambda: host.console)
     monkeypatch.setattr(ssh_watchdog, "current", lambda: None)
     monkeypatch.setattr(firewall, "confirm_once", host.confirmation)
+    terminal = SimpleNamespace(fileno=lambda: 0, isatty=lambda: True)
+    monkeypatch.setattr(
+        firewall_ssh, "sys", SimpleNamespace(stdin=terminal, stdout=terminal, stderr=object())
+    )
+    monkeypatch.setattr(ssh, "sys", SimpleNamespace(stdin=terminal))
+    monkeypatch.setattr(os, "tcgetpgrp", lambda fd: os.getpgrp())
+    monkeypatch.setattr(os, "ttyname", lambda fd: "/dev/tty1" if host.console else "/dev/pts/7")
     monkeypatch.setattr(guard, "require_database", lambda: None)
     monkeypatch.setattr(guard, "fresh_layout", lambda: host.profile_exists)
     real_resolve = Path.resolve
@@ -283,6 +309,273 @@ def test_missing_install_then_fresh_firewall_plan(host: Host) -> None:
     assert host.rules == ["22345/tcp", "22/tcp", "80/tcp"]
     assert host.post_active and results[0].status is Status.CHANGED
     assert results[-1].status is Status.OK
+
+
+@pytest.fixture
+def ssh_host(host: Host, monkeypatch: pytest.MonkeyPatch) -> firewall_ssh.Evidence:
+    host.console = False
+    evidence = firewall_ssh.Evidence(
+        "boot",
+        Account("admin", 1000, 1000, Path("/home/admin")),
+        ((30, 2), (20, 1)),
+        (1, 1),
+        (1, 2),
+        (1, "1", (IPv4Address("192.0.2.10"), 22), (IPv4Address("198.51.100.10"), 45678)),
+        frozenset({firewall_ssh._Listener("0.0.0.0", 22, 2, "2", 10)}),
+    )
+    monkeypatch.setattr(firewall_ssh, "capture", lambda runner: evidence)
+    return evidence
+
+
+@pytest.mark.parametrize("approve", [True, False])
+def test_standalone_cli_auto_installs_over_ssh_then_prompts_once(
+    host: Host,
+    ssh_host: firewall_ssh.Evidence,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    approve: bool,
+) -> None:
+    host.answers = [approve]
+
+    def execute(cmd: list[str], timeout: float | None) -> subprocess.CompletedProcess[str]:
+        if "update" in cmd:
+            notice = capsys.readouterr().err
+            assert "automatically" in notice and "enable the systemd unit for boot" in notice
+            assert "not guaranteed" in notice
+        return host.run(cmd, timeout)
+
+    monkeypatch.setattr(cli, "is_root", lambda: True)
+    monkeypatch.setattr(cli, "Runner", lambda **kwargs: Runner(exec_fn=execute, **kwargs))
+    assert cli.main(["apply", "firewall"]) == (cli.EXIT_OK if approve else cli.EXIT_ABORT)
+    assert host.events == ["apt update", "apt install", "confirm rules"]
+    assert host.installed and host.post_active is approve
+    if not approve:
+        assert not host.rules
+        assert "remains installed and inactive" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("installed", [True, False])
+@pytest.mark.parametrize("approve", [True, False])
+def test_standalone_local_or_already_installed_has_one_non_bypass_prompt(
+    host: Host, installed: bool, approve: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    host.installed = installed
+    host.answers = [approve]
+    if installed:
+        monkeypatch.setenv(BYPASS_ENV, "1")
+    results = firewall.apply_firewall(Runner(exec_fn=host.run), standalone=True)
+    before_prompt = [] if installed else ["apt update", "apt install"]
+    assert host.events == [*before_prompt, "confirm rules"]
+    assert host.installed and host.post_active is approve
+    assert host.rules == (["22345/tcp", "22/tcp"] if approve else [])
+    assert results[-1].status is (Status.OK if approve else Status.ABORTED)
+
+
+@pytest.mark.parametrize("installed", [True, False])
+@pytest.mark.parametrize("terminal_problem", ["redirected", "different", "background"])
+def test_standalone_requires_same_foreground_terminal_before_writes(
+    host: Host,
+    installed: bool,
+    terminal_problem: str,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    host.installed = installed
+    host.answers = [True]
+    with (tmp_path / "output").open("w") as output:
+        monkeypatch.setattr(
+            firewall_ssh,
+            "sys",
+            SimpleNamespace(
+                stdin=SimpleNamespace(fileno=lambda: 0, isatty=lambda: True),
+                stdout=SimpleNamespace(
+                    fileno=lambda: 0 if terminal_problem == "background" else output.fileno(),
+                    isatty=lambda: terminal_problem != "redirected",
+                ),
+            ),
+        )
+        if terminal_problem == "background":
+            monkeypatch.setattr(os, "tcgetpgrp", lambda fd: os.getpgrp() + 1)
+        results = firewall.apply_firewall(Runner(exec_fn=host.run), standalone=True)
+    assert results[-1].status is Status.FAIL
+    assert "terminal" in results[-1].detail
+    assert not host.events and not host.rules and not host.post_active
+    assert host.installed is installed
+
+
+def test_installed_ssh_retry_requires_fresh_evidence_after_decline(
+    host: Host, ssh_host: firewall_ssh.Evidence, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    host.answers = [False, True]
+    runner = Runner(exec_fn=host.run)
+    assert firewall.apply_firewall(runner, standalone=True)[-1].status is Status.ABORTED
+    assert host.installed
+
+    def disconnected(runner: Runner) -> firewall_ssh.Evidence:
+        raise SshSessionError("SSH disconnected")
+
+    monkeypatch.setattr(firewall_ssh, "capture", disconnected)
+    assert firewall.apply_firewall(runner, standalone=True)[-1].status is Status.FAIL
+    assert host.events == ["apt update", "apt install", "confirm rules"]
+    assert not host.rules and not host.post_active
+    monkeypatch.setattr(firewall_ssh, "capture", lambda runner: ssh_host)
+    assert firewall.apply_firewall(runner, standalone=True)[-1].status is Status.OK
+    assert host.events == ["apt update", "apt install", "confirm rules", "confirm rules"]
+    assert host.rules == ["22345/tcp", "22/tcp"] and host.post_active
+
+
+@pytest.mark.parametrize("retry", [False, True])
+def test_installed_firewall_refuses_env_cleared_reattached_tmux(
+    host: Host, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, retry: bool
+) -> None:
+    runner = Runner(exec_fn=host.run)
+    if retry:
+        host.answers = [False, True]
+        assert firewall.apply_firewall(runner, standalone=True)[-1].status is Status.ABORTED
+    else:
+        host.installed = True
+        host.answers = [True]
+    initial_events = host.events.copy()
+    host.console = False
+    for var in ("SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY"):
+        monkeypatch.delenv(var, raising=False)
+    proc = tmp_path / "proc"
+    boot = proc / "sys/kernel/random/boot_id"
+    boot.parent.mkdir(parents=True)
+    boot.write_text("d5bd8c51-70bc-4a0f-8101-d5d3646e07a0\n", encoding="ascii")
+    for pid, parent, command in (
+        (80, 70, "python3"),
+        (70, 50, "sudo"),
+        (50, 20, "bash"),
+        (20, 1, "tmux"),
+    ):
+        path = proc / str(pid)
+        path.mkdir()
+        # PID order and start-time order coincide in this fixture.
+        (path / "stat").write_text(f"{pid} ({command}) S {parent} {'0 ' * 17}{pid}\n")
+        (path / "cmdline").write_bytes(f"{command}\0".encode())
+        (path / "exe").symlink_to(f"/usr/bin/{command}")
+    monkeypatch.setattr(ssh_session, "_PROC", proc)
+    monkeypatch.setattr(os, "getpid", lambda: 80)
+    monkeypatch.setattr(os, "ttyname", lambda fd: "/dev/pts/7")
+    monkeypatch.setattr(firewall_ssh, "getuid", lambda: 0)
+    monkeypatch.setattr(firewall_ssh, "geteuid", lambda: 0)
+    account = Account("admin", 1000, 1000, Path("/home/admin"))
+    monkeypatch.setattr(ssh, "_sudo_invoker", lambda *args, **kwargs: account)
+    results = firewall.apply_firewall(runner, standalone=True)
+    assert results[-1].status is Status.FAIL and "no supported SSH transport" in results[-1].detail
+    assert host.events == initial_events and not host.rules and not host.post_active
+
+
+@pytest.mark.parametrize("drift_on", [0, 3, 4])
+def test_installed_ssh_uses_verified_ports_and_rechecks_before_writes_and_enable(
+    host: Host,
+    ssh_host: firewall_ssh.Evidence,
+    monkeypatch: pytest.MonkeyPatch,
+    drift_on: int,
+) -> None:
+    host.installed = True
+    host.answers = [True]
+    calls = 0
+
+    def capture(runner: Runner) -> firewall_ssh.Evidence:
+        nonlocal calls
+        calls += 1
+        if calls == drift_on:
+            listener = next(iter(ssh_host.listeners))
+            return replace(ssh_host, listeners=frozenset({replace(listener, cookie="changed")}))
+        return ssh_host
+
+    monkeypatch.setattr(firewall_ssh, "capture", capture)
+    monkeypatch.setattr(
+        firewall.checks, "current_ssh_ports", lambda runner: pytest.fail("unverified port probe")
+    )
+    results = firewall.apply_firewall(Runner(exec_fn=host.run), standalone=True)
+    assert calls == (drift_on or 4)
+    assert host.events == ["confirm rules"] and host.post_active is (drift_on == 0)
+    assert results[-1].status is (Status.FAIL if drift_on else Status.OK)
+    assert host.rules == ([] if drift_on == 3 else ["22345/tcp", "22/tcp"])
+
+
+def test_losing_local_terminal_after_affirmative_answer_blocks_writes(
+    host: Host, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    host.installed = True
+
+    def approve(plan: list[str], *, allow_bypass: bool) -> bool:
+        approved = host.confirmation(plan, allow_bypass=allow_bypass)
+        monkeypatch.setattr(os, "tcgetpgrp", lambda fd: os.getpgrp() + 1)
+        return approved
+
+    monkeypatch.setattr(firewall, "confirm_once", approve)
+    results = firewall.apply_firewall(Runner(exec_fn=host.run), standalone=True)
+    assert results[-1].status is Status.FAIL
+    assert "foreground terminal" in results[-1].detail
+    assert host.events == ["confirm rules"] and not host.rules and not host.post_active
+
+
+@pytest.mark.parametrize("at_enable", [False, True])
+def test_local_console_evidence_is_rechecked_before_rules_and_enable(
+    host: Host, monkeypatch: pytest.MonkeyPatch, at_enable: bool
+) -> None:
+    host.installed = True
+
+    def approve(plan: list[str], *, allow_bypass: bool) -> bool:
+        result = host.confirmation(plan, allow_bypass=allow_bypass)
+        host.console = at_enable
+        return result
+
+    def execute(cmd: list[str], timeout: float | None) -> subprocess.CompletedProcess[str]:
+        if cmd == ["ufw", "default", "allow", "outgoing"]:
+            host.console = False
+        return host.run(cmd, timeout)
+
+    monkeypatch.setattr(firewall, "confirm_once", approve)
+    results = firewall.apply_firewall(Runner(exec_fn=execute), standalone=True)
+    assert results[-1].status is Status.FAIL
+    assert "local recovery console no longer verified" in results[-1].detail
+    assert not host.post_active
+    assert host.rules == (["22345/tcp", "22/tcp"] if at_enable else [])
+
+
+@pytest.mark.parametrize("fail_on", [1, 2, 3, 4, 5, 6])
+def test_standalone_session_loss_or_drift_blocks_next_stage(
+    host: Host,
+    ssh_host: firewall_ssh.Evidence,
+    monkeypatch: pytest.MonkeyPatch,
+    fail_on: int,
+) -> None:
+    calls = 0
+    host.answers = [True]
+
+    def capture(runner: Runner) -> firewall_ssh.Evidence:
+        nonlocal calls
+        calls += 1
+        if calls != fail_on:
+            return ssh_host
+        if fail_on == 5:
+            return replace(ssh_host, netns=(1, 3))
+        raise SshSessionError("SSH disconnected")
+
+    monkeypatch.setattr(firewall_ssh, "capture", capture)
+    results = firewall.apply_firewall(Runner(exec_fn=host.run), standalone=True)
+    assert results[-1].status is Status.FAIL
+    assert host.installed is (fail_on >= 3)
+    assert ("confirm rules" in host.events) is (fail_on >= 5)
+    assert not host.post_active
+    if fail_on == 6:
+        assert host.rules == ["22345/tcp", "22/tcp"]
+        assert any("enable was not attempted" in result.detail for result in results)
+    else:
+        assert not host.rules
+
+
+def test_shared_apply_cannot_auto_install_over_ssh(
+    host: Host, ssh_host: firewall_ssh.Evidence
+) -> None:
+    results = firewall.apply_firewall(Runner(exec_fn=host.run))
+    assert results[0].status is Status.FAIL and "verified Linux console" in results[0].detail
+    assert not host.installed and not host.events
 
 
 @pytest.mark.parametrize("owner", ["openssh-server", "unknown-package"])
@@ -373,7 +666,7 @@ def test_dry_run_prints_honest_conditional_package_plan(
     assert out.index("Plan (UFW package only") < out.index("Plan (firewall)")
 
 
-@pytest.mark.parametrize("flag", ["-y", "--yes"])
+@pytest.mark.parametrize("flag", ["-y", "--yes", "--allow-ssh-install"])
 def test_yes_flag_is_not_an_install_bypass(flag: str) -> None:
     with pytest.raises(SystemExit, match=str(cli.EXIT_USAGE)):
         cli.main(["apply", "firewall", flag])

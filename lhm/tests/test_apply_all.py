@@ -106,6 +106,7 @@ def test_apply_all_runs_modules_in_order(
         )
 
     monkeypatch.setattr(updates, "AptSecurity", apt_security)
+    monkeypatch.setattr(updates, "plan_primary_migration", lambda _apt: None)
     # The updates tests cover the trusted helper and host timer; do not touch them here.
     monkeypatch.setattr(updates, "configure_timer", lambda _runner: False)
     monkeypatch.setattr(updates, "preflight_timer", lambda _runner: None)

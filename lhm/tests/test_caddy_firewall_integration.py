@@ -5,6 +5,7 @@ import json
 import os
 import socket
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -13,7 +14,7 @@ from lhm import cli
 from lhm.core import network
 from lhm.core.confirm import BYPASS_ENV
 from lhm.core.runner import Runner
-from lhm.modules import caddy, firewall, firewall_install_guard, ssh, ssh_watchdog
+from lhm.modules import caddy, firewall, firewall_install_guard, firewall_ssh, ssh, ssh_watchdog
 
 SITE = "app.example.com"
 CADDY_PID = 99
@@ -278,6 +279,17 @@ def test_apply_firewall_uses_live_managed_caddy(
     monkeypatch.setenv(BYPASS_ENV, "1")
     monkeypatch.setattr(cli, "is_root", lambda: True)
     host = Host(ipv6=ipv6, vendor_unit=vendor_unit)
+    prompts: list[str] = []
+
+    def approve(prompt: str) -> str:
+        assert not host.mutations
+        prompts.append(prompt)
+        return "y"
+
+    monkeypatch.setattr(sys.stdin, "isatty", lambda: True)
+    monkeypatch.setattr("builtins.input", approve)
+    monkeypatch.setattr(firewall_ssh, "foreground_terminal", lambda: (1, 1))
+    monkeypatch.setattr(ssh, "_local_recovery_console", lambda: True)
 
     def make_runner(*, dry_run: bool, verbose: bool) -> Runner:
         return Runner(dry_run=dry_run, verbose=verbose, exec_fn=host)
@@ -285,6 +297,7 @@ def test_apply_firewall_uses_live_managed_caddy(
     monkeypatch.setattr(cli, "Runner", make_runner)
     # The SSH, Caddy and UFW production locks are confined to tmp_path.
     assert cli.main(["apply", "firewall"]) == cli.EXIT_OK
+    assert len(prompts) == 1
     assert runtime_pids and set(runtime_pids) == {CADDY_PID}
     assert host.mutations == [
         ["ufw", "allow", "22345/tcp"],

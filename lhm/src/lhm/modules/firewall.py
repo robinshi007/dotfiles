@@ -1,6 +1,7 @@
 """Firewall module: ufw, always allowing the SSH port before default deny."""
 
 import re
+import sys
 from collections.abc import Sequence
 from contextlib import ExitStack, nullcontext
 from pathlib import Path
@@ -12,13 +13,15 @@ from lhm.core.files import locked_target
 from lhm.core.network import Family
 from lhm.core.report import Status, StepResult
 from lhm.core.runner import CommandError, Runner
-from lhm.modules import caddy, firewall_install, firewall_ufw, ssh, ssh_watchdog
+from lhm.modules import caddy, firewall_install, firewall_ssh, firewall_ufw, ssh, ssh_watchdog
 from lhm.modules.firewall_install_guard import AdmissionError
+from lhm.modules.ssh_session import SshSessionError
 
 SSH_PORT = 22345
 SSH_RULE = f"{SSH_PORT}/tcp"
 CADDY_INGRESS = ("80/tcp", "443/tcp")
 UFW_LOCK_TARGET = Path(firewall_ufw.UFW_CONFIG)
+_RECOVERY = "Inspect dpkg, UFW and SSH from the local console; automatic rollback is not guaranteed"
 
 
 class RuleError(ValueError):
@@ -194,7 +197,9 @@ def _ssh_pending_problem() -> str | None:
     return None
 
 
-def apply_firewall(runner: Runner, *, allow: Sequence[str] = ()) -> list[StepResult]:
+def apply_firewall(
+    runner: Runner, *, allow: Sequence[str] = (), standalone: bool = False
+) -> list[StepResult]:
     try:
         extra = [parse_allow(value) for value in allow]
     except RuleError as exc:
@@ -211,8 +216,6 @@ def apply_firewall(runner: Runner, *, allow: Sequence[str] = ()) -> list[StepRes
         state, _ = firewall_install.package_state(runner)
     except (CommandError, OSError, UnicodeError, AdmissionError):
         state = "unsafe"
-    if state == "installed":
-        return _plan_firewall(runner, extra)
     if state == "unsafe":
         return [
             StepResult(
@@ -222,30 +225,75 @@ def apply_firewall(runner: Runner, *, allow: Sequence[str] = ()) -> list[StepRes
                 "Inspect `dpkg-query -W ufw` and `dpkg --audit` from the local console",
             )
         ]
-    installed = _install_missing(runner)
-    if installed.status is not Status.CHANGED:
-        return [installed]
-    return [installed, *_plan_firewall(runner, extra, freshly_installed=True)]
+    terminal = None
+    evidence = None
+    if standalone:
+        try:
+            terminal = firewall_ssh.foreground_terminal()
+            if not ssh._local_recovery_console() and (
+                state == "installed" or not bypass_requested()
+            ):
+                evidence = firewall_ssh.capture(runner)
+        except SshSessionError as exc:
+            return [
+                StepResult(
+                    "firewall",
+                    Status.FAIL,
+                    f"{exc}; no changes made. Use a verified Linux recovery console "
+                    "or a direct interactive OpenSSH login with sudo",
+                )
+            ]
+    installed = None
+    if state == "absent":
+        installed = _install_missing(runner, terminal=terminal, evidence=evidence)
+        if installed.status is not Status.CHANGED:
+            return [installed]
+    results = _plan_firewall(
+        runner, extra, freshly_installed=installed is not None, terminal=terminal, evidence=evidence
+    )
+    if evidence is not None and any(result.status is Status.FAIL for result in results):
+        results.append(StepResult("recovery", Status.FAIL, f"UFW remains installed. {_RECOVERY}"))
+    return [installed, *results] if installed is not None else results
 
 
-def _install_missing(runner: Runner) -> StepResult:
+def _install_missing(
+    runner: Runner,
+    *,
+    terminal: firewall_ssh.Identity | None,
+    evidence: firewall_ssh.Evidence | None,
+) -> StepResult:
     label = "install ufw"
-    if bypass_requested() or not ssh._local_recovery_console():
+    if bypass_requested() or (evidence is None and not ssh._local_recovery_console()):
         return StepResult(
             label,
             Status.FAIL,
             "UFW is absent; run interactively as root from a verified Linux console "
             "(not SSH or a PTY) without LHM_CONFIRM_BYPASS",
         )
-    if not confirm_once(firewall_install.PLAN, allow_bypass=False):
+    if terminal is None and not confirm_once(firewall_install.PLAN, allow_bypass=False):
         return StepResult(label, Status.ABORTED, "UFW installation declined; no changes made")
+    started = False
     try:
         with locked_target(ssh.SSHD_DROPIN):
             if problem := _ssh_pending_problem():
                 raise DistroError(problem)
-            if not ssh._local_recovery_console():
+            if evidence is not None:
+                firewall_ssh.recheck(runner, evidence)
+            elif not ssh._local_recovery_console():
                 raise DistroError("local recovery console no longer verified")
+            if terminal is not None:
+                firewall_ssh.require_terminal(terminal)
+                notice = [
+                    "lhm: installing the reviewed UFW package automatically; "
+                    "no firewall rule changes yet.",
+                    *firewall_install.PLAN[1:],
+                    f"  - If interrupted: {_RECOVERY}",
+                ]
+                print("\n".join(notice), file=sys.stderr, flush=True)
+            started = True
             firewall_install.install(runner)
+            if evidence is not None:
+                firewall_ssh.recheck(runner, evidence)
             firewall_install.verify_package(runner)
             settings = firewall_ufw.settings(runner)
             status = _ufw_status(runner)
@@ -260,7 +308,23 @@ def _install_missing(runner: Runner) -> StepResult:
                 or (unit != "inactive\n")
             ):
                 raise DistroError("post-install UFW ENABLED=no and inactive state unverified")
-    except (DistroError, AdmissionError, CommandError, OSError, UnicodeError) as exc:
+    except (
+        DistroError,
+        AdmissionError,
+        CommandError,
+        OSError,
+        UnicodeError,
+        SshSessionError,
+        KeyboardInterrupt,
+    ) as exc:
+        if isinstance(exc, KeyboardInterrupt) and evidence is None:
+            raise
+        if terminal is not None:
+            state = (
+                "UFW installation may be partial" if started else "UFW installation not attempted"
+            )
+            why = str(exc) or "interrupted"
+            return StepResult(label, Status.FAIL, f"{why}; {state}; no rules applied. {_RECOVERY}")
         return StepResult(
             label,
             Status.FAIL,
@@ -270,14 +334,23 @@ def _install_missing(runner: Runner) -> StepResult:
 
 
 def _plan_firewall(
-    runner: Runner, extra: list[str], *, freshly_installed: bool = False
+    runner: Runner,
+    extra: list[str],
+    *,
+    freshly_installed: bool = False,
+    terminal: firewall_ssh.Identity | None = None,
+    evidence: firewall_ssh.Evidence | None = None,
 ) -> list[StepResult]:
     if freshly_installed and (problem := _ssh_pending_problem()):
         return [StepResult("firewall", Status.FAIL, f"{problem}; no rules applied")]
 
     # Probe the ports sshd listens on RIGHT NOW: a server still on 22 must not
     # lose its listener when ufw flips to default deny incoming.
-    current = [] if runner.dry_run else checks.current_ssh_ports(runner)
+    current = []
+    if evidence is not None:
+        current = evidence.ports
+    elif not runner.dry_run:
+        current = checks.current_ssh_ports(runner)
     if current is None:
         return [
             StepResult(
@@ -473,10 +546,27 @@ def _plan_firewall(
             )
         ]
 
-    confirmed = confirm_once(plan, allow_bypass=False) if freshly_installed else confirm_once(plan)
+    try:
+        if evidence is not None:
+            plan.append(f"  - SSH may disconnect. {_RECOVERY}")
+            firewall_ssh.recheck(runner, evidence)
+        if terminal is not None:
+            firewall_ssh.require_terminal(terminal)
+        confirmed = (
+            confirm_once(plan, allow_bypass=False)
+            if terminal is not None or freshly_installed
+            else confirm_once(plan)
+        )
+        if not confirmed and evidence is not None:
+            firewall_ssh.recheck(runner, evidence)
+    except (SshSessionError, OSError, KeyboardInterrupt) as exc:
+        if terminal is None or (isinstance(exc, KeyboardInterrupt) and evidence is None):
+            raise
+        why = str(exc) or "interrupted"
+        return [StepResult("firewall", Status.FAIL, f"{why}; no rules applied")]
     if not confirmed:
         detail = (
-            "UFW package remains installed; no firewall rules applied"
+            "UFW package remains installed and inactive; no firewall rules applied"
             if freshly_installed
             else "aborted; no changes made"
         )
@@ -485,7 +575,7 @@ def _plan_firewall(
     try:
         # All cooperating writers take locks in SSH -> Caddy -> UFW order.
         with locked_target(ssh.SSHD_DROPIN), ExitStack() as held:
-            if freshly_installed and not ssh._local_recovery_console():
+            if freshly_installed and terminal is None and not ssh._local_recovery_console():
                 return [StepResult("firewall", Status.FAIL, "local console lost; no rules applied")]
             if freshly_installed:
                 try:
@@ -502,13 +592,14 @@ def _plan_firewall(
                         "firewall", Status.FAIL, "live managed Caddy changed; no changes made"
                     )
                 ]
-            current_under_lock = checks.current_ssh_ports(runner)
-            if current_under_lock is None or set(current_under_lock) != set(current):
-                return [
-                    StepResult(
-                        "firewall", Status.FAIL, "SSH listener ports changed; no changes made"
-                    )
-                ]
+            if evidence is None:
+                current_under_lock = checks.current_ssh_ports(runner)
+                if current_under_lock is None or set(current_under_lock) != set(current):
+                    return [
+                        StepResult(
+                            "firewall", Status.FAIL, "SSH listener ports changed; no changes made"
+                        )
+                    ]
             if (
                 settings is None
                 or firewall_ufw.settings(runner) != settings
@@ -519,7 +610,23 @@ def _plan_firewall(
                 return [
                     StepResult("firewall", Status.FAIL, "UFW evidence changed; no changes made")
                 ]
-            return _apply_confirmed(runner, rule_plan, rules, families, enabled=enabled)
+            if terminal is not None:
+                firewall_ssh.require_terminal(terminal)
+                if evidence is not None:
+                    firewall_ssh.recheck(runner, evidence)
+                elif not ssh._local_recovery_console():
+                    raise SshSessionError("local recovery console no longer verified")
+            return _apply_confirmed(
+                runner,
+                rule_plan,
+                rules,
+                families,
+                enabled=enabled,
+                terminal=terminal,
+                evidence=evidence,
+            )
+    except SshSessionError as exc:
+        return [StepResult("firewall", Status.FAIL, f"{exc}; no rules applied")]
     except OSError as exc:
         return [
             StepResult("firewall", Status.FAIL, f"SSH, Caddy, or firewall lock unavailable: {exc}")
@@ -533,8 +640,11 @@ def _apply_confirmed(
     families: Sequence[Family],
     *,
     enabled: bool,
+    terminal: firewall_ssh.Identity | None = None,
+    evidence: firewall_ssh.Evidence | None = None,
 ) -> list[StepResult]:
     results = []
+    enabling = False
     try:
         for label, command in rule_plan:
             if command:
@@ -557,18 +667,39 @@ def _apply_confirmed(
             results.append(StepResult("default deny incoming", Status.CHANGED))
             runner.run(["ufw", "default", "allow", "outgoing"])
             results.append(StepResult("default allow outgoing", Status.CHANGED))
+            if terminal is not None:
+                firewall_ssh.require_terminal(terminal)
+                if evidence is not None:
+                    firewall_ssh.recheck(runner, evidence)
+                elif not ssh._local_recovery_console():
+                    raise SshSessionError("local recovery console no longer verified")
+            enabling = True
             runner.run(["ufw", "--force", "enable"])
             results.append(StepResult("enable ufw", Status.CHANGED))
         else:
             results.append(StepResult("default deny incoming", Status.SKIPPED, "already set"))
             results.append(StepResult("default allow outgoing", Status.SKIPPED, "already set"))
             results.append(StepResult("enable ufw", Status.SKIPPED, "already active"))
-    except (CommandError, OSError) as exc:
+        if terminal is not None:
+            results.append(_verify(runner, rules, families))
+    except (CommandError, OSError, SshSessionError, KeyboardInterrupt) as exc:
+        if isinstance(exc, KeyboardInterrupt) and evidence is None:
+            raise
+        if terminal is not None:
+            state = (
+                "UFW may be active"
+                if enabling
+                else "rules or defaults may be staged; UFW enable was not attempted"
+            )
+            why = str(exc) or "interrupted"
+            results.append(StepResult("firewall", Status.FAIL, f"{why}; {state}"))
+            return results
         results.append(StepResult("firewall", Status.FAIL, str(exc)))
         print("lhm: check UFW and SSH from a local console before attempting recovery", flush=True)
         return results
 
-    results.append(_verify(runner, rules, families))
+    if terminal is None:
+        results.append(_verify(runner, rules, families))
     return results
 
 
@@ -639,5 +770,7 @@ class FirewallModule:
     description = "ufw: allow 22345/tcp first, then default deny incoming"
     implemented = True
 
-    def apply(self, runner: Runner, *, allow: Sequence[str] = ()) -> list[StepResult]:
-        return apply_firewall(runner, allow=allow)
+    def apply(
+        self, runner: Runner, *, allow: Sequence[str] = (), standalone: bool = False
+    ) -> list[StepResult]:
+        return apply_firewall(runner, allow=allow, standalone=standalone)

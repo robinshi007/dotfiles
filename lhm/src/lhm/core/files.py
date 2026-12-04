@@ -15,7 +15,7 @@ from typing import Literal
 from unicodedata import category
 
 from lhm.core import colors
-from lhm.core.backup import backup_file
+from lhm.core.backup import _apply_access_acl, _fsync_dir, backup_file
 from lhm.core.mutations import mutations_allowed
 
 _PACKAGE_DIR = Path(__file__).resolve().parents[1]
@@ -141,7 +141,14 @@ def remove_file(path: str | Path, *, missing_ok: bool = False) -> bool:
     return True
 
 
-def _atomic_write(path: Path, content: str, mode: int | None = None) -> None:
+def _atomic_write(
+    path: Path,
+    content: str,
+    mode: int | None = None,
+    *,
+    owner: tuple[int, int] | None = None,
+    before_replace: Callable[[], None] | None = None,
+) -> None:
     effective = 0o644 if mode is None else mode
     if mode is None and path.is_file() and not path.is_symlink():
         effective = path.stat().st_mode & 0o777
@@ -152,9 +159,20 @@ def _atomic_write(path: Path, content: str, mode: int | None = None) -> None:
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
             handle.write(content)
             handle.flush()
+            if owner is not None:
+                info = os.fstat(handle.fileno())
+                if (info.st_uid, info.st_gid) != owner:
+                    os.fchown(handle.fileno(), *owner)
+                _apply_access_acl(handle.fileno(), None)
+                os.fchmod(handle.fileno(), effective)
             os.fsync(handle.fileno())
-        os.chmod(tmp, effective)
+        if owner is None:
+            os.chmod(tmp, effective)
+        if before_replace is not None:
+            before_replace()
         os.replace(tmp, path)
+        if before_replace is not None:
+            _fsync_dir(path.parent)
     except BaseException:
         tmp.unlink(missing_ok=True)
         raise
@@ -175,12 +193,19 @@ def write_dropin(
     secret: bool = False,
     on_backup: Callable[[Path], None] | None = None,
     require_backup: bool = False,
+    backup_mode: int | None = None,
+    owner: tuple[int, int] | None = None,
+    before_replace: Callable[[], None] | None = None,
 ) -> WriteOutcome:
     """Write a drop-in atomically, skipping when content is already identical.
 
-    ``mode`` fixes the resulting file mode and caps the fresh backup's mode.
+    ``mode`` fixes the resulting file mode and caps the backup unless a
+    separate ``backup_mode`` cap is given.
     ``on_backup`` receives the exact backup produced for this write, if any.
     ``require_backup`` refuses to write unless a fresh backup can be made.
+    ``owner`` sets the temp file UID/GID and strips inherited ACLs.
+    ``before_replace`` checks the original after staging; it also enables a
+    directory sync after replacement and reports the backup before its sync.
     ``secret`` keeps ``--verbose`` from printing the content (and the diff or
     the deleted backup content): a secret-bearing script must not be echoed.
     """
@@ -192,10 +217,17 @@ def write_dropin(
     if old == content:
         return "skipped"
     if require_backup or p.exists():
-        backup = backup_file(p, mode=mode)
-        if on_backup is not None:
-            on_backup(backup)
-    _atomic_write(p, content, mode)
+        cap = mode if backup_mode is None else backup_mode
+        if before_replace is None:
+            backup = backup_file(p, mode=cap)
+            if on_backup is not None:
+                on_backup(backup)
+        else:
+            backup_file(p, mode=cap, on_publish=on_backup)
+    if before_replace is None and owner is None:
+        _atomic_write(p, content, mode)
+    else:
+        _atomic_write(p, content, mode, owner=owner, before_replace=before_replace)
     notify_file_change(
         "created" if old is None else "modified", p, old=old, new=content, secret=secret
     )

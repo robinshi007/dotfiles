@@ -14,8 +14,20 @@ setup_ssh_test_client || { fail "configure the SSH test client and sudo"; finish
 apply_ssh_pending --ssh-user deploy || finish
 confirm_ssh_pending || finish
 
-run_lhm apply firewall
-expect_lhm_ok "apply firewall"
+# A container PTY is not a verified local recovery console or SSH login.
+LHM_OUT=$(script -qec 'lhm apply firewall' /dev/null <<< y 2>&1)
+LHM_RC=$?
+printf '%s\n' "$LHM_OUT" | tr -d '\r' | sed 's/^/    /'
+assert_eq "$LHM_RC" 1 "standalone firewall refuses the unverified PTY"
+assert_contains "$LHM_OUT" "verified Linux recovery console" "recovery console suggested"
+assert_contains "$(ufw status 2>&1)" "Status: inactive" "refusal did not activate UFW"
+
+# Exercise the same shared firewall step used by apply all, without other modules.
+LHM_OUT=$(LHM_CONFIRM_BYPASS=1 /opt/lhm-venv/bin/python -c \
+    'from lhm.cli import _run_module; from lhm.core.runner import Runner; raise SystemExit(_run_module("firewall", Runner(), False))' 2>&1)
+LHM_RC=$?
+printf '%s\n' "$LHM_OUT" | sed 's/^/    /'
+expect_lhm_ok "shared firewall step"
 
 status=$(ufw status verbose 2>&1)
 printf '%s\n' "$status" | sed 's/^/    ufw| /'

@@ -9,8 +9,9 @@ Safety-first design:
 - **Idempotent first** — every module probes current state; already-done steps are
   reported `SKIPPED` and need no confirmation.
 - **Confirm before changes** — each apply shows a plan (with risks) and normally
-  asks for one exact `y` per changed module. Installing missing UFW requires
-  separate approvals for package installation and firewall activation. A refused
+  asks for one exact `y` per changed module. Standalone `apply firewall` can
+  install missing UFW before asking to apply rules and enable it; `apply all`
+  requires separate approvals for installation and activation. A refused
   confirmation exits **3** (`ABORTED`), never 0. `LHM_CONFIRM_BYPASS=1`
   (exactly `1`, no padding) skips only the prompt on operations that support
   the bypass for unattended root runs / CI. `ssh-confirm`, `ssh-recover`, and
@@ -828,8 +829,8 @@ post-reboot output or metrics were captured, and no host deployment was performe
 
 ### Supported entry point
 
-The `lhm` CLI is the only supported interface: it enforces root, single
-confirmation and dry-run. Python modules and helpers are trusted internal
+The `lhm` CLI is the only supported interface: it enforces root, confirmation
+requirements, and dry-run. Python modules and helpers are trusted internal
 interfaces, not a substitute for the CLI's guards. In a CLI dry-run, the command
 runner and managed filesystem helpers suppress mutations even if a caller
 reaches a write path; a planned command is not a successful verification.
@@ -849,6 +850,19 @@ outside that guarantee.
    configured security source and never adds one. Restore a missing archive
    keyring from trusted distro media or packages: `debian-archive-keyring`
    on Debian, `ubuntu-keyring` on Ubuntu.
+
+   On Debian, interactive apply can migrate unscoped current-release base and
+   security entries in the effective `/etc/apt/sources.list` at official archive
+   or recognized Tencent mirror URLs. Already-scoped mirrors keep their URLs.
+   Dry-run lists this conditional step without probing APT. Apply previews only
+   line locations and URI/keyring changes, and requires separate interactive
+   confirmation that cannot be bypassed.
+   LHM makes a private numbered backup before replacing the file; note its path
+   for manual restoration. Files with an access ACL are not migrated. LHM
+   rechecks the original immediately before replacement, but the advisory lock
+   cannot exclude external writers. Coordinate with other administrators and
+   pause automation that edits APT sources until apply finishes.
+   APT snippets are not rewritten, and the scheduled worker never migrates sources.
 
    Missing bootstrap packages (including `unattended-upgrades` and common
    tools) come from a separate isolated distro base and security view.
@@ -938,6 +952,7 @@ outside that guarantee.
    them because that would restart the firewall. For first activation, the
    startup sysctl check recognizes the stock `/etc/ufw/sysctl.conf` directives
    from Debian 13's `ufw=0.36.2-9`; this does not relax other safety checks.
+   Conflicts with external firewall rules are still refused.
 
    For `apply firewall` (including through `apply all`), `--dry-run` shows a
    conditional installation phase without checking whether UFW is installed
@@ -951,23 +966,39 @@ outside that guarantee.
    `ufw=0.36.2-9` archive from authenticated Debian base and security sources.
    Dependencies must already be installed; this phase does not change other
    packages. Run as root in the foreground on a verified Linux console, such
-   as a VT or serial console (including out-of-band access to one). LHM never
-   auto-installs UFW over SSH or from a pseudoterminal, including a PTY
-   allocated by `sudo`.
+   as a VT or serial console (including out-of-band access to one). A standalone
+   `apply firewall` can also detect and install missing UFW from a verified
+   interactive stock OpenSSH login using ordinary `sudo`:
 
-   The first confirmation authorizes APT to fetch and install UFW, not to apply
-   firewall rules, start the service, or activate filtering. Declining it
-   leaves packages and rules unchanged by this step. Debian packaging may
-   enable `ufw.service` for boot; that is distinct from starting it.
+   ```sh
+   sudo /opt/lhm/bin/lhm apply firewall
+   ```
+
+   Standalone firewall changes, including retries with UFW already installed,
+   require a verified recovery console or a verified SSH session. An
+   unverified PTY, such as a reattached tmux pane, is not a recovery console.
+   `apply all` retains the console requirement for installation. Keep an
+   independent recovery console available when running over SSH.
+
+   Live standalone `apply firewall` prints a notice and installs eligible
+   missing UFW without a separate prompt or flag. Under `apply all`, package
+   installation still requires its own confirmation; declining it leaves
+   packages and rules unchanged by this step. Installation does not apply
+   firewall rules, start the service, or activate filtering. Debian packaging
+   may enable `ufw.service` for boot; that is distinct from starting it.
    Installation isolates dpkg's per-user configuration and refuses pending
    triggers or unreviewed handlers. Debian 13's standard man-db index refresh
    is allowed only when its handler and configuration can be verified.
    LHM must verify `ENABLED=no`, inactive UFW, and an inactive service before
-   it probes current SSH listeners and builds a fresh rules and activation plan
-   for the second confirmation. If verification fails, inspect the package
+   it probes current SSH listeners and presents a fresh network plan. Both
+   commands require explicit confirmation of that plan before applying rules
+   or activating UFW. If verification fails, inspect the package
    and service from the console; LHM does not proceed to rules or activation.
-   Declining the second prompt leaves the package installed but does not add
-   rules or activate UFW. Neither prompt accepts `LHM_CONFIRM_BYPASS=1`.
+   Declining the network plan leaves the package installed but does not add
+   rules or activate UFW. These prompts do not accept `LHM_CONFIRM_BYPASS=1`.
+   If SSH disconnects, the run does not automatically continue to the next
+   phase or resume on reconnect. Completed changes may remain; inspect the
+   package and firewall state from the recovery console before retrying.
 4. `fail2ban` — installs fail2ban + nftables (only a Recommends upstream!) and
    writes a **`jail.d/99-lhm.local` drop-in** with the sshd jail on port 22345.
    It never touches `/etc/fail2ban/jail.local`: load order is
@@ -1346,8 +1377,8 @@ codes). Default is `--color=auto`: color only when stdout is a TTY. `NO_COLOR`
 | 3 | ABORTED: the confirmation was refused (no TTY or an answer other than `y`); the declined phase did not run |
 
 `apply all` stops at the first FAIL (1) or the first ABORTED module (3, naming
-it); modules already applied stay applied. Declining the second firewall
-confirmation also keeps the UFW package installed by the first phase.
+it); modules already applied stay applied. Declining the firewall network plan
+keeps any UFW package installed earlier in the run.
 
 ```sh
 /opt/lhm/bin/lhm --color=always query all | less -R
@@ -1368,8 +1399,9 @@ include a real sshd on port 22345 with real key login,
 ufw rule ordering, fail2ban bans landing in an actual nftables table, idempotent
 re-runs and rollback. See `integration/README.md` for scope and caveats
 (auditd netlink is unreachable inside containers, so scenario 06 is skipped).
-This suite does not validate the Debian 13 UFW install and activation flow
-on a real console.
+UFW install tests use isolated substitutes for host-management operations.
+Neither those tests nor the Ubuntu container suite validate the Debian 13
+install and activation flow end to end from a real console or SSH session.
 
 Test actual watchdog expiry only in a disposable systemd VM with console
 access. Apply a live SSH change, leave it unconfirmed for the full 10 minutes

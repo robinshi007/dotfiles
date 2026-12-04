@@ -54,9 +54,10 @@ lhm apply all --webhook URL --target PATH [--ssh-user NAME --key FILE] [--securi
 lhm rollback FILE                            # restore newest .bak[.N]
 
 Global: --dry-run  --json  --verbose  --color auto|always|never.
-No --yes flag: changed modules normally need one confirmation each; missing
-UFW has separate install and firewall approvals. Non-TTY write runs fail closed
-unless the operation supports the environment bypass and it is enabled.
+No --yes flag: changed modules normally need one confirmation each. Standalone
+apply firewall can install missing UFW before the network confirmation;
+apply all keeps separate install and firewall approvals. Non-TTY write runs
+fail closed unless the operation supports the environment bypass and it is enabled.
 ```
 
 `query system` reads local network and clock state; it does not perform an
@@ -442,17 +443,29 @@ not actual activation after reboot.
    from the target, fail rather than restart UFW to change the defaults.
    On first activation, recognize Debian 13 `ufw=0.36.2-9`'s stock startup
    sysctl directive sequence at `/etc/ufw/sysctl.conf` alongside the existing
-   baseline. Keep the ordinary startup and rule-order checks.
+   baseline. Keep the ordinary startup and rule-order checks; conflicts with
+   external firewall rules are still refused.
 
-   Installed UFW uses the normal firewall plan; unsafe or unknown dpkg
-   state fails without package or firewall changes. Explicit package absence
-   permits a separate install phase only for the reviewed Debian 13 archive
-   and only as root on a verified Linux console, never over SSH or a PTY.
-   The first approval authorizes package installation, not live filtering.
+   Installed UFW uses the normal firewall plan. Standalone changes still
+   require a verified recovery console or SSH session on each run; an
+   unknown PTY is refused. An unsafe or unknown dpkg state fails without
+   package or firewall changes. Explicit package absence
+   permits a separate install phase only for the reviewed Debian 13 archive.
+   Live standalone `apply firewall` prints a notice and installs eligible
+   missing UFW without a flag or install confirmation, from a verified Linux
+   console as root or a verified interactive stock OpenSSH session using
+   ordinary `sudo`; ambiguous sessions are refused. Keep an independent
+   recovery console available for the SSH path. `apply all` still requires a
+   verified console and separate install confirmation. Dry-run only shows
+   the conditional install phase without checking package state or contacting APT.
    Debian packaging may enable the systemd unit for boot. Verify disabled
    configuration and inactive runtime and service before making a fresh
-   firewall plan. A second approval is required to apply rules and activate
-   UFW; declining it leaves the package installed.
+   network plan. Require explicit confirmation of that plan before applying
+   rules or activating UFW; declining it leaves the package installed.
+   Neither the `apply all` install prompt nor the post-install network
+   confirmation supports the environment bypass. If the SSH session is lost,
+   do not automatically continue to the next phase or resume on reconnect;
+   completed changes may remain.
 6. Verify after every module (sshd -T grep, ss -tlnp listening port, ufw status
    verbose, sysctl spot checks, systemd-analyze security, augenrules --check,
    fail2ban-client status, plus `fail2ban-client get sshd bantime` and

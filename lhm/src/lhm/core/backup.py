@@ -152,8 +152,13 @@ def _stage_copy(
         yield staged
 
 
-def backup_file(path: str | Path, *, mode: int | None = None) -> Path:
-    """Copy ``path`` to a new numbered backup without overwriting old backups."""
+def backup_file(
+    path: str | Path,
+    *,
+    mode: int | None = None,
+    on_publish: Callable[[Path], None] | None = None,
+) -> Path:
+    """Copy to a fresh numbered backup; notify ``on_publish`` before directory sync."""
     if not mutations_allowed():
         raise RuntimeError("backup is not allowed in dry-run")
     src = _safe_path(path)
@@ -175,6 +180,8 @@ def backup_file(path: str | Path, *, mode: int | None = None) -> Path:
                 index += 1  # another writer took this name: keep the next one
                 continue
             break
+        if on_publish is not None:
+            on_publish(candidate)
     _fsync_dir(src.parent)
     return candidate
 

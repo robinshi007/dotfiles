@@ -1468,6 +1468,7 @@ def _handle_apply(args: argparse.Namespace, runner: Runner, as_json: bool) -> in
             )
     elif name == "firewall":
         options["allow"] = list(args.allow)
+        options["standalone"] = True
     elif name == "fail2ban":
         options["bantime"] = args.bantime
         options["findtime"] = args.findtime

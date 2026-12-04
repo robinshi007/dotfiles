@@ -10,7 +10,8 @@ from datetime import UTC, datetime
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
-from lhm.core.apt_security import AptSecurity, Release
+from lhm.core.apt_security import AptSecurity, Release, _os_release
+from lhm.core.apt_source_migration import apply_primary_migration, plan_primary_migration, redact
 from lhm.core.apt_timer import (
     complete_maintenance_timer,
     configure_maintenance_timer,
@@ -455,11 +456,18 @@ class UpdatesModule:
                 if requested is not None
                 else self._legacy_actions(security_only)
             )
-            plan = ["Plan (updates):", *(f"  - {action}" for action in actions)]
             if runner.dry_run or not mutations_allowed():
-                for line in plan:
-                    print(line)
+                if self._host_is_debian():
+                    actions[0] += (
+                        "; if needed, preview Debian /etc/apt/sources.list migration and "
+                        "require interactive approval before creating a private numbered backup "
+                        "and migrating"
+                    )
+                print("Plan (updates):")
+                for action in actions:
+                    print(f"  - {action}")
                 return [StepResult(action, Status.PLANNED) for action in actions]
+            plan = ["Plan (updates):", *(f"  - {action}" for action in actions)]
             if not confirm_once(plan):
                 return [StepResult("updates", Status.ABORTED, "aborted; no changes made")]
 
@@ -476,6 +484,13 @@ class UpdatesModule:
                 return self._apply_legacy(runner, security_only)
         except ERRORS as exc:
             return [StepResult("updates", Status.FAIL, str(exc))]
+
+    @staticmethod
+    def _host_is_debian() -> bool:
+        try:
+            return _os_release().get("ID") == "debian"
+        except (OSError, UnicodeError):
+            return False
 
     @staticmethod
     def _check_policy(
@@ -512,9 +527,28 @@ class UpdatesModule:
         return actions
 
     @staticmethod
-    def _ensure_sources(apt: AptSecurity, results: list[StepResult]) -> set[str]:
-        uris = apt.sources()
-        apt.require_keyring()
+    def _ensure_sources(apt: AptSecurity, results: list[StepResult]) -> set[str] | None:
+        try:
+            migration = plan_primary_migration(apt)
+        except CommandError as exc:
+            raise DistroError(redact(str(exc))) from exc
+        if migration is None:
+            uris = apt.sources()
+            apt.require_keyring()
+        else:
+            apt.require_keyring()
+            if not confirm_once(migration.consent(), allow_bypass=False):
+                results.append(StepResult("updates", Status.ABORTED, "no APT sources changed"))
+                return None
+            apt.require_keyring()
+            backup, uris = apply_primary_migration(apt, migration)
+            results.append(
+                StepResult(
+                    f"migrate {migration.source.path}",
+                    Status.CHANGED,
+                    f"original saved at {backup}",
+                )
+            )
         if not uris:
             path = apt.managed_source()
             _write_source(path, apt.release, apt.components)
@@ -536,6 +570,8 @@ class UpdatesModule:
             _reject_admin_exclusions(runner)
             apt = AptSecurity(runner)
             uris = self._ensure_sources(apt, results)
+            if uris is None:
+                return results
             self._verify_configuration(apt, uris)
             # The timer leaves a durable pending gate through activation. Do not
             # clear it until the trusted policy has been durably published.
@@ -572,6 +608,8 @@ class UpdatesModule:
             apt = AptSecurity(runner)
             assert_dpkg_clean(apt)
             uris = self._ensure_sources(apt, results)
+            if uris is None:
+                return results
             if not security_only:
                 apt.refresh()
                 results.append(StepResult("apt update", Status.CHANGED, "package lists refreshed"))

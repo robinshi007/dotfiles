@@ -3,7 +3,8 @@
 import os
 import re
 import time
-from contextlib import ExitStack
+from collections.abc import Iterator
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from os import stat as file_stat
 from pathlib import Path
@@ -95,8 +96,11 @@ def _require_pair(monitor: _Process, worker: _Process, executable: Path, uid: in
         raise ValueError("SSH monitor and account worker identity could not be verified")
 
 
-def _require_ancestry(boot_id: str, cutoff_tick: int, account: Account) -> None:
-    if type(cutoff_tick) is not int or cutoff_tick < 0 or _boot_id() != boot_id:
+@contextmanager
+def _ancestry(
+    boot_id: str, account: Account, *, cutoff_tick: int | None = None
+) -> Iterator[list[_Process]]:
+    if _boot_id() != boot_id:
         raise ValueError("invalid SSH freshness cutoff or boot ID changed")
     titles = {f"{name}: {account.name} [priv]".encode(): path for name, path in _SSHD.items()}
     title_limit = max(map(len, titles)) + 1
@@ -115,14 +119,15 @@ def _require_ancestry(boot_id: str, cutoff_tick: int, account: Account) -> None:
             title, separator, _ = _read(fd, "cmdline", title_limit).partition(b"\0")
             executable = titles.get(title) if separator else None
             if executable is not None:
-                if not chain or proc.tick <= cutoff_tick:
+                if not chain or (cutoff_tick is not None and proc.tick <= cutoff_tick):
                     raise ValueError("SSH transport did not start strictly after the cutoff")
                 worker = chain[-1]
                 _require_pair(proc, worker, executable, account.uid)
+                chain.append(proc)
+                yield chain
                 if _read(fd, "cmdline", len(title) + 1) != title + b"\0":
                     raise ValueError("SSH ancestry changed")
                 _require_pair(proc, worker, executable, account.uid)
-                chain.append(proc)
                 if any(_Process.read(item.fd, item.pid) != item for item in reversed(chain)):
                     raise ValueError("SSH ancestry changed")
                 if _boot_id() != boot_id:
@@ -136,7 +141,10 @@ def _require_ancestry(boot_id: str, cutoff_tick: int, account: Account) -> None:
 def require_fresh_ssh(boot_id: str, cutoff_tick: int, *, account: Account) -> None:
     """Require a provably newer privileged monitor in this command's ancestry."""
     try:
-        _require_ancestry(boot_id, cutoff_tick, account)
+        if type(cutoff_tick) is not int or cutoff_tick < 0:
+            raise ValueError("invalid SSH freshness cutoff or boot ID changed")
+        with _ancestry(boot_id, account, cutoff_tick=cutoff_tick):
+            pass
     except (OSError, ValueError) as exc:
         raise SshSessionError(
             f"cannot verify a fresh SSH transport ({exc}); retry from a new SSH login "

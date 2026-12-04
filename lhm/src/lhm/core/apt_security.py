@@ -183,23 +183,27 @@ def _source_options(entry: str) -> dict[str, str]:
         if index < len(records):
             return records[index]
     elif index < len(lines := text.splitlines()):
-        match = re.match(r"\s*deb\s+(?:\[([^]]*)\]\s+)?", lines[index])
-        if match is not None:
-            return {
-                key.lower(): value
-                for option in (match[1] or "").split()
-                for key, _, value in [option.partition("=")]
-            }
+        options = _list_line_options(lines[index])
+        if options is not None:
+            return options
     raise DistroError(f"cannot read active APT security source options: {entry}")
 
 
-def _check_source(release: Release, target: dict[str, str]) -> None:
-    uri, entry = target.get("repo-uri", ""), target.get("sourcesentry", "")
-    options = _source_options(entry)
-    signed_by = options.get("signed-by")
-    if (
+def _list_line_options(line: str) -> dict[str, str] | None:
+    match = re.match(r"\s*deb\s+(?:\[([^]]*)\]\s+)?", line)
+    return _list_options(match[1] or "") if match is not None else None
+
+
+def _list_options(text: str) -> dict[str, str]:
+    return {
+        key.lower(): value for option in text.split() for key, _, value in [option.partition("=")]
+    }
+
+
+def _source_is_scoped(release: Release, uri: str, options: dict[str, str]) -> bool:
+    return not (
         _canonical_uri(uri) is None
-        or signed_by != str(release.keyring)
+        or options.get("signed-by") != str(release.keyring)
         or "trusted" in options
         or any(
             options.get(key, "no").casefold() not in {"no", "false", "0"}
@@ -210,8 +214,22 @@ def _check_source(release: Release, target: dict[str, str]) -> None:
             for key in ("check-date", "check-valid-until")
         )
         or any(key in options for key in ("valid-until-min", "date-max-future", "inrelease-path"))
-    ):
+    )
+
+
+def _check_source(release: Release, target: dict[str, str]) -> None:
+    uri, entry = target.get("repo-uri", ""), target.get("sourcesentry", "")
+    if not _source_is_scoped(release, uri, _source_options(entry)):
         raise DistroError(f"conflicting or unscoped APT security source: {entry}")
+
+
+def _os_release() -> dict[str, str]:
+    values: dict[str, str] = {}
+    for line in OS_RELEASE.read_text(encoding="utf-8").splitlines():
+        key, sep, value = line.partition("=")
+        if sep and key in {"ID", "VERSION_CODENAME"}:
+            values[key] = value.strip("'\"")
+    return values
 
 
 class AptSecurity:
@@ -227,11 +245,7 @@ class AptSecurity:
             raise DistroError("cannot determine APT version")
         self.legacy_https = tuple(map(int, match.groups())) < (1, 5)
         arch = runner.capture(["dpkg", "--print-architecture"]).strip()
-        values: dict[str, str] = {}
-        for line in OS_RELEASE.read_text(encoding="utf-8").splitlines():
-            key, sep, value = line.partition("=")
-            if sep and key in {"ID", "VERSION_CODENAME"}:
-                values[key] = value.strip("'\"")
+        values = _os_release()
         distro, codename = values.get("ID", ""), values.get("VERSION_CODENAME", "")
         if distro not in {"debian", "ubuntu"} or not all(
             re.fullmatch(r"[a-z][a-z0-9-]*", token) for token in (codename, arch)
