@@ -854,9 +854,15 @@ outside that guarantee.
    On Debian, interactive apply can migrate unscoped current-release base and
    security entries in the effective `/etc/apt/sources.list` at official archive
    or recognized Tencent mirror URLs. Already-scoped mirrors keep their URLs.
-   Dry-run lists this conditional step without probing APT. Apply previews only
-   line locations and URI/keyring changes, and requires separate interactive
-   confirmation that cannot be bypassed.
+   On Debian trixie, apply can also append `non-free` to a single official (or
+   being migrated to official) `trixie-security` binary entry in that file.
+   This requires an effective native `trixie` base target for exact `non-free`
+   from a source already scoped to the distro keyring or an eligible official
+   or Tencent base being scoped in the same migration. `non-free-firmware`
+   does not qualify.
+   Dry-run lists this conditional step without probing APT. Apply previews line
+   locations, URI/keyring changes, and any `+non-free` addition, and requires
+   separate interactive confirmation that cannot be bypassed.
    LHM makes a private numbered backup before replacing the file; note its path
    for manual restoration. Files with an access ACL are not migrated. LHM
    rechecks the original immediately before replacement, but the advisory lock

@@ -1,5 +1,6 @@
 """Exercise Debian source migration through the CLI without running host commands."""
 
+import hashlib
 import os
 import shlex
 import subprocess
@@ -9,7 +10,14 @@ from unittest.mock import Mock
 
 import pytest
 from conftest import FakeExec
-from test_updates import CONFIGURED_CMD, TARGET_CMD, UPDATE_CMD, AptFixture, signed_release
+from test_updates import (
+    CONFIGURED_CMD,
+    INDEX_DATA,
+    TARGET_CMD,
+    UPDATE_CMD,
+    AptFixture,
+    signed_release,
+)
 
 from lhm import cli
 from lhm.core import apt_source_migration, backup, files
@@ -22,12 +30,20 @@ BASE_URI = "http://deb.debian.org/debian/"
 TENCENT_SECURITY = "http://mirrors.cloud.tencent.com/debian-security/"
 DEBIAN_SECURITY = "http://security.debian.org/debian-security/"
 TRIXIE_RELEASE = "Origin: Debian\nLabel: Debian-Security\nCodename: trixie-security\n"
+TRIXIE_SECURITY_COMPONENTS = ("main", "contrib", "non-free-firmware", "non-free")
 UNRELATED = (b"# Keep this comment and its trailing spaces.  \n", b"\n", b"# Local notes.\n")
 ORIGINAL = (
     f"deb {BASE_URI} trixie main\n".encode()
     + UNRELATED[0]
     + f"deb {TENCENT_SECURITY} trixie-security main\n".encode()
     + b"".join(UNRELATED[1:])
+)
+TENCENT_TRIXIE_ORIGINAL = (
+    b"deb http://mirrors.tencentyun.com/debian trixie main contrib non-free non-free-firmware\n"
+    b"deb http://mirrors.tencentyun.com/debian trixie-updates "
+    b"main contrib non-free non-free-firmware\n"
+    b"deb http://mirrors.tencentyun.com/debian-security/ trixie-security "
+    b"main contrib non-free-firmware\n"
 )
 
 
@@ -36,6 +52,7 @@ class Source:
     uri: str
     suite: str
     signed_by: str
+    components: tuple[str, ...]
     entry: str
 
 
@@ -69,8 +86,16 @@ class MigrationHost:
                         "",
                     )
                     fields = fields[:1] + fields[end + 1 :]
-                _, uri, suite, *_ = fields
-                sources.append(Source(uri.rstrip("/") + "/", suite, signed_by, f"{path}:{number}"))
+                _, uri, suite, *components = fields
+                sources.append(
+                    Source(
+                        uri.rstrip("/") + "/",
+                        suite,
+                        signed_by,
+                        tuple(components),
+                        f"{path}:{number}",
+                    )
+                )
         for path in sorted(self.apt.parts.glob("*.sources")):
             text = path.read_text(encoding="utf-8")
             for number, stanza in enumerate(text.strip().split("\n\n"), 1):
@@ -85,10 +110,19 @@ class MigrationHost:
                             fields["URIs"].rstrip("/") + "/",
                             fields["Suites"],
                             fields.get("Signed-By", ""),
+                            tuple(fields["Components"].split()),
                             f"{path}:{number}",
                         )
                     )
         return sources
+
+    def security_index(self, source: Source, component: str) -> str:
+        key = f"{component}/binary-amd64/Packages"
+        filename = self.apt.root / f"repo_dists_security_{key.replace('/', '_')}"
+        filename.write_bytes(INDEX_DATA)
+        (self.apt.root / "repo_dists_security_InRelease").touch()
+        target = self.apt.target(source.uri, source.suite, entry=source.entry, component=component)
+        return f"{target}{TRIXIE_RELEASE}Trusted: yes\nFilename: {filename}\nMetaKey: {key}\n"
 
     def execute(self, cmd: list[str], timeout: float | None) -> subprocess.CompletedProcess[str]:
         joined = " ".join(cmd)
@@ -105,20 +139,25 @@ class MigrationHost:
             )
         elif joined == CONFIGURED_CMD:
             out = "\n".join(
-                self.apt.target(source.uri, source.suite, entry=source.entry)
+                self.apt.target(source.uri, source.suite, entry=source.entry, component=component)
                 for source in self.active_sources()
+                for component in source.components
             )
         elif joined == TARGET_CMD:
             out = "\n".join(
-                self.apt.index(
-                    self.apt.target(source.uri, source.suite, entry=source.entry),
-                    release=TRIXIE_RELEASE,
-                )
+                self.security_index(source, component)
                 for source in self.active_sources()
                 if source.suite == "trixie-security"
+                for component in source.components
             )
         elif cmd[0] in {"gpgv", "/usr/bin/gpgv"} and "lhm-apt-" not in cmd[-1]:
-            out = signed_release(TRIXIE_RELEASE)
+            digest = hashlib.sha256(INDEX_DATA).hexdigest()
+            out = signed_release(TRIXIE_RELEASE, components=" ".join(TRIXIE_SECURITY_COMPONENTS))
+            out += "".join(
+                f" {digest} {len(INDEX_DATA)} {component}/binary-amd64/Packages\n"
+                for component in TRIXIE_SECURITY_COMPONENTS
+                if component != "main"
+            )
         elif joined.startswith(UPDATE_CMD + " "):
             self.refreshes.append((self.source_files(), self.active_sources()))
             out = ""
@@ -186,6 +225,54 @@ def test_apply_updates_migrates_before_refresh_and_does_not_back_up_again(
     assert cli.main(APPLY) == cli.EXIT_OK, capsys.readouterr().out
     assert len(migration_host.refreshes) == 2
     assert migration_host.refreshes[1] == (at_refresh, active)
+    assert migration_host.source_files() == at_refresh
+
+
+@pytest.mark.parametrize(
+    "scenario", ["tencent-migration", "canonical-repair", "canonical-unscoped-base"]
+)
+def test_apply_updates_adds_missing_non_free_to_trixie_security_once(
+    migration_host: MigrationHost, capsys: pytest.CaptureFixture[str], scenario: str
+) -> None:
+    keyring = str(migration_host.apt.keyring)
+    if scenario == "tencent-migration":
+        original = TENCENT_TRIXIE_ORIGINAL
+        base_components = ("main", "contrib", "non-free", "non-free-firmware")
+        expected = [
+            (BASE_URI, "trixie", keyring, base_components),
+            ("http://mirrors.tencentyun.com/debian/", "trixie-updates", "", base_components),
+            (DEBIAN_SECURITY, "trixie-security", keyring, TRIXIE_SECURITY_COMPONENTS),
+        ]
+    else:
+        original = ORIGINAL.replace(b"trixie main\n", b"trixie main non-free\n")
+        if scenario == "canonical-repair":
+            original = original.replace(TENCENT_SECURITY.encode(), DEBIAN_SECURITY.encode())
+            original = original.replace(b"deb ", f"deb [signed-by={keyring}] ".encode())
+        expected = [
+            (BASE_URI, "trixie", keyring, ("main", "non-free")),
+            (DEBIAN_SECURITY, "trixie-security", keyring, ("main", "non-free")),
+        ]
+    migration_host.source.write_bytes(original)
+
+    status = cli.main(APPLY)
+    output = capsys.readouterr().out
+    [(at_refresh, active)] = migration_host.refreshes
+    assert [
+        (item.uri, item.suite, item.signed_by, item.components) for item in active
+    ] == expected, output
+    if scenario == "tencent-migration":
+        assert (
+            at_refresh[Path("sources.list")].splitlines(keepends=True)[1]
+            == original.splitlines(keepends=True)[1]
+        )
+    assert at_refresh[Path("sources.list.bak")] == original
+    assert status == cli.EXIT_OK, output
+    assert output.count("Components: +non-free") == 1
+    assert migration_host.source_files() == at_refresh
+
+    assert cli.main(APPLY) == cli.EXIT_OK, capsys.readouterr().out
+    assert "Plan (Debian APT source migration):" not in capsys.readouterr().out
+    assert migration_host.refreshes[1:] == [(at_refresh, active)]
     assert migration_host.source_files() == at_refresh
 
 

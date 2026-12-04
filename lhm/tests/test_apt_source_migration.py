@@ -59,15 +59,21 @@ def primary(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[AptSecurit
                     fields = shlex.split(line, comments=True)
                     if fields[:1] != ["deb"]:
                         continue
+                    architectures = ["amd64"]
                     if fields[1].startswith("["):
                         end = next(i for i, field in enumerate(fields) if field.endswith("]"))
+                        for option in fields[1 : end + 1]:
+                            key, _, value = option.strip("[]").partition("=")
+                            if key == "arch":
+                                architectures = value.split(",")
                         fields[1 : end + 1] = []
                     for component in fields[3:]:
-                        out += (
-                            f"Sourcesentry: {path}:{number}\nRelease: {fields[2]}\n"
-                            f"Repo-URI: {fields[1].rstrip('/')}/\nArchitecture: amd64\n"
-                            f"Component: {component}\n\n"
-                        )
+                        for architecture in architectures:
+                            out += (
+                                f"Sourcesentry: {path}:{number}\nRelease: {fields[2]}\n"
+                                f"Repo-URI: {fields[1].rstrip('/')}/\n"
+                                f"Architecture: {architecture}\nComponent: {component}\n\n"
+                            )
         return subprocess.CompletedProcess(cmd, 0, out, "")
 
     return AptSecurity(Runner(exec_fn=execute)), path
@@ -461,6 +467,201 @@ def test_only_migrates_security_mirror_rejected_by_original_policy(
         assert saved.read_bytes() == original
         assert path.read_text() == base_mirror + f"deb {signed}{SECURITY} bookworm-security main\n"
         assert uris == {SECURITY}
+
+
+@pytest.fixture
+def trixie(primary: tuple[AptSecurity, Path]) -> tuple[AptSecurity, Path]:
+    apt, path = primary
+    apt_security.OS_RELEASE.write_text("ID=debian\nVERSION_CODENAME=trixie\n")
+    return AptSecurity(apt.runner), path
+
+
+@pytest.mark.parametrize(
+    "base_uri", [None, f"{MIRROR}/debian", BASE], ids=["component-only", "tencent", "official"]
+)
+def test_repairs_trixie_security_non_free_preserving_format(
+    trixie: tuple[AptSecurity, Path], base_uri: str | None
+) -> None:
+    apt, path = trixie
+    signed = f"signed-by={apt.release.keyring}"
+    base = f"deb [{signed}] {BASE} trixie main non-free\r\n"
+    base_input = f"deb {base_uri} trixie main non-free\r\n" if base_uri else base
+    security_uri = SECURITY if base_uri else "https://deb.debian.org/debian-security/"
+    security = (
+        f"\tdeb\t[arch=amd64,arm64  {signed}]\t{security_uri}\ttrixie-security "
+        " main\tnon-free-firmware \t# preserve non-free in comment\r\n"
+    )
+    security_input = (
+        security.replace(f"  {signed}", "").replace(security_uri, f"{MIRROR}/debian-security")
+        if base_uri
+        else security
+    )
+    source_packages = f"deb-src [{signed}] {security_uri} trixie-security main"
+    source_input = (
+        f"deb-src {MIRROR}/debian-security trixie-security main" if base_uri else source_packages
+    )
+    original = (base_input + security_input + source_input).encode()
+    path.write_bytes(original)
+    plan = migration.plan_primary_migration(apt)
+    assert plan is not None
+    assert plan.consent().count("    Components: +non-free") == 1
+    if not base_uri:
+        assert plan.consent()[-2:] == [f"  {path}:2", "    Components: +non-free"]
+    assert path.read_bytes() == original and not list(path.parent.glob("*.bak*"))
+
+    saved, uris = migration.apply_primary_migration(apt, plan)
+    if base_uri:
+        security = security.replace(f"  {signed}", f" {signed}")
+    expected = (
+        base + security.replace("non-free-firmware", "non-free-firmware non-free") + source_packages
+    )
+    assert path.read_bytes() == expected.encode()
+    assert saved.read_bytes() == original and stat.S_IMODE(saved.stat().st_mode) == 0o600
+    assert uris == {security_uri}
+    assert migration.plan_primary_migration(apt) is None
+
+
+@pytest.mark.parametrize("scenario", ["trusted", "foreign-keyring", "overlap", "writable"])
+def test_trixie_non_free_evidence_from_effective_base_snippet(
+    trixie: tuple[AptSecurity, Path], monkeypatch: pytest.MonkeyPatch, scenario: str
+) -> None:
+    apt, path = trixie
+    signed = f"signed-by={apt.release.keyring}"
+    security = f"deb [{signed}] {SECURITY} trixie-security main\n"
+    path.write_text(security)
+    snippet = path.parent / "sources.list.d/base.sources"
+    keyring = "/foreign.gpg" if scenario == "foreign-keyring" else apt.release.keyring
+    base = f"Types: deb\nURIs: {BASE}\nSuites: trixie\nComponents: non-free\nSigned-By: {keyring}\n"
+    snippet.write_text(base)
+    snippet.chmod(0o664 if scenario == "writable" else 0o644)
+    main = snippet.with_name("main.list")
+    main.write_text(f"deb [{signed}] {BASE} trixie main\n")
+    main.chmod(0o644)
+    enumerate_targets = apt._targets
+    report = {"repo-uri": BASE, "release": "trixie", "architecture": "amd64"}
+    reports = [
+        {**report, "sourcesentry": f"{snippet}:1", "component": "non-free"},
+        {**report, "sourcesentry": f"{main}:1", "component": "main"},
+    ]
+    monkeypatch.setattr(
+        apt, "_targets", lambda *, configured: enumerate_targets(configured=configured) + reports
+    )
+    if scenario == "overlap":
+        duplicate = snippet.with_name("duplicate.sources")
+        duplicate.write_text(base)
+        duplicate.chmod(0o644)
+        with pytest.raises(DistroError, match="overlapping Debian binary targets"):
+            migration.plan_primary_migration(apt)
+    elif scenario == "trusted":
+        plan = migration.plan_primary_migration(apt)
+        assert plan is not None
+        migration.apply_primary_migration(apt, plan)
+        assert path.read_text().endswith("trixie-security main non-free\n")
+    else:
+        monkeypatch.setattr(migration, "_layout", lambda _: pytest.fail("no trusted base evidence"))
+        assert migration.plan_primary_migration(apt) is None
+        if scenario == "foreign-keyring":
+            assert apt.sources() == {SECURITY}
+            assert apt.components == ("main",)
+    if scenario != "trusted":
+        assert path.read_text() == security and not list(path.parent.glob("*.bak*"))
+    assert snippet.read_text() == base
+
+
+@pytest.mark.parametrize(
+    ("distro", "base_suffix", "security_uri", "security_components"),
+    [
+        ("debian:trixie", "main non-free-firmware", SECURITY, "main"),
+        ("debian:trixie", "main # non-free", SECURITY, "main"),
+        ("debian:trixie", "main\ndeb-src {base} trixie main non-free", SECURITY, "main"),
+        ("debian:trixie", "main\ndeb {base} trixie-updates main non-free", SECURITY, "main"),
+        ("debian:trixie", "main non-free", f"{MIRROR}/debian-security/", "main"),
+        ("debian:trixie", "main non-free", SECURITY, "main non-free"),
+        ("debian:bookworm", "main non-free", SECURITY, "main"),
+        ("ubuntu:trixie", "main non-free", SECURITY, "main"),
+    ],
+)
+def test_trixie_component_repair_is_not_broad_feature_enablement(
+    trixie: tuple[AptSecurity, Path],
+    distro: str,
+    base_suffix: str,
+    security_uri: str,
+    security_components: str,
+) -> None:
+    apt, path = trixie
+    distro_id, codename = distro.split(":")
+    apt_security.OS_RELEASE.write_text(f"ID={distro_id}\nVERSION_CODENAME={codename}\n")
+    apt = AptSecurity(apt.runner)
+    base = f"[signed-by={apt.release.keyring}] {BASE}"
+    text = (
+        f"deb {base} {codename} {base_suffix.format(base=base)}\n"
+        f"deb [signed-by={apt.release.keyring}] {security_uri} {codename}-security "
+        f"{security_components}\n"
+    )
+    path.write_text(text)
+    assert migration.plan_primary_migration(apt) is None
+    assert path.read_text() == text and not list(path.parent.glob("*.bak*"))
+
+
+def test_trixie_non_free_does_not_follow_foreign_only_base(
+    trixie: tuple[AptSecurity, Path],
+) -> None:
+    apt, path = trixie
+    signed = f"signed-by={apt.release.keyring}"
+    path.write_text(
+        f"deb [arch=arm64 {signed}] {BASE} trixie main non-free\n"
+        f"deb [arch=amd64 {signed}] {BASE} trixie main\n"
+        f"deb [{signed}] {SECURITY} trixie-security main\n"
+    )
+    assert migration.plan_primary_migration(apt) is None
+    assert not list(path.parent.glob("*.bak*"))
+
+
+def test_trixie_non_free_refuses_duplicate_security_declarations(
+    trixie: tuple[AptSecurity, Path],
+) -> None:
+    apt, path = trixie
+    signed = f"signed-by={apt.release.keyring}"
+    security = f"deb [{signed}] {SECURITY} trixie-security main\n"
+    path.write_text(f"deb [{signed}] {BASE} trixie main non-free\n{security}{security}")
+    with pytest.raises(DistroError, match="duplicate Debian source"):
+        migration.plan_primary_migration(apt)
+    assert not list(path.parent.glob("*.bak*"))
+
+
+@pytest.mark.parametrize(
+    ("component", "message"),
+    [("main", "migrated APT sources are not effective"), ("non-free", "non-free targets")],
+)
+def test_trixie_non_free_postcheck_requires_original_and_added_targets(
+    trixie: tuple[AptSecurity, Path], monkeypatch: pytest.MonkeyPatch, component: str, message: str
+) -> None:
+    apt, path = trixie
+    signed = f"signed-by={apt.release.keyring}"
+    original = (
+        f"deb [{signed}] {BASE} trixie main non-free\n"
+        f"deb [arch=amd64,arm64 {signed}] {SECURITY} trixie-security main\n"
+    )
+    path.write_text(original)
+    plan = migration.plan_primary_migration(apt)
+    assert plan is not None
+    enumerate_targets = apt._targets
+
+    def targets(*, configured: bool) -> list[dict[str, str]]:
+        records = enumerate_targets(configured=configured)
+        if path.read_text() == original:
+            return records
+        return [
+            target
+            for target in records
+            if (target["architecture"], target["component"]) != ("arm64", component)
+        ]
+
+    monkeypatch.setattr(apt, "_targets", targets)
+    saved = path.with_suffix(".list.bak")
+    with pytest.raises(DistroError, match=rf"{message}.*backup at {saved}; no upgrade"):
+        migration.apply_primary_migration(apt, plan)
+    assert saved.read_text() == original
 
 
 @pytest.mark.parametrize("distro", ["debian", "ubuntu"])

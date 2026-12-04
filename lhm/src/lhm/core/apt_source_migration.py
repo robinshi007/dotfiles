@@ -29,6 +29,7 @@ APT_DIR = Path("/etc/apt")
 _TRUST_ROOT = Path("/")
 _ROOT_UID = 0
 _TENCENT = {"mirrors.cloud.tencent.com", "mirrors.tencentyun.com", "mirrors.tencent.com"}
+_SOURCE_NAME = re.compile(r"[A-Za-z0-9_-][A-Za-z0-9_.-]*\.(?:list|sources)")
 _LINE = re.compile(
     r"(?P<type>deb(?:-src)?)[ \t]+(?:\[(?P<options>[^]\n]*)\][ \t]+)?"
     r"(?P<uri>[^ \t]+)[ \t]+(?P<suite>[^ \t]+)(?P<components>(?:[ \t]+.*)?)"
@@ -150,8 +151,7 @@ def _snapshot(
     siblings = tuple(
         _read(path, trusted=path in trusted_siblings)
         for path in sorted(parts.iterdir())
-        if re.fullmatch(r"[A-Za-z0-9_-][A-Za-z0-9_.-]*\.(?:list|sources)", path.name)
-        and path.is_file()
+        if _SOURCE_NAME.fullmatch(path.name) and path.is_file()
     )
     if _directories(parts) != dirs:
         raise DistroError(f"APT source directories changed while reading: {parts}")
@@ -269,6 +269,39 @@ def _sibling_records(source: _File, release: Release) -> Iterator[tuple[int, dic
             yield number, record
 
 
+def _has_scoped_non_free_base(release: Release, targets: list[dict[str, str]]) -> bool:
+    """Probe only effective base candidates before initiating a component-only migration."""
+    for target in targets:
+        location = target.get("sourcesentry", "")
+        filename, _, number = location.rpartition(":")
+        path = Path(filename)
+        if path != APT_DIR / "sources.list" and (
+            path.parent != APT_DIR / "sources.list.d" or not _SOURCE_NAME.fullmatch(path.name)
+        ):
+            continue
+        uri = target.get("repo-uri", "")
+        uri_key = _uri_key(uri)
+        if uri_key is None:
+            continue
+        try:
+            _directories(path.parent)
+            for line, options in _sibling_records(_read(path), release):
+                if (
+                    number == str(line)
+                    and "deb" in options.get("types", "").split()
+                    and release.codename in options.get("suites", "").split()
+                    and "non-free" in options.get("components", "").split()
+                    and _source_is_scoped(release, uri, options)
+                    and any(_uri_key(item) == uri_key for item in options.get("uris", "").split())
+                ):
+                    return True
+        except (DistroError, OSError):
+            # An untrusted candidate is not evidence; the full migration revalidates
+            # all declared sources if another candidate qualifies.
+            continue
+    return False
+
+
 _SiblingTarget = tuple[str, str, str | None, str]
 
 
@@ -331,7 +364,9 @@ def _check_siblings(
     return complementary, frozenset(trusted)
 
 
-def _rewrite(entry: re.Match[str], line: str, uri: str, release: Release, location: str) -> str:
+def _rewrite(
+    entry: re.Match[str], line: str, uri: str, release: Release, location: str, *, non_free: bool
+) -> str:
     seen = set()
     for option in (entry["options"] or "").split():
         key, _, value = option.partition("=")
@@ -344,6 +379,9 @@ def _rewrite(entry: re.Match[str], line: str, uri: str, release: Release, locati
             raise DistroError(f"unsafe, divergent or unknown APT source option: {location}")
         seen.add(key)
     offset = len(line) - len(line.lstrip(" \t"))
+    if non_free:
+        end = offset + entry.end("components")
+        line = line[:end] + " non-free" + line[end:]
     start, end = entry.span("uri")
     updated = line[: offset + start] + uri + line[offset + end :]
     if "signed-by" in seen:
@@ -382,8 +420,9 @@ class PrimaryMigration:
     siblings: tuple[_File, ...]
     trusted_siblings: frozenset[Path]
     updated: str
-    changes: tuple[tuple[int, str, str, Path | None], ...]
+    changes: tuple[tuple[int, str, str, Path | None, bool], ...]
     expected: tuple[_Target, ...]
+    added: tuple[_Target, ...]
 
     def consent(self) -> list[str]:
         path = self.source.path
@@ -392,12 +431,14 @@ class PrimaryMigration:
             f"  - edit {path} in place",
             f"  - create a private numbered backup: {path}.bak (or .bak.N)",
         ]
-        for number, old_uri, new_uri, keyring in self.changes:
+        for number, old_uri, new_uri, keyring, non_free in self.changes:
             plan.append(f"  {path}:{number}")
             if old_uri != new_uri:
                 plan.append(f"    URI: {old_uri} -> {new_uri}")
             if keyring is not None:
                 plan.append(f"    add signed-by={keyring}")
+            if non_free:
+                plan.append("    Components: +non-free")
         return plan
 
 
@@ -407,38 +448,65 @@ def plan_primary_migration(apt: AptSecurity) -> PrimaryMigration | None:
     release = apt.release
     targets = apt._targets(configured=True)
     primary = APT_DIR / "sources.list"
+    native = [target for target in targets if target.get("architecture") == release.arch]
+    non_free_bases = [
+        target
+        for target in native
+        if release.codename == "trixie"
+        and target.get("release") == release.codename
+        and target.get("component") == "non-free"
+    ]
+    existing_non_free = {
+        target.get("sourcesentry")
+        for target in native
+        if target.get("release") == release.suite and target.get("component") == "non-free"
+    }
     candidates = set()
-    for target in targets:
+    for target in native:
         location = target.get("sourcesentry", "")
         filename, _, number = location.rpartition(":")
         uri = target.get("repo-uri", "")
+        suite = target.get("release", "")
         if (
             filename == str(primary)
-            and target.get("architecture") == release.arch
-            and _destination(release, uri, target.get("release", ""))
+            and _destination(release, uri, suite)
             and number.isascii()
             and number.isdecimal()
         ):
-            candidates.add((int(number), uri))
+            candidates.add((int(number), uri, suite))
     if not candidates:
         return None
 
     probe = _read(primary, trusted=False)
     original = probe.text.splitlines()
     locations = set()
-    for number, uri in sorted(candidates):
+    non_free_candidates = set()
+    for number, uri, suite in sorted(candidates):
         options = _list_line_options(original[number - 1]) if 0 < number <= len(original) else None
         if options is None:
             raise DistroError(f"cannot identify the active Debian source: {primary}:{number}")
-        if not _source_is_scoped(release, uri, options):
+        scoped = _source_is_scoped(release, uri, options)
+        if not scoped:
             locations.add(number)
-    if not locations:
+        if (
+            non_free_bases
+            and suite == release.suite
+            and (release.official_uri(uri) or not scoped)
+            and f"{primary}:{number}" not in existing_non_free
+        ):
+            non_free_candidates.add(number)
+    component_only = (
+        not locations
+        and bool(non_free_candidates)
+        and _has_scoped_non_free_base(release, non_free_bases)
+    )
+    if not locations and not component_only:
         return None
 
     source = _read(primary)
     if source != probe:
         raise DistroError(f"APT source changed while planning: {primary}")
-    listed = _entries(source, release, required=frozenset(locations))
+    listed = _entries(source, release, required=frozenset(locations | non_free_candidates))
     replacements = {}
     for number, entry in listed:
         if number in locations and entry["type"] == "deb":
@@ -447,17 +515,16 @@ def plan_primary_migration(apt: AptSecurity) -> PrimaryMigration | None:
             options = _list_options(entry["options"] or "")
             if desired and not _source_is_scoped(release, uri, options):
                 replacements[suite] = desired
-    if not replacements:
+    if not replacements and not component_only:
         return None
 
     _layout(apt)
     directories, current, siblings = _snapshot()
     if current != source:
         raise DistroError(f"APT source changed while planning: {primary}")
-    lines = source.text.split("\n")
-    changes = []
     entries: dict[tuple[str, str], tuple[str, str | None]] = {}
     expected: dict[str, tuple[str, str | None, str | None, set[str]]] = {}
+    non_free_number = None
     for number, entry in listed:
         kind, uri, suite = entry["type"], entry["uri"], entry["suite"]
         if not _competing(release, suite, uri):
@@ -487,13 +554,13 @@ def plan_primary_migration(apt: AptSecurity) -> PrimaryMigration | None:
             raise DistroError(f"unsupported Debian source components: {location}")
         if kind == "deb":
             expected[location] = suite, _uri_key(uri), _uri_key(desired), set(components)
-        if suite in replacements:
-            original = lines[number - 1]
-            rewritten = _rewrite(entry, original, desired, release, location)
-            if rewritten != original:
-                keyring = None if "signed-by" in options else release.keyring
-                changes.append((number, uri, desired, keyring))
-                lines[number - 1] = rewritten
+            if (
+                number in non_free_candidates
+                and suite == release.suite
+                and release.official_uri(desired)
+                and "non-free" not in components
+            ):
+                non_free_number = number
 
     primary_suites = {suite for _, suite in entries}
     for (kind, suite), (location, uri) in entries.items():
@@ -530,6 +597,40 @@ def plan_primary_migration(apt: AptSecurity) -> PrimaryMigration | None:
         for _, suite, _, arch, component in replacement
     ):
         raise DistroError(f"no effective scoped Debian base source for {source.path}")
+    added = ()
+    if non_free_number is not None and any(
+        suite == release.codename and arch == release.arch and component == "non-free"
+        for _, suite, _, arch, component in replacement
+    ):
+        location = f"{primary}:{non_free_number}"
+        added = tuple(
+            sorted(
+                {
+                    (entry, suite, uri, arch, "non-free")
+                    for entry, suite, uri, arch, _ in replacement
+                    if entry == location
+                },
+                key=repr,
+            )
+        )
+    lines = source.text.split("\n")
+    changes = []
+    for number, entry in listed:
+        suite, uri = entry["suite"], entry["uri"]
+        non_free = bool(added) and number == non_free_number
+        if suite not in replacements and not non_free:
+            continue
+        desired = replacements.get(suite, uri)
+        original = lines[number - 1]
+        location = f"{source.path}:{number}"
+        rewritten = _rewrite(entry, original, desired, release, location, non_free=non_free)
+        if rewritten != original:
+            options = _list_options(entry["options"] or "")
+            keyring = None if "signed-by" in options else release.keyring
+            changes.append((number, uri, desired, keyring, non_free))
+            lines[number - 1] = rewritten
+    if not changes:
+        return None
     return PrimaryMigration(
         directories,
         source,
@@ -538,6 +639,7 @@ def plan_primary_migration(apt: AptSecurity) -> PrimaryMigration | None:
         "\n".join(lines),
         tuple(changes),
         tuple(sorted(replacement, key=repr)),
+        added,
     )
 
 
@@ -596,8 +698,20 @@ def apply_primary_migration(apt: AptSecurity, plan: PrimaryMigration) -> tuple[P
             ):
                 raise DistroError(f"APT migration file postcondition failed: {path}")
             _layout(apt)
-            if _targets(apt.release, apt._targets(configured=True)) != plan.expected:
+            actual = _targets(apt.release, apt._targets(configured=True))
+            added = ()
+            if plan.added:
+                location = plan.added[0][0]
+                added = tuple(
+                    target
+                    for target in actual
+                    if target[0] == location and target[-1] == "non-free"
+                )
+                actual = tuple(target for target in actual if target not in added)
+            if actual != plan.expected:
                 raise DistroError(f"migrated APT sources are not effective: {path}")
+            if added != plan.added:
+                raise DistroError(f"migrated APT non-free targets are not effective: {path}")
             uris = apt.sources()
             expected_uris = {
                 uri

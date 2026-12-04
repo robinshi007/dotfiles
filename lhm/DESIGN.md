@@ -607,6 +607,15 @@ Live apply may add `lhm-security.sources` only when a security source
 is absent and it can derive components from a distro-keyring-scoped base source.
 The scheduled worker requires an existing scoped source and does not create one.
 A missing trust anchor is not bootstrapped.
+On Debian trixie, interactive primary-file migration can append `non-free` to
+one unambiguous official (or becoming official) `trixie-security` binary
+entry. Use the configured native `trixie` base target for exact `non-free`,
+scoped to the distro keyring already or as part of the same official or
+Tencent base migration. Without trusted base evidence, skip component-only
+migration and proceed with the ordinary update checks.
+After the private backup and replacement, check original targets and then the
+added targets for the same architectures. No cached metadata is needed to
+plan the edit; signed index verification after refresh is unchanged.
 
 Normal apply uses the host's APT view for its upgrade. Manual `--security-only`
 and scheduled upgrades use `apt-get` with a freshly verified, isolated
