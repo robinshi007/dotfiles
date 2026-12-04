@@ -445,8 +445,8 @@ not actual activation after reboot.
    from the target, fail rather than restart UFW to change the defaults.
    On first activation, recognize Debian 13 `ufw=0.36.2-9`'s stock startup
    sysctl directive sequence at `/etc/ufw/sysctl.conf` alongside the existing
-    baseline. Keep the ordinary startup and rule-order checks; conflicts with
-    external firewall rules are still refused.
+   baseline. Keep the ordinary startup and rule-order checks; conflicts with
+   external firewall rules are still refused.
 
    The read-only `check` audits `22345/tcp` for IPv4 and, when locally
    enabled, IPv6. `OK` requires active UFW, default deny incoming, and
@@ -454,9 +454,10 @@ not actual activation after reboot.
    coverage in every required family. Verified absence of an unrestricted
    allow in the live UFW user chain is drift; an explicit deny counts only
    when both live rule order and UFW status confirm it. Confirmed drift
-   (including inactive UFW or a known non-deny incoming default) takes
-   precedence over uncertainty; otherwise unverifiable evidence, including
-   unknown or mismatched IPv6 settings, yields `UNKNOWN`. No rules are changed.
+   (including inactive UFW or a known non-deny incoming default) yields
+   `needs-change` even with uncertainty. Otherwise, unverifiable evidence
+   such as unknown or mismatched IPv6 settings yields `UNKNOWN`.
+   No rules are changed.
 
    Installed UFW uses the normal firewall plan. Standalone changes still
    require a verified recovery console or SSH session on each run; an
