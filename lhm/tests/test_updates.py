@@ -1076,6 +1076,218 @@ def test_missing_index_is_allowed_only_for_cryptographically_proven_empty(
         assert apt.apply() == {"apt update": Status.CHANGED, "updates": Status.FAIL}
 
 
+def trixie_discovery(apt: AptFixture) -> apt_security.AptSecurity:
+    for path in (apt.os_release, apt.base, apt.source):
+        contents = path.read_text(encoding="utf-8")
+        path.write_text(contents.replace("bookworm", "trixie"), encoding="utf-8")
+    base = apt.base_target().replace("bookworm", "trixie")
+    apt.exec.responses.insert(
+        0, (CONFIGURED_CMD, 0, base + "\n" + apt.target(suite="trixie-security"), "")
+    )
+    return apt_security.AptSecurity(apt.runner())
+
+
+def trixie_signed_release(
+    release_fields: str, key: str, components: str = "main", *, base: bool = False
+) -> str:
+    release = DEBIAN_RELEASE.replace("bookworm", "trixie")
+    if base:
+        release = "Origin: Debian\nLabel: Debian\nCodename: trixie\n"
+    all_data = b"Package: common\nVersion: 1.0\nArchitecture: all\n\n"
+    all_digest = hashlib.sha256(all_data).hexdigest()
+    return signed_release(release + release_fields, components=components) + (
+        f" {all_digest} {len(all_data)} {key}\n"
+    )
+
+
+def trixie_all_optout(value: str, arch: str = "amd64") -> str:
+    return f"Architectures: all {arch}\nNo-Support-for-Architecture-all: {value}\n"
+
+
+@pytest.mark.parametrize(
+    ("release_fields", "case", "error"),
+    [
+        ("Architectures: amd64 arm64\n", "", ""),
+        ("Architectures: amd64 all\n", "", "missing without a signed empty hash"),
+        ("", "", "missing without a signed empty hash"),
+        ("Architectures:\n", "", "missing without a signed empty hash"),
+        ("Architectures: amd64 arm/64\n", "", "missing without a signed empty hash"),
+        ("Architectures: amd64 linux-any\n", "", "missing without a signed empty hash"),
+        ("Architectures: amd64 amd64\n", "", "missing without a signed empty hash"),
+        ("Architectures: amd64\narchitectures: arm64\n", "", "malformed APT deb822 metadata"),
+        ("Architectures: arm64\n", "", "missing without a signed empty hash"),
+        ("Architectures: amd64\n", "other-key", "missing without a signed empty hash"),
+        ("Architectures: amd64\n", "loaded-all-mismatch", "does not match the signed Release"),
+        ("Architectures: amd64\n", "native-missing", "missing without a signed empty hash"),
+        ("Architectures: amd64\n", "native-mismatch", "does not match the signed Release"),
+        ("Architectures: amd64\n", "native-not-reported", "missing verified APT package index"),
+        ("Architectures: amd64\n", "coverage", "do not cover enabled distro components"),
+        (trixie_all_optout("Sources  Packages"), "", ""),
+        (trixie_all_optout(""), "", "missing without a signed empty hash"),
+        (trixie_all_optout("PackagesExtra packages"), "", "missing without a signed empty hash"),
+        (trixie_all_optout("Sources, Packages"), "", "missing without a signed empty hash"),
+        (trixie_all_optout("Sources\tPackages"), "", "missing without a signed empty hash"),
+        (trixie_all_optout("Sources\n\tPackages"), "", "missing without a signed empty hash"),
+        (trixie_all_optout("Packages Packages"), "", "missing without a signed empty hash"),
+        (
+            trixie_all_optout("Packages\nno-support-for-architecture-all: Sources"),
+            "",
+            "malformed APT deb822 metadata",
+        ),
+        (trixie_all_optout("Packages", "arm64"), "", "missing without a signed empty hash"),
+        (trixie_all_optout("Packages"), "loaded-all-mismatch", "does not match the signed Release"),
+        (trixie_all_optout("Packages"), "other-key", "missing without a signed empty hash"),
+    ],
+    ids=[
+        "omitted-all",
+        "declared-all",
+        "absent",
+        "empty",
+        "invalid",
+        "wildcard",
+        "duplicate-token",
+        "duplicate-field",
+        "not-native",
+        "other-key",
+        "loaded-all-mismatch",
+        "native-missing",
+        "native-mismatch",
+        "native-not-reported",
+        "coverage",
+        "optout-list",
+        "optout-empty",
+        "optout-not-exact",
+        "optout-comma",
+        "optout-tab",
+        "optout-folded",
+        "optout-duplicate-token",
+        "optout-duplicate-field",
+        "optout-not-native",
+        "optout-loaded-all-mismatch",
+        "optout-other-key",
+    ],
+)
+def test_trixie_binary_all_exemption_preserves_index_checks(
+    apt: AptFixture,
+    release_fields: str,
+    case: str,
+    error: str,
+) -> None:
+    discovery = trixie_discovery(apt)
+    base = apt.base_target().replace("bookworm", "trixie")
+    native = apt.target(suite="trixie-security")
+    component = "contrib" if case == "coverage" else "main"
+    key = f"{component}/binary-all/Packages"
+    if case == "other-key":
+        key += ".diff/Index"
+    prefix = apt.root / "repo_dists_security_"
+    filename = Path(f"{prefix}{key.replace('/', '_')}")
+    binary_all = apt.target(suite="trixie-security", arch="all", component=component)
+    binary_all += f"Filename: {filename}\nMetaKey: {key}\n"
+    native_path = Path(f"{prefix}main_binary-amd64_Packages")
+    configured_native = native + f"Filename: {native_path}\nMetaKey: main/binary-amd64/Packages\n"
+    if case == "coverage":
+        base += "\n" + base.replace("Component: main", "Component: contrib")
+        for path in (apt.base, apt.source):
+            contents = path.read_text(encoding="utf-8")
+            path.write_text(contents.replace("Components: main", "Components: main contrib"))
+    apt.exec.responses.insert(
+        0, (CONFIGURED_CMD, 0, "\n".join((base, configured_native, binary_all)), "")
+    )
+    uris = discovery.sources()
+    release = DEBIAN_RELEASE.replace("bookworm", "trixie")
+    loaded = apt.index(native, release, data=b"wrong" if case == "native-mismatch" else INDEX_DATA)
+    if case == "loaded-all-mismatch":
+        loaded += "\n" + apt.index(
+            apt.target(suite="trixie-security", arch="all"), release, "all", data=b"wrong"
+        )
+    elif case in {"native-missing", "native-not-reported"}:
+        native_path.unlink()
+        loaded = ""
+        if case == "native-not-reported":
+            apt.exec.responses.insert(0, (CONFIGURED_CMD, 0, "\n".join((base, binary_all)), ""))
+    apt.respond(TARGET_CMD, loaded)
+    components = "main contrib" if case == "coverage" else "main"
+    apt.respond("gpgv", trixie_signed_release(release_fields, key, components))
+    if error:
+        with pytest.raises(DistroError, match=error):
+            discovery.verify(uris)
+    else:
+        assert discovery.verify(uris) == ("security.debian.org",)
+
+
+@pytest.mark.parametrize("include_base", [False, True], ids=["security", "bootstrap"])
+def test_real_offline_trixie_apt_verifies_native_indexes_without_binary_all(
+    apt: AptFixture,
+    monkeypatch: pytest.MonkeyPatch,
+    include_base: bool,
+) -> None:
+    if not all(shutil.which(tool) for tool in ("apt-get", "gpg", "gpgv", "gpgconf")):
+        pytest.skip("APT and GnuPG binaries are unavailable")
+    discovery = trixie_discovery(apt)
+    uris = discovery.sources()
+    discovery.runner = Runner()
+    status = apt.root / "status"
+    status.touch()
+    monkeypatch.setattr(apt_view, "DPKG_STATUS", str(status))
+    with apt_view.isolated_view(discovery, uris, include_base=include_base, probe=True) as view:
+        configured = {
+            (row["release"], row["architecture"]): row
+            for row in discovery._targets(configured=True, command=view.apt_get)
+        }
+        suites = {"trixie-security", "trixie"} if include_base else {"trixie-security"}
+        if not all((suite, "all") in configured for suite in suites):
+            pytest.skip("APT does not report a configured binary-all target")
+        with TemporaryDirectory(prefix="lhm-gpg-") as home:
+            gpg = ["gpg", "--homedir", home, "--batch", "--pinentry-mode", "loopback"]
+            try:
+                key_args = ["--quick-generate-key", "LHM offline test", "ed25519", "sign", "0"]
+                subprocess.run(
+                    [*gpg, "--passphrase", "", *key_args],
+                    check=True,
+                    capture_output=True,
+                    timeout=15,
+                )
+                with apt.keyring.open("wb") as keyring:
+                    subprocess.run([*gpg, "--export"], stdout=keyring, check=True, timeout=15)
+                for suite in sorted(suites):
+                    native = Path(configured[suite, "amd64"]["filename"])
+                    native.write_bytes(INDEX_DATA)
+                    inline = native.with_name(
+                        native.name.removesuffix("main_binary-amd64_Packages") + "InRelease"
+                    )
+                    all_target = configured[suite, "all"]
+                    assert all_target["metakey"] == "main/binary-all/Packages"
+                    release = apt.root / f"{suite}.Release"
+                    base = suite == "trixie"
+                    fields = (
+                        trixie_all_optout("Packages") if base else "Architectures: amd64 arm64\n"
+                    )
+                    release.write_text(
+                        trixie_signed_release(fields, all_target["metakey"], base=base),
+                        encoding="utf-8",
+                    )
+                    subprocess.run(
+                        [*gpg, "--output", str(inline), "--clearsign", str(release)],
+                        check=True,
+                        capture_output=True,
+                        timeout=15,
+                    )
+            finally:
+                subprocess.run(
+                    ["gpgconf", "--homedir", home, "--kill", "gpg-agent"],
+                    check=True,
+                    timeout=15,
+                )
+        loaded = discovery._targets(command=view.apt_get)
+        assert {(row["release"], row["architecture"]) for row in loaded} == {
+            (suite, "amd64") for suite in suites
+        }
+        assert discovery.verify(
+            uris, command=view.apt_get, lists=view.root / "lists", include_base=include_base
+        ) == ("security.debian.org",)
+
+
 @pytest.mark.parametrize(
     "failure",
     ["stale", "missing", "untrusted", "wrong-signer", "wrong-meta", "expired", "hash", "size"],

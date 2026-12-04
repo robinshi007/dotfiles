@@ -346,7 +346,7 @@ class AptSecurity:
         prefix: str,
         *,
         security: bool,
-    ) -> tuple[set[str], dict[str, tuple[str, int]]]:
+    ) -> tuple[set[str], dict[str, tuple[str, int]], set[str], bool]:
         inline = Path(prefix + "InRelease")
         release = Path(prefix + "Release")
         sig = Path(prefix + "Release.gpg")
@@ -408,7 +408,30 @@ class AptSecurity:
             checksums[key] = digest.lower(), int(size)
         advertised = fields.get("components", "").split()
         components = {name.removeprefix("updates/") for name in advertised}
-        return components, checksums
+        arch_field = fields.get("architectures", "")
+        arch_names = arch_field.split()
+        architectures = set(arch_names)
+        if (
+            not arch_field.isascii()
+            or len(architectures) != len(arch_names)
+            or any(
+                not re.fullmatch(r"[a-z][a-z0-9]*(?:-[a-z0-9]+)*", arch)
+                or "any" in arch.split("-")
+                or arch == "source"
+                for arch in architectures
+            )
+        ):
+            architectures = set()
+        # APT splits the raw value on literal spaces, not on folded Deb822 whitespace.
+        opt_out = re.search(
+            r"^No-Support-for-Architecture-all:[ \t]*"
+            r"([a-z0-9][a-z0-9._-]*(?: +[a-z0-9][a-z0-9._-]*)*)[ \t]*\r?$(?!\n[ \t])",
+            text,
+            re.ASCII | re.IGNORECASE | re.MULTILINE,
+        )
+        targets = re.split(" +", opt_out[1]) if opt_out else []
+        packages_all_opted_out = "Packages" in targets and len(set(targets)) == len(targets)
+        return components, checksums, architectures, packages_all_opted_out
 
     def _measure_index(self, filename: Path, compression: str) -> tuple[str, int]:
         if compression:
@@ -445,7 +468,9 @@ class AptSecurity:
         if include_base:
             expected_sources.add((self.release.base_uri, self.release.codename))
         verified: set[tuple[str | None, str]] = set()
-        releases: dict[tuple[str, bool], tuple[set[str], dict[str, tuple[str, int]]]] = {}
+        releases: dict[
+            tuple[str, bool], tuple[set[str], dict[str, tuple[str, int]], set[str], bool]
+        ] = {}
         coverage: dict[str, set[str]] = {}
         advertised: dict[str, set[str]] = {}
 
@@ -500,7 +525,18 @@ class AptSecurity:
             release_key = (prefix, security)
             if release_key not in releases:
                 releases[release_key] = self._verify_release(prefix, security=security)
-            components, checksums = releases[release_key]
+            components, checksums, architectures, packages_all_opted_out = releases[release_key]
+            component = target.get("component", "")
+            if (
+                not is_loaded
+                and target.get("architecture") == "all"
+                and self.release.arch in architectures
+                and ("all" not in architectures or packages_all_opted_out)
+                and key == f"{component}/binary-all/Packages"
+                and re.fullmatch(r"[a-z0-9][a-z0-9-]*", component)
+            ):
+                # APT omits binary-all if the signed Release does not support it for Packages.
+                continue
             expected = checksums.get(key)
             if not is_loaded or (not filename.exists() and not filename.is_symlink()):
                 # APT can omit an empty authenticated index from its lists.
