@@ -13,7 +13,7 @@ from lhm import cli
 from lhm.core import network
 from lhm.core.confirm import BYPASS_ENV
 from lhm.core.runner import Runner
-from lhm.modules import caddy, firewall, ssh, ssh_watchdog
+from lhm.modules import caddy, firewall, firewall_install_guard, ssh, ssh_watchdog
 
 SITE = "app.example.com"
 CADDY_PID = 99
@@ -37,6 +37,8 @@ class Host:
         self.mutations: list[list[str]] = []
 
     def __call__(self, cmd: list[str], timeout: float) -> subprocess.CompletedProcess[str]:
+        if tuple(cmd[-4:]) == firewall_install_guard.QUERY:
+            return subprocess.CompletedProcess(cmd, 0, "install ok installed\t0.36.2-9\n", "")
         rc, out, err = 0, "", ""
         match cmd:
             case ["ss", "-tlnp"]:

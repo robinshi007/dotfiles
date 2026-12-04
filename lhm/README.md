@@ -8,10 +8,10 @@ Safety-first design:
 
 - **Idempotent first** — every module probes current state; already-done steps are
   reported `SKIPPED` and need no confirmation.
-- **Single confirmation** — each apply that makes changes shows a full plan
-  (with risks) and asks for one exact `y` per changed module. If there is no TTY
-  and no active bypass, confirmation fails closed and exits **3** (`ABORTED`),
-  never 0. `LHM_CONFIRM_BYPASS=1`
+- **Confirm before changes** — each apply shows a plan (with risks) and normally
+  asks for one exact `y` per changed module. Installing missing UFW requires
+  separate approvals for package installation and firewall activation. A refused
+  confirmation exits **3** (`ABORTED`), never 0. `LHM_CONFIRM_BYPASS=1`
   (exactly `1`, no padding) skips only the prompt on operations that support
   the bypass for unattended root runs / CI. `ssh-confirm`, `ssh-recover`, and
   `apply cleanup-services` and `apply swap` do not honor it, nor does `ssh-hardening` when
@@ -935,7 +935,39 @@ outside that guarantee.
    refuses unknown IPv6 state or a mismatch with UFW's `IPV6` setting; lhm does
    not change either setting. It checks both rule families when IPv6 is enabled.
    If UFW is already active with different defaults, lhm refuses to change
-   them because that would restart the firewall.
+   them because that would restart the firewall. For first activation, the
+   startup sysctl check recognizes the stock `/etc/ufw/sysctl.conf` directives
+   from Debian 13's `ufw=0.36.2-9`; this does not relax other safety checks.
+
+   For `apply firewall` (including through `apply all`), `--dry-run` shows a
+   conditional installation phase without checking whether UFW is installed
+   or contacting APT. On live apply, an installed package goes straight to the
+   ordinary firewall checks and plan, without an install or upgrade. An unsafe
+   or unknown package state (such as a partial install or residual dpkg
+   configuration) stops the firewall step; inspect it from the console before
+   retrying. Only explicit package absence is eligible for automatic installation.
+
+   Automatic installation supports only the reviewed Debian 13 (trixie)
+   `ufw=0.36.2-9` archive from authenticated Debian base and security sources.
+   Dependencies must already be installed; this phase does not change other
+   packages. Run as root in the foreground on a verified Linux console, such
+   as a VT or serial console (including out-of-band access to one). LHM never
+   auto-installs UFW over SSH or from a pseudoterminal, including a PTY
+   allocated by `sudo`.
+
+   The first confirmation authorizes APT to fetch and install UFW, not to apply
+   firewall rules, start the service, or activate filtering. Declining it
+   leaves packages and rules unchanged by this step. Debian packaging may
+   enable `ufw.service` for boot; that is distinct from starting it.
+   Installation isolates dpkg's per-user configuration and refuses pending
+   triggers or unreviewed handlers. Debian 13's standard man-db index refresh
+   is allowed only when its handler and configuration can be verified.
+   LHM must verify `ENABLED=no`, inactive UFW, and an inactive service before
+   it probes current SSH listeners and builds a fresh rules and activation plan
+   for the second confirmation. If verification fails, inspect the package
+   and service from the console; LHM does not proceed to rules or activation.
+   Declining the second prompt leaves the package installed but does not add
+   rules or activate UFW. Neither prompt accepts `LHM_CONFIRM_BYPASS=1`.
 4. `fail2ban` — installs fail2ban + nftables (only a Recommends upstream!) and
    writes a **`jail.d/99-lhm.local` drop-in** with the sshd jail on port 22345.
    It never touches `/etc/fail2ban/jail.local`: load order is
@@ -1311,10 +1343,11 @@ codes). Default is `--color=auto`: color only when stdout is a TTY. `NO_COLOR`
 | 0 | every step OK / SKIPPED / CHANGED (or a dry-run plan) |
 | 1 | a step FAILed (rollback hints are printed) |
 | 2 | usage error (bad flags/paths) |
-| 3 | ABORTED: the confirmation was refused (no TTY or an answer other than `y`), nothing was changed |
+| 3 | ABORTED: the confirmation was refused (no TTY or an answer other than `y`); the declined phase did not run |
 
 `apply all` stops at the first FAIL (1) or the first ABORTED module (3, naming
-it); modules already applied stay applied.
+it); modules already applied stay applied. Declining the second firewall
+confirmation also keeps the UFW package installed by the first phase.
 
 ```sh
 /opt/lhm/bin/lhm --color=always query all | less -R
@@ -1335,6 +1368,8 @@ include a real sshd on port 22345 with real key login,
 ufw rule ordering, fail2ban bans landing in an actual nftables table, idempotent
 re-runs and rollback. See `integration/README.md` for scope and caveats
 (auditd netlink is unreachable inside containers, so scenario 06 is skipped).
+This suite does not validate the Debian 13 UFW install and activation flow
+on a real console.
 
 Test actual watchdog expiry only in a disposable systemd VM with console
 access. Apply a live SSH change, leave it unconfirmed for the full 10 minutes

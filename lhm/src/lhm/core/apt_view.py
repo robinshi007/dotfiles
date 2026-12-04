@@ -3,7 +3,7 @@
 import os
 import re
 import stat
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime
@@ -132,7 +132,7 @@ class AptView:
             and sum(line.startswith("DPkg::Pre-Install-Pkgs:: ") for line in dump.splitlines()) != 1
         ):
             raise DistroError("unexpected changes to the locked dpkg plan guard")
-        if self.windowed:
+        if self.windowed or self.missing_only:
             hooks = re.compile(
                 r"^DPkg::(?:Pre-Invoke|Pre-Install-Pkgs|Post-Invoke(?:-Success)?|Options)(?:::| )",
                 re.IGNORECASE,
@@ -142,7 +142,7 @@ class AptView:
             }
             observed = {line for line in lines if hooks.match(line) and not line.endswith(' "";')}
             if observed != expected:
-                raise DistroError("unexpected effective APT hooks or dpkg options in windowed view")
+                raise DistroError("unexpected effective APT hooks or dpkg options in guarded view")
         return dump
 
     def refresh(self) -> None:
@@ -157,12 +157,25 @@ class AptView:
             include_base=self.include_base,
         )
 
-    def install(self, missing: list[str]) -> None:
+    def install(
+        self, missing: list[str], *, environment: Sequence[str] = (), recommends: bool = True
+    ) -> None:
         if self.probe or not self.include_base or not missing:
             raise DistroError("missing authenticated APT bootstrap view or package selection")
         self.verify_config()
-        assert_dpkg_clean(self.apt)
-        self._mutate("install", "--no-remove", "--no-upgrade", "-y", "-q", "--", *missing)
+        assert_dpkg_clean(self.apt, prefix=[*self.env, *environment] if environment else ())
+        options = [] if recommends else ["--no-install-recommends"]
+        self._mutate(
+            "install",
+            "--no-remove",
+            "--no-upgrade",
+            *options,
+            "-y",
+            "-q",
+            "--",
+            *missing,
+            environment=environment,
+        )
 
     def security_upgrade(self) -> None:
         if self.probe or self.include_base:
@@ -171,7 +184,7 @@ class AptView:
         assert_dpkg_clean(self.apt)
         self._mutate("upgrade", "--with-new-pkgs", "--no-remove", "-y", "-q")
 
-    def _mutate(self, *args: str) -> None:
+    def _mutate(self, *args: str, environment: Sequence[str] = ()) -> None:
         marker = self.root / DENIED_MARKER
         if self.windowed and marker.exists():
             raise DistroError("windowed APT view already refused a transaction")
@@ -179,7 +192,7 @@ class AptView:
         try:
             # A window is an admission boundary, not a subprocess deadline.
             self.apt.runner.run(
-                [*self.env, *suppression, "/usr/bin/apt-get", *args],
+                [*self.env, *suppression, *environment, "/usr/bin/apt-get", *args],
                 timeout=None if self.windowed else APT_TIMEOUT,
             )
         except CommandError as exc:
@@ -188,8 +201,8 @@ class AptView:
             raise
 
 
-def assert_dpkg_clean(apt: AptSecurity) -> None:
-    apt.runner.run([PYTHON, "-I", "-c", DPKG_AUDIT], timeout=40.0)
+def assert_dpkg_clean(apt: AptSecurity, *, prefix: Sequence[str] = ()) -> None:
+    apt.runner.run([*prefix, PYTHON, "-I", "-c", DPKG_AUDIT], timeout=40.0)
 
 
 @contextmanager
@@ -201,12 +214,15 @@ def isolated_view(
     probe: bool = False,
     missing_only: bool = False,
     window: tuple[datetime, datetime] | None = None,
+    install_guard: str | None = None,
 ) -> Iterator[AptView]:
     """Create disposable trusted config; apt/pkgcache may only see these sources."""
     if not probe:
         _assert_run()
     if missing_only and not include_base:
         raise DistroError("missing-only policy requires a bootstrap view")
+    if install_guard is not None and (probe or not missing_only or window is not None):
+        raise DistroError("custom install guard requires a writable missing-only APT view")
     if window is None:
         window_epochs = None
     else:
@@ -302,7 +318,10 @@ def isolated_view(
             hook_path = root / ("missing-only.py" if missing_only else "window-admission.py")
             # APT calls this after acquiring its frontend lock and preparing packages,
             # once before dpkg. The combined bootstrap guard checks time last.
-            script = MISSING_ONLY_HOOK if missing_only else READ_PLAN
+            if install_guard is not None:
+                script = install_guard
+            else:
+                script = MISSING_ONLY_HOOK if missing_only else READ_PLAN
             if window_epochs is not None:
                 start_epoch, end_epoch = window_epochs
                 script += (

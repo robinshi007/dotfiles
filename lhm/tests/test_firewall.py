@@ -1,4 +1,5 @@
 import errno
+import os
 import subprocess
 from pathlib import Path
 from typing import Any
@@ -9,7 +10,7 @@ from lhm import cli
 from lhm.core import checks, network
 from lhm.core.report import Status
 from lhm.core.runner import Runner
-from lhm.modules import caddy, firewall, firewall_ufw, ssh, ssh_watchdog
+from lhm.modules import caddy, firewall, firewall_install, firewall_ufw, ssh, ssh_watchdog
 
 UFW_ENABLED_CLEAN = """Status: active
 Default: deny (incoming), allow (outgoing), disabled (routed)
@@ -29,6 +30,7 @@ _UFW_0362_USER_RULES = Path(__file__).parent / "fixtures" / "ufw-0.36.2-user.rul
 
 @pytest.fixture(autouse=True)
 def _fake_local_firewall(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    monkeypatch.setattr(firewall_install, "package_state", lambda runner: ("installed", "0.36.2-9"))
     monkeypatch.delenv("IPT_SYSCTL", raising=False)
     monkeypatch.setattr(network, "read_ipv6_capability", lambda: "disabled")
     monkeypatch.setattr(firewall_ufw, "ipv6_filter_unavailable", lambda runner: True)
@@ -111,7 +113,7 @@ class UfwSequenceExec:
         self.before_reply: list[str] = ["-m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT"]
         self.live_before_reply: list[str] | None = None
 
-    def __call__(self, cmd: list[str], timeout: float) -> subprocess.CompletedProcess[str]:
+    def __call__(self, cmd: list[str], timeout: float | None) -> subprocess.CompletedProcess[str]:
         self.calls.append(list(cmd))
         if cmd[:2] == ["systemctl", "is-active"]:
             return subprocess.CompletedProcess(cmd, 4, "inactive\n", "")
@@ -287,7 +289,7 @@ class CurrentPortExec(UfwSequenceExec):
         self.ss_out = ss_out
         self.sshd_t_out = sshd_t_out
 
-    def __call__(self, cmd: list[str], timeout: float) -> subprocess.CompletedProcess[str]:
+    def __call__(self, cmd: list[str], timeout: float | None) -> subprocess.CompletedProcess[str]:
         if cmd == ["ss", "-tlnp"]:
             self.calls.append(list(cmd))
             return subprocess.CompletedProcess(cmd, 0, self.ss_out, "")
@@ -1147,6 +1149,63 @@ def test_first_enable_accepts_only_verified_baseline_or_no_directives(
         assert results[-1].status is Status.OK
         assert ["ufw", "--force", "enable"] in exec_fn.calls
         assert reads == [Path(path), Path(path)]
+
+
+@pytest.mark.parametrize(
+    "variant",
+    ["stock", "changed-value", "extra", "reordered", "group-writable", "dot-path", "other-path"],
+)
+def test_first_enable_requires_exact_trusted_debian_13_sysctl(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, variant: str
+) -> None:
+    fixture = Path(__file__).parent / "fixtures" / "ufw-0.36.2-9-debian13-sysctl.conf"
+    lines = fixture.read_text(encoding="ascii").splitlines()
+    if variant == "changed-value":
+        lines[1] = lines[1].replace("=0", "=1")
+    elif variant == "extra":
+        lines.append("net/ipv4/tcp_sack=1")
+    elif variant == "reordered":
+        lines[1], lines[2] = lines[2], lines[1]
+
+    root = tmp_path / "root"
+    directory = root / "etc" / "ufw"
+    directory.mkdir(parents=True)
+    for entry in (root, root / "etc", directory):
+        entry.chmod(0o755)
+    file = directory / ("local.conf" if variant == "other-path" else "sysctl.conf")
+    file.write_text("\n".join(lines) + "\n", encoding="ascii")
+    file.chmod(0o664 if variant == "group-writable" else 0o644)
+    virtual_stats = [entry.stat() for entry in (root, root / "etc", directory, file)]
+    real_open, real_fstat = os.open, os.fstat
+
+    def open_file(
+        path: Path | str, flags: int, mode: int = 0o777, *, dir_fd: int | None = None
+    ) -> int:
+        return real_open(root if path == "/" else path, flags, mode, dir_fd=dir_fd)
+
+    def root_owned_fstat(fd: int) -> os.stat_result:
+        info = real_fstat(fd)
+        if any(os.path.samestat(info, entry) for entry in virtual_stats):
+            fields = list(info)
+            fields[4] = 0  # st_uid
+            return os.stat_result(fields)
+        return info
+
+    path = "/etc/ufw/./sysctl.conf" if variant == "dot-path" else f"/etc/ufw/{file.name}"
+    exec_fn = UfwSequenceExec(config_suffix=f"IPT_SYSCTL={path}\n")
+    monkeypatch.setattr(firewall, "confirm_once", lambda plan: True)
+    with monkeypatch.context() as scoped:
+        scoped.setattr(os, "open", open_file)
+        scoped.setattr(os, "fstat", root_owned_fstat)
+        results = firewall.apply_firewall(Runner(exec_fn=exec_fn))
+
+    if variant == "stock":
+        assert results[-1].status is Status.OK
+        assert ["ufw", "--force", "enable"] in exec_fn.calls
+    else:
+        assert results[0].status is Status.FAIL
+        assert "IPT_SYSCTL" in results[0].detail
+        assert not any(cmd[0] == "ufw" and cmd[1] != "status" for cmd in exec_fn.calls)
 
 
 def test_changed_sysctl_file_is_rechecked_under_locks_before_writes(

@@ -1422,8 +1422,8 @@ def _handle_apply_all(args: argparse.Namespace, runner: Runner, as_json: bool) -
         print_steps(results, as_json=as_json)
         if any(result.status is Status.ABORTED for result in results):
             print(
-                f"lhm: apply all aborted at '{name}' (nothing changed there; "
-                "earlier modules were already applied); exit 3",
+                f"lhm: apply all aborted at '{name}'; earlier steps may already have changed "
+                "the system; exit 3",
                 file=sys.stderr,
             )
             return EXIT_ABORT

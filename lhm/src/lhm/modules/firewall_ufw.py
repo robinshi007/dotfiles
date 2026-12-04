@@ -34,6 +34,19 @@ net/ipv4/conf/default/log_martians=0
 net/ipv4/conf/all/log_martians=0
 net/ipv4/tcp_sack=1""".splitlines()
 )
+# Debian 13 ufw 0.36.2-9.
+_DEBIAN_13_SYSCTL_BASELINE = tuple(
+    """\
+net/ipv4/conf/all/accept_redirects=0
+net/ipv4/conf/default/accept_redirects=0
+net/ipv6/conf/all/accept_redirects=0
+net/ipv6/conf/default/accept_redirects=0
+net/ipv4/icmp_echo_ignore_broadcasts=1
+net/ipv4/icmp_ignore_bogus_error_responses=1
+net/ipv4/icmp_echo_ignore_all=0
+net/ipv4/conf/all/log_martians=0
+net/ipv4/conf/default/log_martians=0""".splitlines()
+)
 _SYSCTL_MAX_BYTES = 64 * 1024
 
 
@@ -141,8 +154,11 @@ def startup_sysctl_safe(value: str) -> bool:
         for line in text.split("\n")
         if (stripped := line.strip(" \t\r")) and not stripped.startswith(("#", ";"))
     )
-    # Only the exact packaged 0.36.2 directives are recognized at the distro path.
-    return not directives or (value == _DISTRO_SYSCTL and directives == _DISTRO_SYSCTL_BASELINE)
+    # Only exact packaged directive sequences are recognized at the distro path.
+    return not directives or (
+        value == _DISTRO_SYSCTL
+        and directives in (_DISTRO_SYSCTL_BASELINE, _DEBIAN_13_SYSCTL_BASELINE)
+    )
 
 
 def ipv6_filter_unavailable(runner: Runner) -> bool:

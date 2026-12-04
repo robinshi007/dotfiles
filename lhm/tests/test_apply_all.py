@@ -13,7 +13,7 @@ from lhm.core import apt_timer, apt_view, network
 from lhm.core.apt_security import Release
 from lhm.core.report import Status, StepResult
 from lhm.core.runner import Runner
-from lhm.modules import APPLY_ALL_ORDER, MODULES
+from lhm.modules import APPLY_ALL_ORDER, MODULES, firewall_install_guard
 from lhm.modules import backup as backup_module
 
 KEY = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAABAgMEBQYHCAkKCwwNDg8QERITFBUWFxgZGhscHR4f"
@@ -232,6 +232,8 @@ def test_apply_all_runs_modules_in_order(
         if cmd[:3] == ["dpkg-query", "-W", "-f=${db:Status-Status}"]:
             if cmd[-1] in installed_packages:
                 return subprocess.CompletedProcess(cmd, 0, "installed\n", "")
+        if tuple(cmd[-4:]) == firewall_install_guard.QUERY:
+            return subprocess.CompletedProcess(cmd, 0, "install ok installed\t0.36.2-9\n", "")
         if cmd[:2] == ["dpkg-query", "-W"]:
             return subprocess.CompletedProcess(cmd, 1, "", "not installed")
         if cmd[:2] == ["sysctl", "-n"]:

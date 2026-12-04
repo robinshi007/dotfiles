@@ -54,9 +54,9 @@ lhm apply all --webhook URL --target PATH [--ssh-user NAME --key FILE] [--securi
 lhm rollback FILE                            # restore newest .bak[.N]
 
 Global: --dry-run  --json  --verbose  --color auto|always|never.
-No --yes flag: changed modules need
-one confirmation each; non-TTY write runs fail closed unless the operation supports
-the environment bypass and it is enabled.
+No --yes flag: changed modules normally need one confirmation each; missing
+UFW has separate install and firewall approvals. Non-TTY write runs fail closed
+unless the operation supports the environment bypass and it is enabled.
 ```
 
 `query system` reads local network and clock state; it does not perform an
@@ -255,7 +255,8 @@ For `apply cleanup-services`, selecting units is input to the plan, not confirma
 where supported for unattended root runs and the integration suite
 (`lhm/integration/`). It is not a CLI flag and never bypasses the idempotency
 check or the dry-run guarantee. `ssh-confirm`, `ssh-recover`,
-`apply cleanup-services`, `apply swap` and SSH chmod plans do not honor it.
+`apply cleanup-services`, `apply swap`, SSH chmod plans, and both phases of
+the missing-UFW workflow do not honor it.
 
 ### Swap provisioning
 
@@ -439,15 +440,28 @@ not actual activation after reboot.
    live apply, as does any mismatch between them. For enabled IPv6, verify
    inbound coverage for both address families. If active UFW defaults differ
    from the target, fail rather than restart UFW to change the defaults.
+   On first activation, recognize Debian 13 `ufw=0.36.2-9`'s stock startup
+   sysctl directive sequence at `/etc/ufw/sysctl.conf` alongside the existing
+   baseline. Keep the ordinary startup and rule-order checks.
+
+   Installed UFW uses the normal firewall plan; unsafe or unknown dpkg
+   state fails without package or firewall changes. Explicit package absence
+   permits a separate install phase only for the reviewed Debian 13 archive
+   and only as root on a verified Linux console, never over SSH or a PTY.
+   The first approval authorizes package installation, not live filtering.
+   Debian packaging may enable the systemd unit for boot. Verify disabled
+   configuration and inactive runtime and service before making a fresh
+   firewall plan. A second approval is required to apply rules and activate
+   UFW; declining it leaves the package installed.
 6. Verify after every module (sshd -T grep, ss -tlnp listening port, ufw status
    verbose, sysctl spot checks, systemd-analyze security, augenrules --check,
    fail2ban-client status, plus `fail2ban-client get sshd bantime` and
    `fail2ban-client -d` for `bantime.increment`; unprobeable checks report
    SKIPPED, not FAIL). Any FAIL => non-zero exit + rollback hint. Exit codes:
    0 = all steps OK/SKIPPED/CHANGED, 1 = a step FAILed, 2 = usage error, 3 =
-   ABORTED (the user or a non-TTY stdin refused the confirmation: nothing was
-   changed, so automation must not read 0 as "hardened"). `apply all` stops at the
-   first FAIL (exit 1) or the first ABORTED module (exit 3, naming it).
+   ABORTED (the user or a non-TTY stdin refused the confirmation; the declined
+   phase did not run, but completed phases are not undone). `apply all` stops at
+   the first FAIL (exit 1) or the first ABORTED module (exit 3, naming it).
    A sandbox drop-in whose `systemctl restart` fails is rolled back automatically
     (restore this run's backup, else delete a newly created drop-in) and the
     step FAILs; ssh's
