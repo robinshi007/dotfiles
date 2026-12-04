@@ -3,6 +3,9 @@
 " go to older in change list: g;
 " go to newer in change list: g,
 " go to older/newer in jump list: ctrl+o/ctrl+i
+"
+" curl -fLo ~/.vim/autoload/plug.vim --create-dirs \
+"    https://raw.githubusercontent.com/junegunn/vim-plug/master/plug.vim
 
 set nocompatible
 if !exists("g:os")
@@ -19,31 +22,38 @@ else
   let $VIMHOME=$HOME."/.vim"
 endif
 
-" Load plugins only when vim-plug was installed manually.
-if !empty(globpath(&runtimepath, 'autoload/plug.vim', 1))
-  call plug#begin($VIMHOME.'/plugged')
-  Plug 'tpope/vim-repeat'
-  Plug 'tpope/vim-surround'
-  Plug 'scrooloose/nerdtree'
-  Plug 'scrooloose/nerdcommenter'
-  Plug 'Raimondi/delimitMate'
-  Plug 'yggdroot/indentLine'
-  Plug 'ervandew/supertab'
-  Plug 'kien/ctrlp.vim'
-  Plug 'altercation/vim-colors-solarized'
-  Plug 'easymotion/vim-easymotion'
-  Plug 'editorconfig/editorconfig-vim'
-
-  " files
-  Plug 'hail2u/vim-css3-syntax'
-  Plug 'cakebaker/scss-syntax.vim'
-  Plug 'elzr/vim-json'
-  Plug 'pangloss/vim-javascript'
-  Plug 'mxw/vim-jsx'
-  Plug 'leafgarland/typescript-vim'
-  "Plug 'posva/vim-vue'
-  call plug#end()
+" download plug.vim if not exist
+if empty(glob('~/.vim/autoload/plug.vim'))
+  silent !curl -fLo ~/.vim/autoload/plug.vim --create-dirs https://raw.githubusercontent.com/junegunn/vim-plug/master/plug.vim
+  autocmd VimEnter * PlugInstall --sync | source $MYVIMRC
 endif
+
+
+
+call plug#begin($VIMHOME.'/plugged')
+Plug 'tpope/vim-repeat'
+Plug 'tpope/vim-surround'
+Plug 'scrooloose/nerdtree'
+Plug 'scrooloose/nerdcommenter'
+Plug 'Raimondi/delimitMate'
+Plug 'yggdroot/indentLine'
+Plug 'ervandew/supertab'
+Plug 'kien/ctrlp.vim'
+Plug 'altercation/vim-colors-solarized'
+Plug 'easymotion/vim-easymotion'
+Plug 'editorconfig/editorconfig-vim'
+
+" files
+Plug 'hail2u/vim-css3-syntax'
+Plug 'cakebaker/scss-syntax.vim'
+Plug 'elzr/vim-json'
+Plug 'pangloss/vim-javascript'
+Plug 'mxw/vim-jsx'
+Plug 'leafgarland/typescript-vim'
+"Plug 'posva/vim-vue'
+
+
+call plug#end()
 syntax enable
 filetype indent on
 
@@ -175,16 +185,7 @@ map  <Leader>f <Plug>(easymotion-bd-f)
 nmap <Leader>f <Plug>(easymotion-overwin-f)
 "
 "" s{char}{char} to move to {char}{char}
-function! s:MapEasyMotionS() abort
-  if !empty(maparg('<Plug>(easymotion-overwin-f2)', 'n'))
-    map s <Plug>(easymotion-overwin-f2)
-  endif
-endfunction
-call s:MapEasyMotionS()
-augroup dotfiles_easymotion
-  autocmd!
-  autocmd VimEnter * call <SID>MapEasyMotionS()
-augroup END
+map s <Plug>(easymotion-overwin-f2)
 
 " Move to line
 map <Leader>L <Plug>(easymotion-bd-jk)
