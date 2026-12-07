@@ -3,10 +3,12 @@
 import errno
 import os
 import re
+import shlex
 import socket
 import stat
 from contextlib import ExitStack
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
+from ipaddress import IPv4Address
 from pathlib import Path
 from typing import Literal
 
@@ -191,8 +193,10 @@ def ports_match(ports: str, port: int) -> bool:
 class Filter:
     policies: dict[str, str] = field(default_factory=dict)
     chains: dict[str, list[str]] = field(default_factory=dict)
+    custom_chains: set[str] = field(default_factory=set)
 
 
+_BUILTIN_CHAINS = {"INPUT", "FORWARD", "OUTPUT"}
 _ESTABLISHED = {
     "-m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT",
     "-m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT",
@@ -232,10 +236,18 @@ def _filter(text: str, *, saved: bool = False) -> Filter | None:
     for line in lines:
         command, _, rest = line.partition(" ")
         chain, _, rule = rest.partition(" ")
-        if not saved and command in {"-P", "-N"} and chain not in table.chains:
-            table.chains[chain] = []
+        if not saved and command in {"-P", "-N"}:
+            if not chain or chain in table.chains:
+                return None
             if command == "-P":
+                if chain not in _BUILTIN_CHAINS or rule not in {"ACCEPT", "DROP"}:
+                    return None
                 table.policies[chain] = rule
+            else:
+                if chain in _BUILTIN_CHAINS or rule:
+                    return None
+                table.custom_chains.add(chain)
+            table.chains[chain] = []
         elif saved and command.startswith(":") and rest == "- [0:0]":
             name = command[1:]
             if name in table.chains:
@@ -372,12 +384,109 @@ def runtime_coverage(
     return None if user is None else user_coverage(user, desired)
 
 
+_PLAIN_CHAIN_NAME = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]*")
+_IPV4_SOURCE_REJECT = re.compile(
+    r"-s ([0-9.]+)/32 -p (tcp|udp) -m \2 --dport ([0-9]{1,5}) "
+    r"-j REJECT --reject-with icmp-port-unreachable"
+)
+
+
+def _ipv4_source_reject(rule: str) -> bool:
+    match = _IPV4_SOURCE_REJECT.fullmatch(rule)
+    if match is None or not 1 <= int(match[3]) <= 65535:
+        return False
+    try:
+        IPv4Address(match[1])
+    except ValueError:
+        return False
+    return True
+
+
+def _proves_no_jump_to(rule: str, chain: str) -> bool:
+    """Prove a rule has no jump or goto to the candidate chain."""
+    # Whitespace normalization may have changed an escaped argument boundary.
+    if re.search(r"\\\s", rule):
+        return False
+    try:
+        words = shlex.split(rule)
+    except ValueError:
+        return False
+    args = iter(enumerate(words))
+    seen_target = False
+    log_target = False
+    for index, word in args:
+        option, equals, value = word.partition("=")
+        if option in {"--comment", "--log-prefix"}:
+            # Only skip text arguments with a recognized owning match or target.
+            if option == "--comment":
+                if index < 2 or words[index - 2 : index] != ["-m", "comment"]:
+                    return False
+            elif not log_target:
+                return False
+            if not equals and next(args, None) is None:
+                return False
+            continue
+        if option in {"--jump", "--goto"} or word in {"-j", "-g"}:
+            target = value if equals else next(args, (-1, ""))[1]
+        elif word.startswith(("-j", "-g")):
+            target = word[2:].removeprefix("=")
+        else:
+            # Do not guess at abbreviated long options or compound short flags.
+            if option.startswith("--"):
+                if any(
+                    flag.startswith(option) or option.startswith(flag)
+                    for flag in ("--jump", "--goto")
+                ):
+                    return False
+            elif word.startswith("-") and len(word) > 2:
+                return False
+            continue
+        if seen_target or target == chain or not re.fullmatch(r"[^-\s]\S*", target):
+            return False
+        seen_target = True
+        log_target = target == "LOG" and (word.startswith("-j") or option == "--jump")
+    return True
+
+
+def _without_ipv4_reject_prefix(table: Filter) -> Filter | None:
+    """Build an audit-only view omitting one isolated, reject-only INPUT jump."""
+    input_rules = table.chains.get("INPUT", [])
+    jump = re.fullmatch(r"-j (\S+)", input_rules[0]) if input_rules else None
+    if jump is None:
+        return None
+    chain = jump[1]
+    if (
+        chain not in table.custom_chains
+        or not all(_PLAIN_CHAIN_NAME.fullmatch(name) for name in table.chains)
+        or chain.lower().startswith(("ufw-", "ufw6-"))
+        or chain in {"ACCEPT", "DROP", "QUEUE", "RETURN"}
+    ):
+        return None
+    entries = table.chains[chain]
+    if not entries or not all(_ipv4_source_reject(entry) for entry in entries):
+        return None
+    if not all(
+        _proves_no_jump_to(entry, chain)
+        for name, rules in table.chains.items()
+        for entry in (rules[1:] if name == "INPUT" else rules)
+    ):
+        return None
+    return replace(table, chains={**table.chains, "INPUT": input_rules[1:]})
+
+
 def audit_runtime_rule(
     runner: Runner, family: Family, rule: str
-) -> Literal["allowed", "missing", "denied"] | None:
+) -> Literal["allowed", "allowed-with-restrictions", "missing", "denied"] | None:
     table = _runtime_filter(runner, family)
-    user = None if table is None else _active_user_chain(table, family)
+    if table is None:
+        return None
+    user = _active_user_chain(table, family)
     if user is None:
+        if family == 4 and (baseline := _without_ipv4_reject_prefix(table)) is not None:
+            user = _active_user_chain(baseline, family)
+            if user is not None and user_coverage(user, [rule]) == {rule}:
+                return "allowed-with-restrictions"
+        # An exception can prove the underlying allow, never missing/denied drift.
         return None
     coverage = user_coverage(user, [rule])
     if coverage is not None:

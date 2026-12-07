@@ -1015,7 +1015,7 @@ def _check_firewall(runner: Runner) -> tuple[bool | None, str]:
         return False, ", ".join(problems)
     if ssh_allowed is None or not incoming:
         return None, ", ".join(problems)
-    return True, "active, deny incoming, ssh allowed"
+    return True, f"active, deny incoming, {state['ssh_detail'] or 'ssh allowed'}"
 
 
 def _check_fail2ban(runner: Runner) -> tuple[bool, str]:

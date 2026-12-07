@@ -786,6 +786,7 @@ def inspect(runner: Runner) -> dict[str, object]:
     ipv6_verified = False
     deviations: list[str] = []
     unknown: list[str] = []
+    allowed_detail = ""
     if status is not None and status.active:
         if ipv6 == "unknown":
             unknown.append("local IPv6 capability unverified")
@@ -810,6 +811,11 @@ def inspect(runner: Runner) -> dict[str, object]:
                     deviations.append(f"IPv{family} UFW user chain denies {SSH_RULE}")
                 elif not _rule_present(status, SSH_RULE, family):
                     unknown.append(f"IPv{family} UFW status does not confirm {SSH_RULE} allow")
+                elif evidence == "allowed-with-restrictions":
+                    allowed_detail = (
+                        f"UFW baseline allows {SSH_RULE}; "
+                        "additional IPv4 source restrictions present"
+                    )
     checks_complete = status is not None and status.active and not unknown
     return {
         "available": status is not None,
@@ -825,7 +831,7 @@ def inspect(runner: Runner) -> dict[str, object]:
             else None
         ),
         "ssh_allowed": False if deviations else True if checks_complete else None,
-        "ssh_detail": ", ".join([*deviations, *unknown]),
+        "ssh_detail": ", ".join([*deviations, *unknown]) or allowed_detail,
     }
 
 

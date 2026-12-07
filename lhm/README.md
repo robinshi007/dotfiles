@@ -346,6 +346,10 @@ and reapply the intended settings; `rollback` refuses those files. Rollback
 requires root, prints the plan, and prompts once on a TTY unless the bypass
 is set. A refused confirmation exits **3** with nothing changed.
 
+`query` and `check` do not intentionally change persistent system settings.
+APT policy verification can create temporary files in an isolated APT view,
+and probe commands may leave normal system or audit log entries.
+
 `query` reports observations, not a pass/fail audit. Unavailable probes may
 need root, and exit **0** means the report was produced, not that hardening
 is complete. For `check`, `needs-change` means non-compliant; ordinary drift
@@ -356,6 +360,15 @@ be verified and also exits **1**.
 The read-only UFW check reports `OK` when UFW is active, defaults to deny
 incoming, and shows an unrestricted inbound allow for `22345/tcp` in both
 UFW status and the live rules for IPv4 (and IPv6 when locally enabled).
+For IPv4 only, `check` can also verify that UFW baseline behind one
+unconditional `INPUT` jump before the standard UFW hooks. The jump must
+target a declared, non-UFW chain used nowhere else, containing only exact
+TCP or UDP single-port `REJECT` rules for individual IPv4 sources (`/32`)
+with `icmp-port-unreachable`. A verified baseline is reported with the
+additional IPv4 source restrictions; this is not proof of SSH reachability
+from every source. A missing, denied, or ambiguous live allow behind such a
+jump is `UNKNOWN`, not confirmed drift. Apply uses the original strict
+ordering checks and does not accept this exception.
 Inactive UFW, a known non-deny incoming default, a verified missing allow,
 or a confirmed deny is `needs-change`, even if other evidence is inconclusive.
 Without confirmed drift, unavailable or inconclusive evidence is `UNKNOWN`.

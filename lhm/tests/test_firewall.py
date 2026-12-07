@@ -108,6 +108,7 @@ class UfwSequenceExec:
             port, proto = rule.to.removesuffix(" (v6)").split("/")
             self.saved[family].append(f"-p {proto} -m {proto} --dport {port} -j ACCEPT")
         self.live_override: dict[str, list[str]] = {}
+        self.live_prefix: dict[str, list[str]] = {}
         self.detach: set[str] = set()
         self.skip_stage = False
         self.user_files: dict[str, str] = {}
@@ -169,6 +170,7 @@ class UfwSequenceExec:
                     for hook in hooks
                 ),
                 f"-N {prefix}-user-input",
+                *self.live_prefix.get(family, []),
                 *(
                     f"-A {direction.upper()} -j {prefix}-{hook}-{direction}"
                     for direction in ("input", "output")
@@ -492,6 +494,264 @@ def test_verify_fails_when_only_a_forward_rule_exists(
 
 V6_SSH = "22345/tcp (v6)             ALLOW IN    Anywhere (v6)\n"
 UFW_DUAL_STACK = UFW_ENABLED_CLEAN + V6_SSH
+IPV4_REJECT_PREFIX = [
+    "-N YJ",
+    "-A YJ -s 192.0.2.1/32 -p tcp -m tcp --dport 22345 -j REJECT "
+    "--reject-with icmp-port-unreachable",
+    "-A YJ -s 198.51.100.2/32 -p udp -m udp --dport 443 -j REJECT "
+    "--reject-with icmp-port-unreachable",
+    "-A INPUT -j YJ",
+]
+
+
+def test_check_firewall_reports_ufw_baseline_with_extra_ipv4_restrictions(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setattr(network, "read_ipv6_capability", lambda: "enabled")
+    monkeypatch.setattr(cli, "MODULES", (firewall.FirewallModule(),))
+    exec_fn = UfwSequenceExec(final=UFW_DUAL_STACK, initial=UFW_DUAL_STACK, ipv6="yes")
+    exec_fn.live_prefix[""] = IPV4_REJECT_PREFIX
+    monkeypatch.setattr(cli, "Runner", lambda **kwargs: Runner(exec_fn=exec_fn, **kwargs))
+
+    code = cli.main(["check", "--json"])
+    (row,) = json.loads(capsys.readouterr().out)
+
+    assert (code, row["state"]) == (cli.EXIT_OK, "OK"), row
+    assert "UFW baseline allows 22345/tcp" in row["detail"]
+    assert "additional IPv4 source restrictions" in row["detail"]
+    assert exec_fn.calls == [
+        ["ufw", "status", "verbose"],
+        ["cat", "/etc/default/ufw"],
+        ["cat", "/etc/ufw/ufw.conf"],
+        ["iptables", "-w", "2", "-S"],
+        ["ip6tables", "-w", "2", "-S"],
+    ]
+
+
+@pytest.mark.parametrize(
+    ("original", "replacement"),
+    [
+        ("-j REJECT --reject-with icmp-port-unreachable", "-j ACCEPT"),
+        (IPV4_REJECT_PREFIX[1], "-N other\n-A YJ -j other"),
+        ("-A INPUT -j YJ", "-A INPUT -i eth0 -j YJ"),
+        ("-A INPUT -j YJ", "-A INPUT -j YJ\n-A INPUT -j YJ"),
+        ("-A INPUT -j YJ", "-A INPUT -j YJ\n-A ufw-after-input -g YJ"),
+        (
+            "-A INPUT -j YJ\n-A INPUT -j ufw-before-logging-input",
+            "-A INPUT -j ufw-before-logging-input\n-A INPUT -j YJ",
+        ),
+        ("YJ", "ufw-custom"),
+        ("YJ", '"YJ"'),
+        ("YJ", r"\YJ"),
+        ("YJ", "YJé"),
+        ("YJ", "=YJ"),
+        ("-N YJ", '-N YJ\n-N "YJ"\n-A "YJ" -j ACCEPT'),
+        ("-N YJ", "-N YJ trailing"),
+        ("\n".join(IPV4_REJECT_PREFIX[1:3]), ""),
+        ("192.0.2.1/32", "192.0.2.1/24"),
+        ("192.0.2.1/32", "192.0.2.999/32"),
+        ("-m tcp --dport 22345", "-m udp --dport 22345"),
+        ("--dport 22345", "--dport 0"),
+        ("--dport 22345", "--dport 65536"),
+        ("-P OUTPUT ACCEPT", "-P OUTPUT DROP"),
+    ],
+    ids=[
+        "mixed-accept",
+        "nested-chain",
+        "conditional",
+        "duplicate",
+        "shared-goto",
+        "late-jump",
+        "ufw-alias",
+        "quoted-chain",
+        "escaped-chain",
+        "non-ascii-chain",
+        "equals-prefixed-chain",
+        "quoted-chain-alias",
+        "malformed-declaration",
+        "empty-chain",
+        "wide-source",
+        "malformed-source",
+        "mismatched-protocol",
+        "zero-port",
+        "high-port",
+        "unverified-output",
+    ],
+)
+def test_check_firewall_rejects_unproven_ipv4_prefix(
+    original: str,
+    replacement: str,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setattr(cli, "MODULES", (firewall.FirewallModule(),))
+    exec_fn = UfwSequenceExec(initial=UFW_ENABLED_CLEAN)
+    exec_fn.live_prefix[""] = IPV4_REJECT_PREFIX
+
+    def exec_probe(cmd: list[str], timeout: float | None) -> subprocess.CompletedProcess[str]:
+        result = exec_fn(cmd, timeout)
+        if cmd == ["iptables", "-w", "2", "-S"]:
+            assert original in result.stdout
+            count = -1 if original == "YJ" else 1
+            result.stdout = result.stdout.replace(original, replacement, count)
+        return result
+
+    monkeypatch.setattr(cli, "Runner", lambda **kwargs: Runner(exec_fn=exec_probe, **kwargs))
+    code = cli.main(["check", "--json"])
+    (row,) = json.loads(capsys.readouterr().out)
+
+    assert (code, row["state"]) == (cli.EXIT_FAIL, "UNKNOWN"), row
+    assert "IPv4 runtime rules or policy unverified" in row["detail"]
+
+
+@pytest.mark.parametrize("with_prefix", [False, True])
+@pytest.mark.parametrize(
+    "declaration",
+    [
+        "-N ufw-user-input trailing",
+        "-P custom DROP\n-N ufw-user-input",
+        "-N FORWARD\n-N ufw-user-input",
+    ],
+)
+def test_check_firewall_rejects_malformed_baseline_chain_declaration(
+    with_prefix: bool,
+    declaration: str,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setattr(cli, "MODULES", (firewall.FirewallModule(),))
+    exec_fn = UfwSequenceExec(initial=UFW_ENABLED_CLEAN)
+    if with_prefix:
+        exec_fn.live_prefix[""] = IPV4_REJECT_PREFIX
+
+    def exec_probe(cmd: list[str], timeout: float | None) -> subprocess.CompletedProcess[str]:
+        result = exec_fn(cmd, timeout)
+        if cmd == ["iptables", "-w", "2", "-S"]:
+            result.stdout = result.stdout.replace("-N ufw-user-input\n", f"{declaration}\n")
+        return result
+
+    monkeypatch.setattr(cli, "Runner", lambda **kwargs: Runner(exec_fn=exec_probe, **kwargs))
+    code = cli.main(["check", "--json"])
+    (row,) = json.loads(capsys.readouterr().out)
+
+    assert (code, row["state"]) == (cli.EXIT_FAIL, "UNKNOWN"), row
+    assert "IPv4 runtime rules or policy unverified" in row["detail"]
+
+
+@pytest.mark.parametrize(
+    ("rule", "verified"),
+    [
+        ("-jYJ", False),
+        ("-gYJ", False),
+        ("-j=YJ", False),
+        ("--goto=YJ", False),
+        ('-m comment --comment "unrelated text" --jump "YJ"', False),
+        ('-m string --algo bm --string "--comment" -jYJ', False),
+        (r"-m comment --comment text\  -jYJ", False),
+        ("-fjYJ", False),
+        ("--jum YJ", False),
+        ("-g", False),
+        ('-m comment --comment "unterminated', False),
+        ('-m comment --comment "old -j YJ rule" -j ACCEPT', True),
+        ('-m comment --comment "-jYJ" -j ACCEPT', True),
+        ("-m comment --comment=-gYJ -j ACCEPT", True),
+        ('-j LOG --log-prefix "-jYJ"', True),
+        ("-j LOG --log-prefix -jYJ", True),
+        ('--jump=LOG --log-level 4 --log-prefix="-gYJ"', True),
+        ('-j LOG --log-prefix "-jYJ" -gYJ', False),
+        ("-j LOG --log-prefix", False),
+        ('--log-prefix "-jYJ" -j ACCEPT', False),
+    ],
+)
+def test_check_firewall_distinguishes_jump_targets_from_text_arguments(
+    rule: str, verified: bool, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setattr(cli, "MODULES", (firewall.FirewallModule(),))
+    exec_fn = UfwSequenceExec(initial=UFW_ENABLED_CLEAN)
+    exec_fn.live_prefix[""] = [*IPV4_REJECT_PREFIX, f"-A ufw-after-input {rule}"]
+    monkeypatch.setattr(cli, "Runner", lambda **kwargs: Runner(exec_fn=exec_fn, **kwargs))
+
+    code = cli.main(["check", "--json"])
+    (row,) = json.loads(capsys.readouterr().out)
+
+    if verified:
+        assert (code, row["state"]) == (cli.EXIT_OK, "OK"), row
+        assert "additional IPv4 source restrictions" in row["detail"]
+    else:
+        assert (code, row["state"]) == (cli.EXIT_FAIL, "UNKNOWN"), row
+        assert "IPv4 runtime rules or policy unverified" in row["detail"]
+
+
+@pytest.mark.parametrize(
+    ("scenario", "detail"),
+    [
+        ("missing-allow", "IPv4 runtime rules or policy unverified"),
+        ("confirmed-deny", "IPv4 runtime rules or policy unverified"),
+        ("ambiguous", "IPv4 runtime rules or policy unverified"),
+        ("status-no-allow", "IPv4 UFW status does not confirm 22345/tcp allow"),
+        ("status-unavailable", "ufw status unavailable"),
+        ("ipv6-prefix", "IPv6 runtime rules or policy unverified"),
+        ("ipv6-unavailable", "IPv6 runtime rules or policy unverified"),
+    ],
+)
+def test_check_firewall_ipv4_prefix_only_promotes_confirmed_baseline_allow(
+    scenario: str,
+    detail: str,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setattr(network, "read_ipv6_capability", lambda: "enabled")
+    monkeypatch.setattr(cli, "MODULES", (firewall.FirewallModule(),))
+    status = UFW_DUAL_STACK
+    if scenario == "confirmed-deny":
+        status = status.replace("ALLOW IN    Anywhere\n", "DENY IN     Anywhere\n", 1)
+    elif scenario == "status-no-allow":
+        status = status.replace("22345/tcp                  ALLOW IN    Anywhere\n", "")
+    exec_fn = UfwSequenceExec(
+        initial=status, ipv6="yes", initial_rc=1 if scenario == "status-unavailable" else 0
+    )
+    allow = "-p tcp -m tcp --dport 22345 -j ACCEPT"
+    exec_fn.live_override[""] = {
+        "missing-allow": [],
+        "confirmed-deny": ["-p tcp -m tcp --dport 22345 -j DROP"],
+        "ambiguous": ["-s 203.0.113.1/32 -p tcp -m tcp --dport 22345 -j DROP", allow],
+    }.get(scenario, [allow])
+    exec_fn.live_prefix["6" if scenario == "ipv6-prefix" else ""] = IPV4_REJECT_PREFIX
+
+    def exec_probe(cmd: list[str], timeout: float | None) -> subprocess.CompletedProcess[str]:
+        if scenario == "ipv6-unavailable" and cmd == ["ip6tables", "-w", "2", "-S"]:
+            return subprocess.CompletedProcess(cmd, 4, "", "IPv6 rules unavailable\n")
+        return exec_fn(cmd, timeout)
+
+    monkeypatch.setattr(cli, "Runner", lambda **kwargs: Runner(exec_fn=exec_probe, **kwargs))
+    code = cli.main(["check", "--json"])
+    (row,) = json.loads(capsys.readouterr().out)
+
+    assert (code, row["state"]) == (cli.EXIT_FAIL, "UNKNOWN"), row
+    assert detail in row["detail"]
+
+
+def test_firewall_apply_remains_strict_with_ipv4_reject_prefix(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    exec_fn = UfwSequenceExec(initial=UFW_ENABLED_CLEAN)
+    exec_fn.live_prefix[""] = IPV4_REJECT_PREFIX
+    monkeypatch.setattr(firewall, "confirm_once", lambda plan: pytest.fail("apply must refuse"))
+    runner = Runner(exec_fn=exec_fn)
+
+    assert firewall_ufw.runtime_coverage(runner, 4, ["22345/tcp"], active=True) is None
+    results = firewall.apply_firewall(runner)
+
+    assert results[0].status is Status.FAIL
+    assert "IPv4 saved and runtime SSH/rule ordering is unsafe or unknown" in results[0].detail
+    assert all(
+        cmd[:2] == ["ufw", "status"]
+        or cmd == ["iptables", "-w", "2", "-S"]
+        or cmd[0] == "cat"
+        or cmd in (["ss", "-tlnp"], ["sshd", "-T"])
+        or cmd[:2] == ["systemctl", "is-active"]
+        for cmd in exec_fn.calls
+    ), exec_fn.calls
 
 
 @pytest.mark.parametrize(
