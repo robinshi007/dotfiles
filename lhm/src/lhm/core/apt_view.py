@@ -346,6 +346,7 @@ def isolated_view(
                 }
             )
         config = "".join(f'{key} "{value}";\n' for key, value in settings.items())
+        config += 'Acquire::http::Timeout "60";\nAcquire::https::Timeout "60";\n'
         config += 'APT::Architectures { "' + apt.release.arch + '"; };\n'
         if not include_base:
             config += "".join(

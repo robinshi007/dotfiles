@@ -22,38 +22,60 @@ else
   let $VIMHOME=$HOME."/.vim"
 endif
 
-" download plug.vim if not exist
-if empty(glob('~/.vim/autoload/plug.vim'))
-  silent !curl -fLo ~/.vim/autoload/plug.vim --create-dirs https://raw.githubusercontent.com/junegunn/vim-plug/master/plug.vim
-  autocmd VimEnter * PlugInstall --sync | source $MYVIMRC
+" download plug.vim if not exist (pinned commit, timeout, SHA-256 verified)
+if empty(glob($VIMHOME.'/autoload/plug.vim'))
+  let s:plug_dest = $VIMHOME.'/autoload/plug.vim'
+  let s:plug_tmp = s:plug_dest.'.tmp'
+  let s:plug_url = 'https://raw.githubusercontent.com/junegunn/vim-plug/4c4e56b5f7384369927a075804b6a17de7644edd/plug.vim'
+  let s:plug_sha256 = 'f2e856512c982063d0f4353744a29208e98fc622a474209e3a022969c974654a'
+  silent execute '!curl -fsSL --connect-timeout 5 --max-time 15 -o ' . shellescape(s:plug_tmp) . ' --create-dirs ' . shellescape(s:plug_url)
+  if v:shell_error == 0 && filereadable(s:plug_tmp)
+    let s:actual_sha = ''
+    if executable('sha256sum')
+      let s:actual_sha = split(system('sha256sum ' . shellescape(s:plug_tmp)))[0]
+    elseif executable('shasum')
+      let s:actual_sha = split(system('shasum -a 256 ' . shellescape(s:plug_tmp)))[0]
+    elseif executable('python3')
+      let s:actual_sha = trim(system('python3 -c "import hashlib,pathlib,sys;print(hashlib.sha256(pathlib.Path(sys.argv[1]).read_bytes()).hexdigest())" ' . shellescape(s:plug_tmp)))
+    endif
+    if tolower(s:actual_sha) ==# s:plug_sha256
+      call rename(s:plug_tmp, s:plug_dest)
+    else
+      call delete(s:plug_tmp)
+    endif
+  else
+    call delete(s:plug_tmp)
+  endif
+  if !empty(glob(s:plug_dest))
+    autocmd VimEnter * PlugInstall --sync | source $MYVIMRC
+  endif
 endif
 
+if !empty(globpath(&runtimepath, 'autoload/plug.vim', 1))
+  call plug#begin($VIMHOME.'/plugged')
+  Plug 'tpope/vim-repeat'
+  Plug 'tpope/vim-surround'
+  Plug 'scrooloose/nerdtree'
+  Plug 'scrooloose/nerdcommenter'
+  Plug 'Raimondi/delimitMate'
+  Plug 'yggdroot/indentLine'
+  Plug 'ervandew/supertab'
+  Plug 'kien/ctrlp.vim'
+  Plug 'altercation/vim-colors-solarized'
+  Plug 'easymotion/vim-easymotion'
+  Plug 'editorconfig/editorconfig-vim'
 
+  " files
+  Plug 'hail2u/vim-css3-syntax'
+  Plug 'cakebaker/scss-syntax.vim'
+  Plug 'elzr/vim-json'
+  Plug 'pangloss/vim-javascript'
+  Plug 'mxw/vim-jsx'
+  Plug 'leafgarland/typescript-vim'
+  "Plug 'posva/vim-vue'
 
-call plug#begin($VIMHOME.'/plugged')
-Plug 'tpope/vim-repeat'
-Plug 'tpope/vim-surround'
-Plug 'scrooloose/nerdtree'
-Plug 'scrooloose/nerdcommenter'
-Plug 'Raimondi/delimitMate'
-Plug 'yggdroot/indentLine'
-Plug 'ervandew/supertab'
-Plug 'kien/ctrlp.vim'
-Plug 'altercation/vim-colors-solarized'
-Plug 'easymotion/vim-easymotion'
-Plug 'editorconfig/editorconfig-vim'
-
-" files
-Plug 'hail2u/vim-css3-syntax'
-Plug 'cakebaker/scss-syntax.vim'
-Plug 'elzr/vim-json'
-Plug 'pangloss/vim-javascript'
-Plug 'mxw/vim-jsx'
-Plug 'leafgarland/typescript-vim'
-"Plug 'posva/vim-vue'
-
-
-call plug#end()
+  call plug#end()
+endif
 syntax enable
 filetype indent on
 

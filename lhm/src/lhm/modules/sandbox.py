@@ -14,19 +14,12 @@ UNIT_DIR = Path("/etc/systemd/system")
 UNIT_SUFFIX = ".service"
 
 # Fixed whitelist (DESIGN.md module row 5). Anything else is refused.
+# NOTE: ssh.service is intentionally excluded — systemd unit sandboxing
+# (NoNewPrivileges / ProtectSystem=strict / ProtectHome=read-only) is inherited
+# by interactive SSH login shells and permanently breaks sudo and writes to
+# /home and /etc, causing remote administrative lockout. OpenSSH provides its
+# own privilege-separation sandbox.
 WHITELIST: dict[str, tuple[tuple[str, str], ...]] = {
-    "ssh": (
-        ("NoNewPrivileges", "yes"),
-        ("ProtectSystem", "strict"),
-        # read-only (not yes): sshd must read /home/<user>/.ssh/authorized_keys.
-        ("ProtectHome", "read-only"),
-        ("PrivateTmp", "yes"),
-        ("ProtectKernelTunables", "yes"),
-        ("ProtectKernelModules", "yes"),
-        ("ProtectControlGroups", "yes"),
-        ("RestrictSUIDSGID", "yes"),
-        ("ReadWritePaths", "/etc/ssh"),
-    ),
     # nginx uses ProtectSystem=full instead of strict: its master process reads
     # /etc/nginx and legitimately writes to /var/log/nginx and /var/lib/nginx,
     # which would require an ever-growing ReadWritePaths list under strict.
@@ -171,10 +164,14 @@ def apply_sandbox(runner: Runner, *, services: Sequence[str] = ()) -> list[StepR
             results.append(StepResult(f"restart {unit_name(service)}", Status.PLANNED))
         return results
 
-    if not missing and not pending:
+    if not pending:
         results = [
-            StepResult(f"write {dropin_path(s)}", Status.SKIPPED, "already current") for s in usable
+            StepResult(f"skip {unit_name(s)}", Status.SKIPPED, "unit not installed")
+            for s in missing
         ]
+        results.extend(
+            StepResult(f"write {dropin_path(s)}", Status.SKIPPED, "already current") for s in usable
+        )
         results.append(StepResult("daemon-reload", Status.SKIPPED, "no drop-in changed"))
         return [*results, *_verify_all(runner, usable)]
 
@@ -272,12 +269,13 @@ def _verify_all(runner: Runner, services: Sequence[str]) -> list[StepResult]:
     return steps
 
 
-def inspect() -> dict[str, object]:
+def inspect(runner: Runner | None = None) -> dict[str, object]:
     """Read-only state used by ``check`` (whitelist and drop-in currency)."""
     return {
         service: {
             "unit": unit_name(service),
             "dropin": str(dropin_path(service)),
+            "installed": _installed(runner, service) if runner is not None else True,
             "current": _read(dropin_path(service)) == desired_dropin(service),
         }
         for service in ALLOWED

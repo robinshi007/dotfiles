@@ -15,7 +15,17 @@ from typing import Literal
 from unicodedata import category
 
 from lhm.core import colors
-from lhm.core.backup import _apply_access_acl, _fsync_dir, backup_file
+from lhm.core.backup import (
+    _apply_access_acl,
+    _fsync_dir,
+    backup_file,
+)
+from lhm.core.backup import (
+    checked_path as checked_path,
+)
+from lhm.core.backup import (
+    fsync_dir as fsync_dir,
+)
 from lhm.core.mutations import mutations_allowed
 
 _PACKAGE_DIR = Path(__file__).resolve().parents[1]
@@ -31,12 +41,7 @@ AppendOutcome = Literal["skipped", "appended", "planned"]
 
 
 def _checked_path(path: str | Path) -> Path:
-    p = Path(path)
-    if not p.is_absolute():
-        raise ValueError(f"refusing relative path: {p}")
-    if ".." in p.parts:
-        raise ValueError(f"refusing path with '..': {p}")
-    return p
+    return checked_path(path, allow_root=True)
 
 
 def _reject_symlink(path: Path) -> None:
@@ -181,7 +186,7 @@ def _atomic_write(
 def _read_text(path: Path) -> str | None:
     try:
         return path.read_text(encoding="utf-8")
-    except OSError:
+    except (OSError, UnicodeDecodeError):
         return None
 
 
@@ -215,8 +220,15 @@ def write_dropin(
     _reject_symlink(p)
     old = _read_text(p) if p.is_file() else None
     if old == content:
-        return "skipped"
-    if require_backup or p.exists():
+        try:
+            info = p.lstat()
+        except OSError:
+            info = None
+        mode_ok = mode is None or (info is not None and stat.S_IMODE(info.st_mode) == mode)
+        owner_ok = owner is None or (info is not None and (info.st_uid, info.st_gid) == owner)
+        if mode_ok and owner_ok:
+            return "skipped"
+    if require_backup or (p.exists() and (old != content or before_replace is not None)):
         cap = mode if backup_mode is None else backup_mode
         if before_replace is None:
             backup = backup_file(p, mode=cap)
@@ -350,6 +362,14 @@ def restrict(path: str | Path, mode: int) -> None:
     if not mutations_allowed():
         return
     p = _checked_path(path)
-    os.chmod(p, mode)
-    if hasattr(os, "geteuid") and os.geteuid() == 0:
-        os.chown(p, 0, 0)
+    flags = os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK
+    fd = os.open(p, flags)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise OSError(errno.EINVAL, "refusing to restrict non-regular file", p)
+        os.fchmod(fd, mode)
+        if hasattr(os, "geteuid") and os.geteuid() == 0:
+            os.fchown(fd, 0, 0)
+    finally:
+        os.close(fd)

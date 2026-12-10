@@ -160,3 +160,39 @@ def test_verbose_script_backup_hides_the_old_webhook(
     assert "(content hidden" in out
     assert "oldtok" not in out
     assert "newtok" not in out
+
+
+def test_rendered_alert_script_python_compiles_and_sends_payload(
+    fake_exec: Any, paths: dict[str, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import json
+    import re
+    import urllib.request
+    from contextlib import nullcontext
+
+    monkeypatch.setattr(alert, "confirm_once", lambda plan: True)
+    alert.apply_alert(Runner(exec_fn=fake_exec), webhook="https://hooks.example/services/ok")
+    text = paths["script"].read_text(encoding="utf-8")
+    match = re.search(r"<<'PY'[^\n]*\n(.*?)\nPY\n", text, re.DOTALL)
+    assert match is not None, "embedded python heredoc missing from rendered alert script"
+    code = compile(match.group(1), "<lhm-alert>", "exec")
+
+    captured: list[urllib.request.Request] = []
+
+    def fake_urlopen(req: urllib.request.Request, timeout: float = 0) -> Any:
+        captured.append(req)
+        assert timeout == 10
+        return nullcontext()
+
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+    monkeypatch.setenv("LHM_WEBHOOK_URL", "https://hooks.example/services/ok")
+    monkeypatch.setenv("LHM_ALERT_HOST", "srv-01")
+    monkeypatch.setenv("LHM_ALERT_PORT", "22345")
+    monkeypatch.setenv("LHM_ALERT_BANS", "2")
+    monkeypatch.setenv("LHM_ALERT_ERRS", "disk warning")
+    exec(code, {})
+    assert len(captured) == 1
+    body = json.loads(captured[0].data.decode("utf-8"))
+    assert "lhm alert srv-01" in body["text"]
+    assert "ssh port: 22345, banned: 2" in body["text"]
+    assert "disk warning" in body["text"]

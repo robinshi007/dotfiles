@@ -32,7 +32,7 @@
 
 # Systemd / units
 -w /etc/systemd/system/ -p wa -k systemd
--w /etc/systemd/system/.d/ -p wa -k systemd
+-w /etc/systemd/system.conf.d/ -p wa -k systemd
 
 # Audit config itself
 -w /etc/audit/ -p wa -k auditconfig
@@ -46,6 +46,7 @@
 -a always,exit -F arch=b64 -S finit_module -F auid>=1000 -F auid!=unset -k modules
 -a always,exit -F arch=b64 -S delete_module -F auid>=1000 -F auid!=unset -k modules
 -a always,exit -F arch=b64 -S execve -F euid=0 -F auid>=1000 -F auid!=unset -k root-cmd
+-a always,exit -F arch=b32 -S execve -F euid=0 -F auid>=1000 -F auid!=unset -k root-cmd
 
 # Immutable: must be last
 -e 2

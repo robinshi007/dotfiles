@@ -23,7 +23,7 @@ from lhm.core import singbox_service as service
 from lhm.core import singbox_versions as versions
 from lhm.core.confirm import bypass_requested, confirm_once, is_root
 from lhm.core.distro import DistroError
-from lhm.core.files import locked_target
+from lhm.core.files import fsync_dir, locked_target
 from lhm.core.mutations import mutations_allowed
 from lhm.core.report import Status, StepResult
 from lhm.core.runner import CommandError, Runner
@@ -223,12 +223,7 @@ def _canonical_config() -> Path:
     return _FS_ROOT / service.CONFIG.relative_to("/")
 
 
-def _sync_dir(path: Path) -> None:
-    fd = os.open(path, _DIR_FLAGS)
-    try:
-        os.fsync(fd)
-    finally:
-        os.close(fd)
+_sync_dir = fsync_dir
 
 
 def _directory(path: Path, *, create: bool = False, public: bool = False) -> None:
@@ -1358,9 +1353,20 @@ class _CandidateFailed(SingboxError):
         self.runtime = runtime
 
 
+_DEFINITIVE_STARTUP_ERRORS = (
+    "sing-box emitted an error during startup",
+    "sing-box did not stay active during startup",
+    "sing-box startup readiness deadline expired",
+    "configured sing-box listener disappeared during startup verification",
+    "invocation-scoped sing-box completion log disappeared",
+)
+
+
 def _startup_rejected(exc: service.ServiceError) -> bool:
-    # The readiness probe emits this only for an invocation-scoped journal error.
-    return exc.args == ("sing-box emitted an error during startup",)
+    # Auto-rollback on definitive candidate startup failures while keeping
+    # uncertain readiness probe failures fail-closed for operator inspection.
+    message = str(exc)
+    return any(message.startswith(prefix) for prefix in _DEFINITIVE_STARTUP_ERRORS)
 
 
 def _restart_candidate(

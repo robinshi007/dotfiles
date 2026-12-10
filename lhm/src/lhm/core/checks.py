@@ -346,7 +346,7 @@ def parse_sshd_config(text: str) -> dict[str, str]:
         keyword, _, value = stripped.partition(" ")
         option = keyword.lower()
         value = value.strip()
-        if option == "allowusers" and option in config:
+        if option in {"allowusers", "port"} and option in config:
             value = f"{config[option]} {value}"
         config[option] = value
     return config

@@ -134,14 +134,23 @@ def apply_sysctl(runner: Runner) -> list[StepResult]:
         else:
             results.append(StepResult(f"write {SYSCTL_DROPIN}", Status.SKIPPED, "already current"))
         load = runner.run(["sysctl", "--system"], timeout=LOAD_TIMEOUT, check=False)
-        detail = ""
-        if not load.ok:
-            detail = (
-                f"rc={load.returncode}; unknown-key warning tolerated"
-                if _tolerated(load.stderr)
-                else f"rc={load.returncode}"
+        if load.ok:
+            results.append(StepResult("sysctl --system", Status.CHANGED))
+        elif _tolerated(load.stderr):
+            results.append(
+                StepResult(
+                    "sysctl --system",
+                    Status.CHANGED,
+                    f"rc={load.returncode}; unknown-key warning tolerated",
+                )
             )
-        results.append(StepResult("sysctl --system", Status.CHANGED, detail))
+        else:
+            detail = f"rc={load.returncode}"
+            if load.stderr.strip():
+                detail += f": {load.stderr.strip()}"
+            results.append(StepResult("sysctl --system", Status.FAIL, detail))
+            print(f"lhm: rollback hint: lhm rollback {SYSCTL_DROPIN}", flush=True)
+            return results
     except (CommandError, OSError) as exc:
         results.append(StepResult("sysctl", Status.FAIL, str(exc)))
         print(f"lhm: rollback hint: lhm rollback {SYSCTL_DROPIN}", flush=True)

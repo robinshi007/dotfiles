@@ -22,14 +22,7 @@ The shared Git config uses `Example User <user@example.invalid>`. In each reposi
 
 `dotfiles/gitignore` maps to `~/.gitignore`, which Git does not use by default. If you do not already have a global ignore file configured and want to use this one, run `git config --global core.excludesFile "$HOME/.gitignore"`.
 
-Vim starts without downloading anything. To opt in to plugins, install vim-plug manually:
-
-```sh
-curl -fLo "$HOME/.vim/autoload/plug.vim" --create-dirs \
-  https://raw.githubusercontent.com/junegunn/vim-plug/master/plug.vim
-```
-
-Then open Vim, run `:PlugInstall`, and restart Vim.
+When `vim-plug` is missing, Vim automatically downloads `plug.vim` from a pinned commit with curl timeouts (`--connect-timeout 5 --max-time 15`), verifies its SHA-256 checksum, and then runs `:PlugInstall --sync` to install configured plugins. If the host is offline, times out, or fails checksum verification, Vim deletes the temp file, skips plugin loading, and starts cleanly with the base settings.
 
 ## Bash terminal and locale
 
@@ -49,3 +42,5 @@ Requires Linux, Bash 5.2+, GNU findutils, GNU diffutils (`cmp`), and ACL-enabled
 Run `./test_dot_sync.sh` from the repository root. It uses an isolated temporary home and does not touch your Git state.
 
 Run `./test_term_info.sh` from the repository root to check Bash defaults and `term_info` in an isolated temporary home.
+
+Run `./test_precheck.sh` from the repository root to check `precheck.sh` option handling and `~/.bash_local` Python `PATH` updates in an isolated temporary home.

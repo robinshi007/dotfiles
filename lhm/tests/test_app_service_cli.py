@@ -212,4 +212,4 @@ def test_app_service_is_not_implicit_in_all_or_sandbox(monkeypatch: pytest.Monke
     assert cli.main(["query", "all", "--dry-run", "--json"]) == cli.EXIT_OK
     assert "app-service" not in query_all.call_args.args[1]
     assert "app-service" not in cli.APPLY_ALL_ORDER
-    assert set(cli.sandbox_module.WHITELIST) == {"ssh", "nginx", "fail2ban"}
+    assert set(cli.sandbox_module.WHITELIST) == {"nginx", "fail2ban"}

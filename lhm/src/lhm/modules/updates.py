@@ -374,19 +374,23 @@ def _run_windowed(runner: Runner, policy: MaintenancePolicy) -> None:
         verify_maintenance_timer(runner, policy.calendar)
         apt = AptSecurity(runner)
         uris = _automatic_sources(apt)
-        if not _installed(runner, NEEDRESTART):
-            with isolated_view(
-                apt, uris, include_base=True, missing_only=True, window=window
-            ) as view:
-                view.refresh()
-                _reject_admin_exclusions(runner)
-                view.install([NEEDRESTART])
-            if not _installed(runner, NEEDRESTART):
-                raise DistroError("needrestart installation could not be verified")
         if not open_now():
             _record_outcome("window-closed")
             return
         _security_upgrade(apt, uris, window=window)
+        if not _installed(runner, NEEDRESTART) and open_now():
+            try:
+                with isolated_view(
+                    apt, uris, include_base=True, missing_only=True, window=window
+                ) as view:
+                    view.refresh()
+                    _reject_admin_exclusions(runner)
+                    view.install([NEEDRESTART], recommends=False)
+            except (WindowClosed, *ERRORS):
+                # Never block or fail completed security upgrades if optional
+                # needrestart bootstrap misses the window or fails;
+                # collect_restart_report degrades to scan_status="unavailable".
+                pass
         report = collect_restart_report(runner)
     except WindowClosed:
         _record_outcome("window-closed")
@@ -567,6 +571,7 @@ class UpdatesModule:
     ) -> list[StepResult]:
         results: list[StepResult] = []
         try:
+            preflight_timer(runner)
             _reject_admin_exclusions(runner)
             apt = AptSecurity(runner)
             uris = self._ensure_sources(apt, results)

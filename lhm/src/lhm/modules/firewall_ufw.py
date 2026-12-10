@@ -307,15 +307,35 @@ _USER_RULE = re.compile(
     rf"((?:-(?:i|s|d) \S+ )*)-p (tcp|udp) (?:-m (?:tcp|udp|multiport) )?"
     rf"--dports? ({_PORTS}) -j (ACCEPT|DROP|REJECT)(?: --reject-with [\w-]+)?"
 )
+_USER_LOG_RULE = re.compile(
+    rf"(?:-(?:i|s|d) \S+ )*-p (?:tcp|udp) (?:-m (?:tcp|udp|multiport) )?"
+    rf"--dports? {_PORTS} -m conntrack --ctstate NEW -j (ufw6?-user-logging-input)"
+)
 
 
-def user_coverage(entries: list[str], desired: list[str]) -> set[str] | None:
+def _user_logging_chain_safe(table: Filter, family: Family) -> str | None:
+    chain_name = "ufw-user-logging-input" if family == 4 else "ufw6-user-logging-input"
+    rules = table.chains.get(chain_name)
+    if rules is None:
+        return None
+    if all(_logging_safe(rule) or rule == "-j RETURN" for rule in rules):
+        return chain_name
+    return None
+
+
+def user_coverage(
+    entries: list[str], desired: list[str], *, safe_logging_chain: str | None = None
+) -> set[str] | None:
     """Prove full accepts in order; stop at an unknown or intersecting blocker."""
     todo = {rule: (int(port), proto) for rule in desired for port, proto in [rule.split("/")]}
     covered: set[str] = set()
     for entry in entries:
         if not todo:
             break
+        if safe_logging_chain is not None:
+            log_match = _USER_LOG_RULE.fullmatch(entry)
+            if log_match is not None and log_match.group(1) == safe_logging_chain:
+                continue
         match = _USER_RULE.fullmatch(entry)
         if match is None:
             return None
@@ -381,7 +401,13 @@ def runtime_coverage(
             return set()
         return None
     user = _active_user_chain(table, family)
-    return None if user is None else user_coverage(user, desired)
+    return (
+        None
+        if user is None
+        else user_coverage(
+            user, desired, safe_logging_chain=_user_logging_chain_safe(table, family)
+        )
+    )
 
 
 _PLAIN_CHAIN_NAME = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]*")
@@ -480,29 +506,37 @@ def audit_runtime_rule(
     table = _runtime_filter(runner, family)
     if table is None:
         return None
+    safe_log = _user_logging_chain_safe(table, family)
     user = _active_user_chain(table, family)
     if user is None:
         if family == 4 and (baseline := _without_ipv4_reject_prefix(table)) is not None:
             user = _active_user_chain(baseline, family)
-            if user is not None and user_coverage(user, [rule]) == {rule}:
+            if (
+                user is not None
+                and user_coverage(user, [rule], safe_logging_chain=safe_log) == {rule}
+            ):
                 return "allowed-with-restrictions"
         # An exception can prove the underlying allow, never missing/denied drift.
         return None
-    coverage = user_coverage(user, [rule])
+    coverage = user_coverage(user, [rule], safe_logging_chain=safe_log)
     if coverage is not None:
         return "allowed" if rule in coverage else "missing"
 
-    # A DROP proves drift only if no unknown or overlapping entry precedes it.
+    # A DROP/REJECT proves drift only if no unknown or overlapping entry precedes it.
     port, protocol = rule.split("/")
     port_number = int(port)
     for entry in user:
+        if safe_log is not None:
+            log_match = _USER_LOG_RULE.fullmatch(entry)
+            if log_match is not None and log_match.group(1) == safe_log:
+                continue
         match = _USER_RULE.fullmatch(entry)
         if match is None:
             break
         scope, proto, ports, action = match.groups()
         if proto != protocol or not ports_match(ports, port_number):
             continue
-        if not scope and ports == port and action == "DROP":
+        if not scope and action in {"DROP", "REJECT"}:
             return "denied"
         break
     return None
@@ -560,5 +594,7 @@ def saved_coverage(
                 return None
             if any(table.chains[chain] for chain in directions - {f"{prefix}-user-input"}):
                 return None
-            return user_coverage(entries, desired)
+            return user_coverage(
+                entries, desired, safe_logging_chain=_user_logging_chain_safe(table, family)
+            )
     return None

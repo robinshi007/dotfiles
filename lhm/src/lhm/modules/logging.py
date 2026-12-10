@@ -341,6 +341,8 @@ def _policy_value(key: str, value: str) -> int | str | None:
 def _merged_matches(merged: dict[str, str], expected: dict[str, str]) -> bool | None:
     verified = True
     for key, value in expected.items():
+        if key in merged and merged[key] == "" and value != "":
+            return False
         current = _policy_value(key, merged.get(key, ""))
         wanted = _policy_value(key, value)
         if current is None or wanted is None:

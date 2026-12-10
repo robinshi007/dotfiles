@@ -72,7 +72,7 @@ def parse_selection(answer: str, count: int) -> list[int]:
     return sorted(indices)
 
 
-def enabled_units(runner: Runner) -> list[str]:
+def enabled_units(runner: Runner, *, check: bool = False) -> list[str]:
     result = runner.run(
         [
             "systemctl",
@@ -83,7 +83,7 @@ def enabled_units(runner: Runner) -> list[str]:
             "--no-legend",
             "--no-pager",
         ],
-        check=False,
+        check=check,
     )
     if not result.ok:
         return []
@@ -95,11 +95,11 @@ def enabled_units(runner: Runner) -> list[str]:
     return units
 
 
-def candidates(runner: Runner) -> list[ServiceItem]:
+def candidates(runner: Runner, *, check: bool = False) -> list[ServiceItem]:
     """Enabled services/timers that are not on the protected list."""
     return [
         ServiceItem(unit=unit, package=package_of(runner, unit))
-        for unit in enabled_units(runner)
+        for unit in enabled_units(runner, check=check)
         if not is_protected(unit)
     ]
 
@@ -115,7 +115,7 @@ def package_of(runner: Runner, unit: str) -> str:
     return result.stdout.split(":", 1)[0].strip() or "-"
 
 
-def listing(runner: Runner) -> tuple[str, list[ServiceItem]]:
+def listing(runner: Runner, *, check: bool = False) -> tuple[str, list[ServiceItem]]:
     """Return a ports table plus the selectable, non-protected enabled units."""
     ports = checks.listening_ports(runner)
     rows = [
@@ -125,7 +125,7 @@ def listing(runner: Runner) -> tuple[str, list[ServiceItem]]:
     ports_text = (
         render_table(["proto", "address", "process"], rows) if rows else "(no listening ports)"
     )
-    return ports_text, candidates(runner)
+    return ports_text, candidates(runner, check=check)
 
 
 def _final_confirm(plan: Sequence[str]) -> bool:
@@ -159,7 +159,10 @@ def apply_cleanup_services(runner: Runner, *, select: str = "") -> list[StepResu
         print("  - packages stay installed (no autoremove)")
         return [StepResult("cleanup-services", Status.PLANNED, "interactive selection, dry-run")]
 
-    ports_text, items = listing(runner)
+    try:
+        ports_text, items = listing(runner, check=True)
+    except (CommandError, OSError) as exc:
+        return [StepResult("cleanup-services", Status.FAIL, str(exc))]
 
     if not items:
         print(ports_text)

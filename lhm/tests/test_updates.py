@@ -526,20 +526,12 @@ def test_admitted_upgrade_finishes_past_deadline_without_timeout_and_reports_onl
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     apt.policy_file = parse_policy(WINDOW, "UTC", ("foo.service",))
-    apt.respond("dpkg-query -W -f=${db:Status-Status} needrestart", rc=1)
+    apt.respond("dpkg-query -W -f=${db:Status-Status} needrestart", "installed")
     now = OPEN
     steps = []
 
     def execute(cmd: list[str], timeout: float | None) -> subprocess.CompletedProcess[str]:
         nonlocal now
-        if "install" in cmd:
-            assert cmd[-1] == "needrestart"
-            assert timeout is None
-            result = _simulate_admission(cmd, "missing-only.py", now)
-            assert result.returncode == 0
-            apt.respond("dpkg-query -W -f=${db:Status-Status} needrestart", "installed")
-            steps.append("bootstrap admitted")
-            return result
         if "upgrade" in cmd:
             assert timeout is None
             result = _simulate_admission(cmd, "window-admission.py", now)
@@ -561,7 +553,6 @@ def test_admitted_upgrade_finishes_past_deadline_without_timeout_and_reports_onl
     monkeypatch.setattr(updates, "collect_restart_report", report)
     assert updates.automatic_main(windowed=True) == 0
     assert steps == [
-        "bootstrap admitted",
         "upgrade admitted",
         "dpkg configure and triggers completed",
         "report only",
@@ -579,6 +570,40 @@ def test_admitted_upgrade_finishes_past_deadline_without_timeout_and_reports_onl
         "restart_mode": "report-only",
         "restart_services": ["foo.service"],
     }
+
+
+def test_windowed_security_upgrade_runs_before_optional_needrestart_bootstrap(
+    apt: AptFixture,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    apt.policy_file = parse_policy(WINDOW, "UTC", ("foo.service",))
+    apt.respond("dpkg-query -W -f=${db:Status-Status} needrestart", rc=1)
+    now = OPEN
+    steps: list[str] = []
+
+    def execute(cmd: list[str], timeout: float | None) -> subprocess.CompletedProcess[str]:
+        nonlocal now
+        if "upgrade" in cmd:
+            result = _simulate_admission(cmd, "window-admission.py", now)
+            assert result.returncode == 0
+            steps.append("upgrade admitted")
+            now = CLOSED
+            return result
+        if "install" in cmd:
+            steps.append("needrestart install attempted")
+        return apt._execute(cmd, timeout)
+
+    monkeypatch.setattr(updates, "Runner", lambda: Runner(exec_fn=execute))
+    monkeypatch.setattr(updates, "_now", lambda: now)
+    monkeypatch.setattr(
+        updates,
+        "collect_restart_report",
+        lambda _runner: RestartReport("unavailable", (), "unknown", "unknown"),
+    )
+    assert updates.automatic_main(windowed=True) == 0
+    assert steps == ["upgrade admitted"]
+    state = updates.inspect(apt.runner(), probe_package=False)
+    assert state["last_outcome"]["status"] == "completed"
 
 
 def test_windowed_view_refuses_unexpected_post_invoke_hook(apt: AptFixture) -> None:

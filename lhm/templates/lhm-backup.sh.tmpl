@@ -12,11 +12,14 @@ OUT="$TARGET_DIR/lhm-backup-$STAMP.tar.gz"
 umask 077
 mkdir -p "$TARGET_DIR"
 chmod 700 "$TARGET_DIR"
-if ! tar -czf "$OUT" --one-file-system /etc /home; then
+tar_rc=0
+tar -czf "$OUT" --one-file-system /etc /home || tar_rc=$?
+# GNU tar exits 1 when a file changes while being read (non-fatal on live hosts).
+if [ "$tar_rc" -ne 0 ] && [ "$tar_rc" -ne 1 ]; then
     # Never leave a truncated archive behind: verify would accept it and
     # rotation would then delete the last good backup.
     rm -f "$OUT" "$OUT.sha256"
-    echo "lhm-backup: tar failed, removed $OUT" >&2
+    echo "lhm-backup: tar failed (rc=$tar_rc), removed $OUT" >&2
     exit 1
 fi
 sha256sum "$OUT" > "$OUT.sha256"

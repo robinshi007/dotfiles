@@ -17,6 +17,8 @@ while getopts "ry" opt; do
         *) echo "Usage: $0 [-r] [-y]" >&2; exit 1 ;;
     esac
 done
+shift $((OPTIND - 1))
+(($# == 0)) || { echo "Usage: $0 [-r] [-y]" >&2; exit 1; }
 ((ASSUME_YES && ! APPLY)) && { echo "WARN: -y requires -r" >&2; exit 1; }
 
 if [[ -t 1 && -z "${NO_COLOR:-}" ]]; then
@@ -38,7 +40,7 @@ confirm() {
 }
 
 # ---------- checks (always run, fail closed) ----------
-[[ "$SHELL" != */bash ]] && { error "Default shell is '$SHELL', expected bash. Run: chsh -s /bin/bash"; exit 1; }
+[[ "${SHELL:-}" != */bash ]] && { error "Default shell is '${SHELL:-unset}', expected bash. Run: chsh -s /bin/bash"; exit 1; }
 if [[ "$(bash -c 'echo $BASH_VERSION' 2>/dev/null || true)" =~ ^([0-9]+)\.([0-9]+) ]]; then
     major=${BASH_REMATCH[1]} minor=${BASH_REMATCH[2]}
     (( major < 5 || (major == 5 && minor < 2) )) && { error "bash ${major}.${minor} found, need >= 5.2."; exit 1; }
@@ -87,8 +89,10 @@ else
 fi
 
 # ---------- system update (destructive-ish: ask without -y) ----------
+apt_updated=0
 if confirm "Run 'apt update && apt upgrade -y'? (system update)"; then
     sudo apt update
+    apt_updated=1
     sudo apt upgrade -y
 else
     info "Skipped: apt update/upgrade"
@@ -97,20 +101,29 @@ fi
 # ---------- install common packages (skip already installed) ----------
 pkgs=()
 for p in curl git vim ripgrep jq tmux python3 python3-pip pipx; do
-    dpkg -s "$p" >/dev/null 2>&1 || pkgs+=("$p")
+    if ! dpkg-query -W -f='${Status}\n' "$p" 2>/dev/null | grep -qx 'install ok installed'; then
+        pkgs+=("$p")
+    fi
 done
 if ((${#pkgs[@]})); then
+    if ((! apt_updated)); then
+        sudo apt update
+        apt_updated=1
+    fi
     info "Installing missing packages: ${pkgs[*]}"
     sudo apt install -y "${pkgs[@]}"
 else
     info "OK: all common packages already installed"
 fi
 
-# Idempotent ensurepath: skip when PATH entry already in .bashrc (pipx warns on re-run)
-if ! grep -qs 'pipx/venvs/bin\|\.local/bin' ~/.bashrc 2>/dev/null; then
-    pipx ensurepath >/dev/null
-fi
+# Idempotent ensurepath: keep managed ~/.bashrc clean by recording local PATH in ~/.bash_local
 export PATH="$HOME/.local/bin:$PATH"
+if ! grep -qs 'precheck local bin' ~/.bash_local 2>/dev/null && ! grep -qs 'pipx/venvs/bin\|\.local/bin' ~/.bashrc 2>/dev/null; then
+    cat >> ~/.bash_local <<'EOF'
+# precheck local bin
+export PATH="$HOME/.local/bin:$PATH"
+EOF
+fi
 
 # ---------- uv via pipx ----------
 if ! command -v uv >/dev/null 2>&1; then
@@ -137,13 +150,27 @@ else
     info "OK: python $latest (latest available) already installed"
 fi
 
-default_py=$(uv python find 2>/dev/null || true)
-if [[ -n "$default_py" && -f "$default_py" ]] && ! grep -qs 'precheck uv python' ~/.bashrc; then
-    info "Setting uv python as default in ~/.bashrc"
-    cat >> ~/.bashrc <<EOF
+default_py=$(uv python find --managed-python 2>/dev/null || true)
+if [[ -n "$default_py" && -f "$default_py" ]]; then
+    py_dir=$(dirname "$default_py")
+    export_line="export PATH=\"${py_dir}:\$PATH\""
+    if [[ -f ~/.bash_local ]] && grep -qs '^# precheck uv python:' ~/.bash_local; then
+        if ! grep -Fqs "$export_line" ~/.bash_local; then
+            info "Updating uv python path in ~/.bash_local"
+            tmp_local=$(mktemp "${HOME}/.bash_local.XXXXXX")
+            awk -v line="$export_line" '
+                /^# precheck uv python:/ { print; next_replace=1; next }
+                next_replace { print line; next_replace=0; next }
+                { print }
+            ' ~/.bash_local > "$tmp_local" && mv -f -- "$tmp_local" ~/.bash_local
+        fi
+    else
+        info "Setting uv python as default in ~/.bash_local"
+        cat >> ~/.bash_local <<EOF
 # precheck uv python: default to uv-managed python
-export PATH="$(dirname "$default_py"):\$PATH"
+${export_line}
 EOF
+    fi
 fi
 
 info "Done. Open a new shell (or: source ~/.bashrc) to pick up PATH changes."

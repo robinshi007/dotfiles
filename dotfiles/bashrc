@@ -37,23 +37,25 @@ alias cls='clear'
 # alias python='python3'
 
 # == export
-export LC_ALL=en_US.UTF-8
-if [ -e /usr/share/terminfo/x/xterm+256color ] || [ -e /lib/terminfo/x/xterm+256color ] || [ $OS_NAME == 'Darwin' ]; then
-  export TERM='xterm-256color'
-else
-  export TERM='xterm-color'
+export OS_NAME=$(uname -s)
+[[ ${LC_ALL+x} ]] || export LC_ALL=en_US.UTF-8
+if [[ ! ${TERM+x} ]]; then
+  if [ -e /usr/share/terminfo/x/xterm+256color ] || [ -e /lib/terminfo/x/xterm+256color ] || [ "$OS_NAME" = 'Darwin' ]; then
+    export TERM='xterm-256color'
+  else
+    export TERM='xterm-color'
+  fi
 fi
 export EDITOR='vim'
-export OS_NAME=$(uname -s)
 export GO111MODULE=on
 # disable chsh -s /bin/zsh warning message
 export BASH_SILENCE_DEPRECATION_WARNING=1
 
 # == dircolor
-if [ $OS_NAME == "Linux" ];then
+if [ "$OS_NAME" = "Linux" ];then
   eval "$(dircolors -b ~/.dircolors)"
   alias ls='ls --color=auto'
-elif [ $OS_NAME == "Darwin" ];then
+elif [ "$OS_NAME" = "Darwin" ];then
   eval "$(gdircolors -b ~/.dircolors)"
   #alias ls='ls -FHG'
   alias ls='ls -F --show-control-chars --color=auto'
@@ -227,7 +229,7 @@ if [ -d "$HOME/.local/bin" ]; then
     _dotfiles_prepend_path "$HOME/.local/bin"
 fi
 # for mac os
-if [ $OS_NAME == "Darwin" ];then
+if [ "$OS_NAME" = "Darwin" ];then
   if [ -d "/usr/local/opt/coreutils/libexec/gnubin" ];then
     _dotfiles_prepend_path "/usr/local/opt/coreutils/libexec/gnubin"
   fi
@@ -273,7 +275,7 @@ if [[ -d "$HOME/.pyenv" ]]; then
 fi
 unset -f _dotfiles_prepend_path
 
-if [ $OS_NAME == "Darwin" ];then
+if [ "$OS_NAME" = "Darwin" ];then
   alias free="top -l 1 -s 0 | awk ' /Processes/ || /PhysMem/ || /Load Avg/{print}'"
 fi
 

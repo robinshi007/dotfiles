@@ -130,7 +130,8 @@ def _execute(cmd: list[str], timeout: float | None) -> subprocess.CompletedProce
 
     try:
         stdout_bytes, stderr_bytes = proc.communicate(timeout=timeout)
-        stdout, stderr = stdout_bytes.decode(encoding), stderr_bytes.decode(encoding)
+        stdout = stdout_bytes.decode(encoding, errors="replace")
+        stderr = stderr_bytes.decode(encoding, errors="replace")
     except subprocess.TimeoutExpired:
         # Killing the group is the only bounded way to stop grandchildren
         # (apt-get, dpkg, ...) from mutating the system after we gave up.

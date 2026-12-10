@@ -22,15 +22,18 @@ _ACCESS_ACL = "system.posix_acl_access"
 _NO_ACL = (errno.ENODATA, errno.EOPNOTSUPP)
 
 
-def _safe_path(path: str | Path) -> Path:
+def checked_path(path: str | Path, *, allow_root: bool = False) -> Path:
     p = Path(path)
     if not p.is_absolute():
         raise ValueError(f"refusing relative path: {p}")
     if ".." in p.parts:
         raise ValueError(f"refusing path with '..': {p}")
-    if not p.name:
+    if not allow_root and not p.name:
         raise ValueError("refusing to operate on /")
     return p
+
+
+_safe_path = checked_path
 
 
 def _backup_name(path: Path, index: int) -> Path:
@@ -65,12 +68,15 @@ def _open_regular(path: Path) -> tuple[int, os.stat_result]:
     return fd, fst
 
 
-def _fsync_dir(directory: Path) -> None:
-    fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+def fsync_dir(directory: Path) -> None:
+    fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
     try:
         os.fsync(fd)
     finally:
         os.close(fd)
+
+
+_fsync_dir = fsync_dir
 
 
 def _access_acl(fd: int) -> bytes | None:

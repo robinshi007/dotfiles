@@ -245,15 +245,18 @@ uv sync --locked --managed-python --python 3.13
 ./scripts/install-ssh-watchdog.sh
 ```
 
-The script shows the selected CPython image and Git commit, then asks for one
-exact `y` before using sudo. `--dry-run` shows that plan without sudo or touching
-`/opt`; it still runs uv for discovery. The script copies the full CPython base
-installation (not the venv) and only committed lhm sources from the selected
-commit. Before confirming, verify the release, the relocatable CPython 3.13
-image, and **all** symlink targets in that image: they are copied and used as
-root. The CLI source fingerprint checks that the staged worker matches the
-CLI, not that Python comes from a trusted source. Do not modify those inputs or
-start an SSH transaction during installation.
+The script verifies both itself and `scripts/_install_common.sh` against
+reviewed Git `HEAD`, shows the selected CPython image and Git commit, and asks
+for one exact `y` before using sudo. `--dry-run` shows that plan without sudo
+or touching `/opt`; it still runs uv for discovery. The script copies the full
+CPython base installation (not the venv) and only committed lhm sources from
+the selected commit, computing the expected identity from those archived `HEAD`
+sources rather than uncommitted working-tree files. Before confirming, verify
+the release, the relocatable CPython 3.13 image, and **all** symlink targets in
+that image: they are copied and used as root. The CLI source fingerprint checks
+that the staged worker matches the CLI, not that Python comes from a trusted
+source. Do not modify those inputs or start an SSH transaction during
+installation.
 
 The installer refuses a pending transaction or an existing destination,
 including dangling symlinks. It publishes only after the isolated worker probes
@@ -323,7 +326,7 @@ lhm apply waf --policy FILE --dry-run [--json]
 lhm apply cleanup-services      # interactive: pick services/ports to disable
 lhm apply swap [--dry-run]       # explicit, plan-first swap provisioning
 lhm apply sysctl
-lhm apply sandbox [ssh|nginx|fail2ban]...
+lhm apply sandbox [nginx|fail2ban]...
 lhm apply app-service myapp.service [--user myapp] [--group myapp] [--state-directory myapp]
 lhm apply app-service myapp.service --enroll [--dry-run]
 lhm apply audit
@@ -355,11 +358,16 @@ need root, and exit **0** means the report was produced, not that hardening
 is complete. For `check`, `needs-change` means non-compliant; ordinary drift
 does not fail the check, but a confirmed logging conflict (such as an
 overridden journal budget) exits **1**. `UNKNOWN` means the state could not
-be verified and also exits **1**.
+be verified (including unprobeable `sshd -T`, `fail2ban`, `sysctl`, or `audit`
+checks) and also exits **1**. For SSH, `check` compares against the port
+configured in the trusted `99-lhm.conf` drop-in (defaulting to `22345` when
+absent).
 
 The read-only UFW check reports `OK` when UFW is active, defaults to deny
 incoming, and shows an unrestricted inbound allow for `22345/tcp` in both
 UFW status and the live rules for IPv4 (and IPv6 when locally enabled).
+Scoped per-IP `DENY`/`REJECT` rules and `LIMIT` rules are not treated as an
+unrestricted SSH denial.
 For IPv4 only, `check` can also verify that UFW baseline behind one
 unconditional `INPUT` jump before the standard UFW hooks. The jump must
 target a declared, non-UFW chain used nowhere else, containing only exact
@@ -973,7 +981,9 @@ outside that guarantee.
 
    Once configured, the gate applies to later standalone `apply updates`
    runs and the scheduled worker. The weekly timer skips missed windows
-   instead of catching up on boot. `query updates` shows the next
+   instead of catching up on boot. Inside an open window, the worker runs the
+   security upgrade first and only attempts optional `needrestart` bootstrap
+   if time remains in the window. `query updates` shows the next
    window, its time zone and report-only mode.
    Insufficient access is reported as unknown, not as no policy.
 2. `ssh-user` / `ssh-hardening` — create or update an account with a validated
@@ -1095,8 +1105,10 @@ outside that guarantee.
    (protected set excluded) for interactive disable.
 5. `sysctl` / `sandbox` — hardened sysctl drop-in (`kptr_restrict`,
    `dmesg_restrict`, `rp_filter`, ...); systemd sandbox drop-ins for a fixed
-   whitelist (ssh, nginx, fail2ban) with per-service exceptions and automatic
-   rollback if a restart fails.
+   whitelist (`nginx`, `fail2ban`) with per-service exceptions and automatic
+   rollback if a restart fails (`ssh.service` is intentionally excluded because
+   systemd unit sandboxing is inherited by interactive SSH login shells and
+   breaks `sudo` and writes).
    The listen queue examples are commented out. Read live limits with
    `sysctl net.core.somaxconn net.ipv4.tcp_max_syn_backlog` before and after any
    manual tuning; tune each only under measured pressure on that queue and do
@@ -1495,9 +1507,14 @@ test a fresh key login. Unit tests do not exercise real timer expiry.
 
 ```
 src/lhm/cli.py            argparse assembly, exit codes
+src/lhm/checkers.py       read-only policy evaluators used by `lhm check`
 src/lhm/core/             runner / confirm / backup / files / distro / checks / report
-src/lhm/modules/          system, updates, ssh, firewall, fail2ban, caddy, services, sysctl,
-                           sandbox, logging, audit, alert, backup
+src/lhm/modules/          system, updates, ssh (+ ssh_keys, ssh_config, ssh_auth,
+                           ssh_permissions, ssh_session, ssh_watchdog), firewall,
+                           fail2ban, caddy, services, sysctl, sandbox, logging,
+                           audit, alert, backup
+scripts/                  root installers (install-cli.sh, install-apt-security.sh,
+                           install-ssh-watchdog.sh) sharing _install_common.sh
 templates/                sshd, sysctl, Caddy, fail2ban (jail and filters),
                            audit rules, journald, logrotate, alert + backup
                            timers/scripts

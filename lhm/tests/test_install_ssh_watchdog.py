@@ -75,12 +75,13 @@ def install(tmp_path: Path) -> Install:
     (sources / "modules").mkdir(parents=True)
     scripts.mkdir()
     script = Path(shutil.copy2(SCRIPT, scripts))
+    shutil.copy2(SCRIPT.with_name("_install_common.sh"), scripts / "_install_common.sh")
     (sources / "__init__.py").write_text("# committed\n")
     (sources / "modules/ssh_watchdog.py").write_text("# worker\n")
     env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
     for args in (
         ("init", "-q"),
-        ("add", "lhm/src"),
+        ("add", "lhm/src", "lhm/scripts"),
         ("-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-qm", "release"),
     ):
         subprocess.run(["git", *args], cwd=repo, env=env, check=True, timeout=10)
@@ -284,3 +285,11 @@ def test_refuses_unsafe_install(install: Install, scenario: str, message: str) -
         assert list(install.opt.iterdir()) == [install.dest]
     else:
         assert list(install.opt.iterdir()) == []
+
+
+def test_refuses_uncommitted_installer_script(install: Install) -> None:
+    install.script.write_text(install.script.read_text() + "\n# local edit\n")
+    result = install.run("--dry-run")
+    assert result.returncode != 0
+    assert "reviewed Git HEAD" in result.stderr
+    assert not (install.work / "sudo-called").exists()

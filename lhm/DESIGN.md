@@ -557,7 +557,7 @@ not actual activation after reboot.
 | 2 | ssh | optional `ssh-user` provisioning; `ssh-hardening` is standalone |
 | 3 | firewall | allow 22345/tcp and current SSH ports first, default deny incoming / allow outgoing, enable |
 | 4 | fail2ban | apt install fail2ban + nftables; `jail.d/99-lhm.local` drop-in (sshd port 22345, systemd backend, aggressive mode, maxretry 3, findtime 30m, incremental bantime starting at 8h); optional Caddy jail; never edit `jail.local` |
-| 5 | sysctl+sandbox | sysctl.d template (rp_filter, no icmp redirects accept, kptr_restrict=2, dmesg_restrict, unprivileged_bpf_disabled); sandbox drop-ins for fixed whitelist only (sshd, nginx, fail2ban) with per-service exceptions |
+| 5 | sysctl+sandbox | sysctl.d template (rp_filter, no icmp redirects accept, kptr_restrict=2, dmesg_restrict, unprivileged_bpf_disabled); sandbox drop-ins for fixed whitelist only (nginx, fail2ban; sshd is intentionally excluded because systemd unit sandboxing is inherited by SSH login shells and breaks sudo) with per-service exceptions |
 | 6 | logging/audit/alert/backup | journald persistent + logrotate template; auditd + rules.d template + augenrules; alert = systemd timer + script scanning journalctl -p err / fail2ban bans since last run, webhook via urllib, state file; backup = timer + tar template (/etc /home), sha256 manifest, keep N rotate, local dir target |
 
 **App service (explicit only):** `query app-service UNIT.service` and
@@ -663,8 +663,10 @@ configuration. `--timezone` is a policy setting, not a one-off override
 of the stored gate.
 Later standalone applies and the scheduled worker honor the same gate.
 The weekly timer is non-persistent: it skips missed windows instead of
-catching up on boot. Query reports the next window, configured time zone
-and report-only mode. Lack of access is unknown rather than unconfigured.
+catching up on boot. Inside an open window, the worker runs the security
+upgrade first and only attempts optional `needrestart` bootstrap if time
+remains. Query reports the next window, configured time zone and report-only
+mode. Lack of access is unknown rather than unconfigured.
 
 Restart handling is report-only. `--restart-service` is rejected because a
 systemd state snapshot cannot verify which jobs a restart would propagate.
@@ -734,14 +736,16 @@ unattended-upgrades conf, journald, logrotate, alert/backup timer+service+script
 
 ```
 lhm/src/lhm/cli.py            # argparse assembly, exit codes
+lhm/src/lhm/checkers.py       # read-only policy evaluators for `lhm check`
 lhm/src/lhm/core/runner.py    # Runner: subprocess wrapper, timeout, log, fake-injectable
 lhm/src/lhm/core/confirm.py   # single confirmation, TTY gate
-lhm/src/lhm/core/backup.py    # .bak policy, rollback
+lhm/src/lhm/core/backup.py    # .bak policy, rollback, shared checked_path/fsync_dir
 lhm/src/lhm/core/files.py     # marked-block append, drop-in write, template render
 lhm/src/lhm/core/distro.py    # DistroBackend (apt impl)
 lhm/src/lhm/core/checks.py    # state probes (idempotency)
 lhm/src/lhm/core/report.py    # plan/verify tables, --json
-lhm/src/lhm/modules/*.py      # system, updates, ssh, firewall, fail2ban, caddy, services, sysctl, sandbox, logging, audit, alert, backup
+lhm/src/lhm/modules/*.py      # system, updates, ssh (+ ssh_keys, ssh_config, ...), firewall, fail2ban, caddy, services, sysctl, sandbox, logging, audit, alert, backup
+lhm/scripts/*                 # root installers + shared _install_common.sh
 lhm/templates/*
 lhm/pyproject.toml            # uv, console script lhm, dev group pytest
 lhm/tests/*                   # host-management commands use a fake runner

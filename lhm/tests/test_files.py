@@ -439,3 +439,12 @@ def test_write_dropin_secret_on_created_file(tmp_path: Path) -> None:
     out = stream.getvalue()
     assert "(content hidden: contains a secret)" in out
     assert "TOKEN" not in out
+
+
+def test_write_dropin_repairs_mode_without_duplicate_backup(tmp_path: Path) -> None:
+    target = tmp_path / "app.conf"
+    target.write_text("same\n", encoding="utf-8")
+    target.chmod(0o644)
+    assert write_dropin(target, "same\n", mode=0o600) == "written"
+    assert target.stat().st_mode & 0o777 == 0o600
+    assert not target.with_name(target.name + ".bak").exists()

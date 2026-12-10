@@ -21,9 +21,14 @@ umask 077
 
 project=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
 repo=$(cd -- "$project/.." && pwd -P)
+common=$(dirname -- "${BASH_SOURCE[0]}")/_install_common.sh
 commit=$(git -C "$repo" rev-parse --verify 'HEAD^{commit}')
 git -C "$repo" show "$commit:lhm/scripts/install-apt-security.sh" |
     cmp -s -- "${BASH_SOURCE[0]}" - || die 'run the installer from reviewed Git HEAD'
+git -C "$repo" show "$commit:lhm/scripts/_install_common.sh" |
+    cmp -s -- "$common" - || die 'run the installer from reviewed Git HEAD'
+# shellcheck source=lhm/scripts/_install_common.sh
+source "$common"
 
 python=$(cd -- "$project" && uv python find --system --managed-python \
     --no-python-downloads --resolve-links cpython@3.13) \
@@ -102,35 +107,38 @@ tar --dereference --hard-dereference --transform='s,^\.,python,' \
 tar -rf "$bundle/artifact.tar" -C "$bundle" src templates entry.py
 digest=$(sha256sum < "$bundle/artifact.tar")
 
-root_script=$(cat <<'ROOT'
+root_script=$(
+    cat <<'ROOT'
 set -euo pipefail
 umask 077
 cd /
 libexec=/usr/local/libexec
 dest=$libexec/lhm-apt-security
 
-die() { printf 'install-apt-security: %s\n' "$*" >&2; exit 1; }
-trusted_dir() {
-    local found
-    found=$(find -P "$1" -maxdepth 0 -type d -uid 0 ! -perm /022 -printf x) \
-        || die "cannot inspect $1"
-    [[ $found == x ]] || die "untrusted directory: $1"
-}
+ROOT
+    lhm_root_helpers 'install-apt-security'
+    cat <<'ROOT'
 
 trusted_dir /
 trusted_dir /usr
 trusted_dir /usr/local
 if [[ ! -e $libexec && ! -L $libexec ]]; then
-    mkdir -m 0755 -- "$libexec" || [[ -d $libexec ]]
+    if mkdir -m 0755 -- "$libexec"; then
+        chown 0:0 -- "$libexec"
+        chmod 00755 -- "$libexec"
+    else
+        [[ -d $libexec ]]
+    fi
 fi
 trusted_dir "$libexec"
-found=$(find -P "$libexec" -mindepth 1 -maxdepth 1 -name lhm-apt-security -printf x -quit) \
-    || die "cannot inspect $libexec"
+found=$(entry "$libexec" lhm-apt-security)
 [[ -z $found ]] || die "destination already exists: $dest"
 
 # The private runtime stays in place; rename the sole launcher inode into
 # position as the publication point.
 stage=$(mktemp -d -- "$libexec/.lhm-apt-security.XXXXXXXX")
+chown 0:0 -- "$stage"
+chmod 00700 -- "$stage"
 publishing=false
 cleanup() {
     if ! "$publishing" || [[ -e "$stage/launcher" ]]; then
@@ -148,40 +156,10 @@ actual=$(sha256sum < "$stage/artifact.tar")
 
 # Extract only ordinary paths into the private stage, applying our own modes
 # and ownership. Do not process links, special files or compressed input.
-timeout -k 5s 120s /usr/bin/python3 -I -S -B - "$stage" "$max_bytes" <<'PY'
-import shutil
-import sys
-import tarfile
-from pathlib import Path
-
-root = Path(sys.argv[1])
-max_bytes = int(sys.argv[2])
-size = 0
-with tarfile.open(root / "artifact.tar", "r:") as archive:
-    for count, member in enumerate(archive, start=1):
-        parts = member.name.split("/")
-        size += member.size
-        if (
-            count > 32768 or not 0 <= size <= max_bytes
-            or parts[0] not in {"python", "src", "templates", "entry.py"}
-            or any(part in {"", ".", ".."} for part in parts)
-            or member.type not in {tarfile.DIRTYPE, tarfile.REGTYPE}
-            or member.sparse is not None
-            or not 0 <= member.size <= max_bytes
-            or (parts[0] == "entry.py" and (len(parts) != 1 or not member.isfile()))
-            or (parts[0] == "src" and len(parts) > 1 and parts[1] != "lhm")
-            or (parts[0] == "src" and member.isfile() and not member.name.endswith(".py"))
-            or (parts[0] == "templates" and member.isfile() and not member.name.endswith(".tmpl"))
-        ):
-            raise SystemExit("install-apt-security: unsafe artifact entry")
-        out = root.joinpath(*parts)
-        if member.isdir():
-            out.mkdir(mode=0o700)
-        else:
-            with archive.extractfile(member) as source, out.open("xb") as dest:
-                shutil.copyfileobj(source, dest)
-            if member.mode & 0o100:
-                out.chmod(0o700)
+timeout -k 5s 120s /usr/bin/python3 -I -S -B - "$stage/artifact.tar" "$stage" "$max_bytes" <<'PY'
+ROOT
+    lhm_extract_tar_py 'install-apt-security' 'apt'
+    cat <<'ROOT'
 PY
 rm -- "$stage/artifact.tar"
 
@@ -210,24 +188,9 @@ rm -- "$stage/probe"
 
 publishing=true
 /usr/bin/python3 -I -S -B - "$stage/launcher" "$dest" <<'PY'
-import ctypes
-import os
-import sys
-
-try:
-    renameat2 = ctypes.CDLL(None, use_errno=True).renameat2
-except AttributeError:
-    raise SystemExit("install-apt-security: atomic no-replace rename is unavailable")
-
-renameat2.argtypes = (ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint)
-renameat2.restype = ctypes.c_int
-AT_FDCWD, RENAME_NOREPLACE = -100, 1
-src, dest = map(os.fsencode, sys.argv[1:])
-if renameat2(AT_FDCWD, src, AT_FDCWD, dest, RENAME_NOREPLACE) != 0:
-    raise SystemExit(
-        f"install-apt-security: cannot publish launcher without replacing: "
-        f"{os.strerror(ctypes.get_errno())}"
-    )
+ROOT
+    lhm_rename_noreplace_py 'install-apt-security' 'cannot publish launcher without replacing' 'True'
+    cat <<'ROOT'
 PY
 printf 'Installed %s (runtime: %s)\n' "$dest" "$stage"
 ROOT

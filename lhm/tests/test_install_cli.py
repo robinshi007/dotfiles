@@ -121,6 +121,7 @@ def install(tmp_path: Path) -> Install:
     for name in ("scripts", "src/lhm/core", "templates"):
         (project / name).mkdir(parents=True)
     script = project / "scripts/install-cli.sh"
+    shutil.copy2(SCRIPT.with_name("_install_common.sh"), project / "scripts/_install_common.sh")
     # Commit a test copy with only the sudo executable changed. The shim never elevates.
     _executable(
         script,

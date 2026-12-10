@@ -2,6 +2,7 @@
 
 import socket
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from lhm.core.checks import probe_service
 from lhm.core.confirm import confirm_once
@@ -31,8 +32,22 @@ class WebhookError(ValueError):
 
 
 def _host(url: str) -> str:
-    """URL host with any ``user:password@`` prefix removed."""
-    return url.split("://", 1)[-1].split("/", 1)[0].rpartition("@")[2]
+    """URL host (and optional port) with credentials, path, query and fragment removed."""
+    value = url.strip()
+    candidate = value if "://" in value else f"https://{value}"
+    try:
+        parsed = urlsplit(candidate)
+    except ValueError:
+        return ""
+    host = parsed.hostname or ""
+    if not host:
+        return ""
+    formatted = f"[{host}]" if ":" in host else host
+    try:
+        port = parsed.port
+    except ValueError:
+        return formatted
+    return f"{formatted}:{port}" if port is not None else formatted
 
 
 def _redacted(url: str) -> str:
@@ -53,15 +68,19 @@ def validate_webhook(url: str) -> str:
             f"refusing webhook {_redacted(url)}: only https:// URLs are accepted "
             "(plaintext credentials are not allowed)"
         )
-    host = value.removeprefix("https://").split("/", 1)[0]
-    if not host:
-        raise WebhookError(f"refusing webhook {_redacted(url)}: missing host")
     if "'" in value:
         raise WebhookError(f"refusing webhook {_redacted(url)}: contains a single quote")
     if any(character <= " " or character == "\x7f" for character in value):
         raise WebhookError(
             f"refusing webhook {_redacted(url)}: contains whitespace/control characters"
         )
+    try:
+        parsed = urlsplit(value)
+        _ = parsed.port
+    except ValueError as exc:
+        raise WebhookError(f"refusing webhook {_redacted(url)}: invalid URL") from exc
+    if parsed.scheme != "https" or not parsed.hostname:
+        raise WebhookError(f"refusing webhook {_redacted(url)}: missing host")
     return value
 
 

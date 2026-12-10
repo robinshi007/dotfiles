@@ -21,7 +21,7 @@ from lhm.core.apt_security import (
 )
 from lhm.core.backup import _access_acl
 from lhm.core.distro import DistroError
-from lhm.core.files import locked_target, write_dropin
+from lhm.core.files import _atomic_write, locked_target, write_dropin
 from lhm.core.mutations import mutations_allowed
 from lhm.core.runner import CommandError
 
@@ -74,7 +74,9 @@ def _destination(release: Release, uri: str, suite: str) -> str | None:
         release.official_uri(uri)
         or (parsed.path == "/debian-security" and parsed.hostname in _TENCENT)
     ):
-        return uri if parsed.hostname == "security.debian.org" else release.uri
+        return (
+            uri if parsed.hostname in {"security.debian.org", "deb.debian.org"} else release.uri
+        )
     return None
 
 
@@ -492,7 +494,7 @@ def plan_primary_migration(apt: AptSecurity) -> PrimaryMigration | None:
             non_free_bases
             and suite == release.suite
             and (release.official_uri(uri) or not scoped)
-            and f"{primary}:{number}" not in existing_non_free
+            and not existing_non_free
         ):
             non_free_candidates.add(number)
     component_only = (
@@ -532,8 +534,9 @@ def plan_primary_migration(apt: AptSecurity) -> PrimaryMigration | None:
         location = f"{source.path}:{number}"
         options = _list_options(entry["options"] or "")
         desired = replacements.get(suite, uri)
+        dest = _destination(release, uri, suite)
         if (
-            (suite in replacements and _destination(release, uri, suite) != desired)
+            (suite in replacements and (dest is None or _uri_key(dest) != _uri_key(desired)))
             or (
                 kind == "deb"
                 and suite not in replacements
@@ -670,69 +673,92 @@ def apply_primary_migration(apt: AptSecurity, plan: PrimaryMigration) -> tuple[P
 
     if apt.release.distro != "debian" or apt.runner.dry_run or not mutations_allowed():
         raise DistroError("Debian source migration requires interactive apply")
+    written = False
+    restored = False
     try:
         unchanged()
         with locked_target(path):
-            if plan_primary_migration(apt) != plan:
-                raise DistroError(f"APT source migration plan changed since consent: {path}")
-            unchanged()
-            result = write_dropin(
-                path,
-                plan.updated,
-                mode=plan.source.mode,
-                secret=True,
-                on_backup=backed_up,
-                require_backup=True,
-                backup_mode=0o600,
-                owner=plan.source.owner,
-                before_replace=safe_to_replace,
-            )
-            directories, source, siblings = _snapshot(plan.trusted_siblings)
-            if (
-                result != "written"
-                or backup is None
-                or source.text != plan.updated
-                or source.mode != plan.source.mode
-                or source.owner != plan.source.owner
-                or (directories, siblings) != (plan.directories, plan.siblings)
-            ):
-                raise DistroError(f"APT migration file postcondition failed: {path}")
-            _layout(apt)
-            actual = _targets(apt.release, apt._targets(configured=True))
-            added = ()
-            if plan.added:
-                location = plan.added[0][0]
-                added = tuple(
-                    target
-                    for target in actual
-                    if target[0] == location and target[-1] == "non-free"
+            try:
+                if plan_primary_migration(apt) != plan:
+                    raise DistroError(f"APT source migration plan changed since consent: {path}")
+                unchanged()
+                result = write_dropin(
+                    path,
+                    plan.updated,
+                    mode=plan.source.mode,
+                    secret=True,
+                    on_backup=backed_up,
+                    require_backup=True,
+                    backup_mode=0o600,
+                    owner=plan.source.owner,
+                    before_replace=safe_to_replace,
                 )
-                actual = tuple(target for target in actual if target not in added)
-            if actual != plan.expected:
-                raise DistroError(f"migrated APT sources are not effective: {path}")
-            if added != plan.added:
-                raise DistroError(f"migrated APT non-free targets are not effective: {path}")
-            uris = apt.sources()
-            expected_uris = {
-                uri
-                for _, suite, uri, arch, _ in plan.expected
-                if suite == apt.release.suite and arch == apt.release.arch
-            }
-            expected_components = {
-                component
-                for _, suite, _, arch, component in plan.expected
-                if suite == apt.release.codename and arch == apt.release.arch
-            } & apt.release.supported_components
-            if (
-                {_uri_key(uri) for uri in uris} != expected_uris
-                or set(apt.components) != expected_components
-                or _snapshot(plan.trusted_siblings) != (directories, source, siblings)
-            ):
-                raise DistroError(f"APT source trust or layout changed during verification: {path}")
-            return backup, uris
+                written = result == "written"
+                directories, source, siblings = _snapshot(plan.trusted_siblings)
+                if (
+                    result != "written"
+                    or backup is None
+                    or source.text != plan.updated
+                    or source.mode != plan.source.mode
+                    or source.owner != plan.source.owner
+                    or (directories, siblings) != (plan.directories, plan.siblings)
+                ):
+                    raise DistroError(f"APT migration file postcondition failed: {path}")
+                _layout(apt)
+                actual = _targets(apt.release, apt._targets(configured=True))
+                added = ()
+                if plan.added:
+                    location = plan.added[0][0]
+                    added = tuple(
+                        target
+                        for target in actual
+                        if target[0] == location and target[-1] == "non-free"
+                    )
+                    actual = tuple(target for target in actual if target not in added)
+                if actual != plan.expected:
+                    raise DistroError(f"migrated APT sources are not effective: {path}")
+                if added != plan.added:
+                    raise DistroError(f"migrated APT non-free targets are not effective: {path}")
+                uris = apt.sources()
+                expected_uris = {
+                    uri
+                    for _, suite, uri, arch, _ in plan.expected
+                    if suite == apt.release.suite and arch == apt.release.arch
+                }
+                expected_components = {
+                    component
+                    for _, suite, _, arch, component in plan.expected
+                    if suite == apt.release.codename and arch == apt.release.arch
+                } & apt.release.supported_components
+                if (
+                    {_uri_key(uri) for uri in uris} != expected_uris
+                    or set(apt.components) != expected_components
+                    or _snapshot(plan.trusted_siblings) != (directories, source, siblings)
+                ):
+                    raise DistroError(
+                        f"APT source trust or layout changed during verification: {path}"
+                    )
+                return backup, uris
+            except _ERRORS:
+                if backup is not None and written:
+                    try:
+                        current_after = _read(path)
+                        if current_after.text == plan.updated:
+                            _atomic_write(
+                                path,
+                                plan.source.text,
+                                mode=plan.source.mode,
+                                owner=plan.source.owner,
+                            )
+                            restored = True
+                    except _ERRORS:
+                        pass
+                raise
     except _ERRORS as exc:
         if backup is not None:
-            message = f"{redact(str(exc))}; backup at {backup}; no upgrade"
+            detail = redact(str(exc))
+            prefix = f"{detail}; restored original; " if restored else f"{detail}; "
+            message = f"{prefix}backup at {backup}; no upgrade"
             raise DistroError(message) from exc
         if isinstance(exc, CommandError):
             raise DistroError(redact(str(exc))) from exc

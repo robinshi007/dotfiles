@@ -20,11 +20,39 @@ esac
 
 project=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
 repo=$(cd -- "$project/.." && pwd -P)
+common=$(dirname -- "${BASH_SOURCE[0]}")/_install_common.sh
 commit=$(git -C "$repo" rev-parse --verify 'HEAD^{commit}')
+git -C "$repo" show "$commit:lhm/scripts/install-ssh-watchdog.sh" |
+    cmp -s -- "${BASH_SOURCE[0]}" - || die 'run the installer from reviewed Git HEAD'
+git -C "$repo" show "$commit:lhm/scripts/_install_common.sh" |
+    cmp -s -- "$common" - || die 'run the installer from reviewed Git HEAD'
+# shellcheck source=lhm/scripts/_install_common.sh
+source "$common"
+
+# Git archives preserve symlinks. Refuse them (and anything but Python sources)
+# before extracting or sending any archive to the privileged process.
+git -C "$repo" ls-tree -rz --full-tree "$commit" -- lhm/src/lhm |
+    while IFS= read -r -d '' entry; do
+        case "${entry%%$'\t'*}" in
+            '100644 blob '*|'100755 blob '*) ;;
+            *) die 'committed lhm package contains a non-regular file' ;;
+        esac
+        [[ ${entry#*$'\t'} == *.py ]] || die 'committed lhm package contains non-Python files'
+    done
+
+bundle=$(mktemp -d)
+trap 'rm -rf -- "$bundle"' EXIT
+trap 'exit 1' HUP INT TERM
+mkdir -m 0700 -- "$bundle/src"
+git -C "$repo" archive --format=tar "$commit:lhm/src" lhm |
+    tar -xf - -C "$bundle/src" --no-same-permissions
+
 discovery=$(cd -- "$project" && uv run --locked --no-sync --no-python-downloads \
     --managed-python python -I -B -c '
 import sys
 from pathlib import Path
+
+sys.path.insert(0, sys.argv[1])
 from lhm.modules.ssh_watchdog import _runtime_identity
 
 if sys.implementation.name != "cpython" or sys.version_info[:2] != (3, 13):
@@ -33,7 +61,7 @@ if sys.prefix == sys.base_prefix:
     raise SystemExit("run uv sync in the lhm project first")
 print(Path(sys.base_prefix).resolve(strict=True))
 print(_runtime_identity())
-') || die 'cannot discover the lhm CLI runtime; check uv sync'
+' "$bundle/src") || die 'cannot discover the lhm CLI runtime; check uv sync'
 python_prefix=${discovery%%$'\n'*}
 identity=${discovery#*$'\n'}
 [[ $discovery == *$'\n'* && $identity != *$'\n'* && -n $identity ]] \
@@ -44,17 +72,6 @@ esac
 [[ -x "$python_prefix/bin/python3.13" &&
     -f "$python_prefix/lib/python3.13/encodings/__init__.py" ]] \
     || die 'CPython prefix is missing the interpreter or its standard library'
-
-# Git archives preserve symlinks. Refuse them (and anything but Python sources)
-# before sending any archive to the privileged process.
-git -C "$repo" ls-tree -rz --full-tree "$commit" -- lhm/src/lhm |
-    while IFS= read -r -d '' entry; do
-        case "${entry%%$'\t'*}" in
-            '100644 blob '*|'100755 blob '*) ;;
-            *) die 'committed lhm package contains a non-regular file' ;;
-        esac
-        [[ ${entry#*$'\t'} == *.py ]] || die 'committed lhm package contains non-Python files'
-    done
 
 printf 'First install at /opt/lhm-ssh-rollback (no SSH or service changes).\n'
 printf '  Copy full CPython image: %q\n  Archive lhm sources from commit: %s\n' \
@@ -72,72 +89,70 @@ if [[ ! -t 0 ]] || ! IFS= read -r answer || [[ $answer != y ]]; then
     exit 3
 fi
 
-archive=$(mktemp)
-trap 'rm -f -- "$archive"' EXIT
-trap 'exit 1' HUP INT TERM
-git -C "$repo" archive --format=tar "$commit:lhm/src" lhm > "$archive"
-digest=$(sha256sum < "$archive")
+# Assemble and dereference inputs as the unprivileged caller so root never
+# traverses or copies paths from the user's checkout or home directory.
+bad=$(find -L "$python_prefix" ! -type d ! -type f -print -quit) \
+    || die 'cannot inspect CPython image'
+[[ -z $bad ]] || die 'CPython image contains a special file or a dangling link'
+tar --dereference --hard-dereference --transform='s,^\.,python,' \
+    -cf "$bundle/artifact.tar" -C "$python_prefix" .
+tar -rf "$bundle/artifact.tar" -C "$bundle" src
+digest=$(sha256sum < "$bundle/artifact.tar")
 digest=${digest%% *}
 
 # Keep the archive on stdin and the script in fixed code; root never opens an
-# archive by a path in the user checkout or temp directory.
-root_script=$(cat <<'ROOT'
+# archive or CPython tree by a path in the user checkout or temp directory.
+rename_py=$(lhm_rename_noreplace_py 'install-ssh-watchdog' 'cannot atomically publish runtime' 'False')
+root_script=$(
+    cat <<'ROOT'
 set -euo pipefail
 umask 077
 cd /
-python_prefix=$1
-identity=$2
-digest=$3
+identity=$1
+digest=$2
 opt=/opt
 run=/run
 dest=$opt/lhm-ssh-rollback
 state=$run/lhm-ssh-rollback
 
-die() { printf 'install-ssh-watchdog: %s\n' "$*" >&2; exit 1; }
-
-trusted_dir() {
-    local found
-    found=$(find -P "$1" -maxdepth 0 -type d -uid 0 ! -perm /022 -printf x) \
-        || die "cannot inspect $1"
-    [[ $found == x ]] || die "untrusted directory: $1"
-}
-
-# Enumerate an inspected parent: unlike test -e, this sees dangling links and
-# distinguishes an absent entry from a failed inspection.
-entry() {
-    find -P "$1" -mindepth 1 -maxdepth 1 -name "$2" -printf x -quit
-}
+ROOT
+    lhm_root_helpers 'install-ssh-watchdog'
+    cat <<'ROOT'
 
 check_available() {
     local found
     trusted_dir /
     trusted_dir "$opt"
     trusted_dir "$run"
-    found=$(entry "$run" lhm-ssh-rollback) || die "cannot inspect $run"
+    found=$(entry "$run" lhm-ssh-rollback)
     if [[ -n $found ]]; then
         trusted_dir "$state"
-        found=$(entry "$state" pending.json) || die "cannot inspect $state"
+        found=$(entry "$state" pending.json)
         [[ -z $found ]] || die 'an SSH rollback transaction is pending'
     fi
-    found=$(entry "$opt" lhm-ssh-rollback) || die "cannot inspect $opt"
+    found=$(entry "$opt" lhm-ssh-rollback)
     [[ -z $found ]] || die "destination already exists: $dest"
 }
 
 check_available
 stage=$(mktemp -d -- "$opt/.lhm-ssh-rollback.XXXXXXXX")
+chmod 00700 -- "$stage"
 trap 'rm -rf -- "$stage"' EXIT
 trap 'exit 1' HUP INT TERM
-cat > "$stage/source.tar"
+max_bytes=$((256 * 1024 * 1024))
+head -c "$((max_bytes + 1))" > "$stage/source.tar"
+(( $(stat -c %s -- "$stage/source.tar") <= max_bytes )) || die 'source archive is too large'
 actual=$(sha256sum < "$stage/source.tar")
 [[ ${actual%% *} == "$digest" ]] || die 'source archive digest mismatch'
 
 runtime=$stage/runtime
-mkdir -p -- "$runtime/python" "$runtime/src"
-bad=$(find -L "$python_prefix" ! -type d ! -type f -print -quit) \
-    || die 'cannot inspect CPython image'
-[[ -z $bad ]] || die 'CPython image contains a special file or a dangling link'
-cp -RL -- "$python_prefix/." "$runtime/python/"
-tar -xf "$stage/source.tar" -C "$runtime/src" --no-same-owner --no-same-permissions
+mkdir -m 0700 -- "$runtime"
+/usr/bin/python3 -I -S -B - "$stage/source.tar" "$runtime" "$max_bytes" <<'PY'
+ROOT
+    lhm_extract_tar_py 'install-ssh-watchdog' 'watchdog'
+    cat <<'ROOT'
+PY
+rm -- "$stage/source.tar"
 chmod -R go-w,a-s,a-t -- "$runtime"
 
 bad=$(find -P "$runtime" \( ! -uid 0 -o -perm /7022 \
@@ -168,27 +183,14 @@ printf '%s\n' "$identity" | cmp -s -- "$stage/probe" - \
 check_available
 # Never fall back to a separate existence check and rename.
 "$runtime/python/bin/python3.13" -I -S -B -c '
-import ctypes
-import os
-import sys
-
-try:
-    renameat2 = ctypes.CDLL(None, use_errno=True).renameat2
-except AttributeError:
-    raise SystemExit("install-ssh-watchdog: atomic no-replace rename is unavailable")
-
-renameat2.argtypes = (ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint)
-renameat2.restype = ctypes.c_int
-AT_FDCWD, RENAME_NOREPLACE = -100, 1
-src, dest = map(os.fsencode, sys.argv[1:])
-if renameat2(AT_FDCWD, src, AT_FDCWD, dest, RENAME_NOREPLACE) != 0:
-    error = os.strerror(ctypes.get_errno())
-    raise SystemExit(f"install-ssh-watchdog: cannot atomically publish runtime: {error}")
+ROOT
+    printf '%s\n' "$rename_py"
+    cat <<'ROOT'
 ' "$runtime" "$dest"
-found=$(entry "$stage" runtime) || die "cannot inspect $stage after publish"
+found=$(entry "$stage" runtime)
 [[ -z $found ]] || die "destination was not published: $dest"
 printf 'Installed %s\n' "$dest"
 ROOT
 )
 sudo -- /usr/bin/env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin LC_ALL=C \
-    /bin/bash -c "$root_script" bash "$python_prefix" "$identity" "$digest" < "$archive"
+    /bin/bash -c "$root_script" bash "$identity" "$digest" < "$bundle/artifact.tar"

@@ -1,7 +1,6 @@
 """SSH module: admin user with authorized_keys, then the hardened sshd drop-in."""
 
 import base64
-import binascii
 import errno
 import hashlib
 import os
@@ -9,7 +8,6 @@ import pwd
 import re
 import shlex
 import stat
-import struct
 import sys
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
@@ -26,62 +24,40 @@ from lhm.core.files import (
     locked_target,
     notify_file_change,
     remove_file,
-    render_template,
     write_dropin,
 )
 from lhm.core.mutations import mutations_allowed
 from lhm.core.report import Status, StepResult
 from lhm.core.runner import CommandError, Runner
-from lhm.modules import ssh_auth, ssh_permissions, ssh_session, ssh_watchdog
+from lhm.modules import ssh_auth, ssh_config, ssh_keys, ssh_permissions, ssh_session, ssh_watchdog
+from lhm.modules.ssh_config import (
+    DEFAULT_PORT as DEFAULT_PORT,
+)
+from lhm.modules.ssh_config import (
+    TEMPLATE as TEMPLATE,
+)
+from lhm.modules.ssh_config import (
+    USER_RE as USER_RE,
+)
+from lhm.modules.ssh_config import (
+    desired_conf as desired_conf,
+)
+from lhm.modules.ssh_keys import (
+    KEY_TYPES as KEY_TYPES,
+)
+from lhm.modules.ssh_keys import (
+    _ecdsa_point_ok as _ecdsa_point_ok,
+)
+from lhm.modules.ssh_keys import (
+    _key_blob_ok as _key_blob_ok,
+)
+from lhm.modules.ssh_keys import (
+    _strip_key_line as _strip_key_line,
+)
+from lhm.modules.ssh_keys import (
+    is_pubkey_line as is_pubkey_line,
+)
 
-TEMPLATE = "ssh-hardening.conf.tmpl"
-# First shipped layout, before the explicit authentication and key-path settings.
-_LEGACY_TEMPLATE = """# ===== lhm ssh hardening drop-in =====
-# Managed by lhm. Remove this file to revert. sshd_config.d drop-ins take
-# precedence over the main sshd_config (first obtained value wins).
-Port {port}
-PermitRootLogin no
-PasswordAuthentication no
-KbdInteractiveAuthentication no
-PubkeyAuthentication yes
-AuthenticationMethods publickey
-X11Forwarding no
-AllowAgentForwarding no
-AllowTcpForwarding no
-MaxAuthTries 3
-MaxSessions 4
-ClientAliveInterval 300
-ClientAliveCountMax 2
-LoginGraceTime 30
-AllowUsers {allow_users}
-"""
-# Shipped layout before the deprecated keyboard-interactive alias was removed.
-_LEGACY_ALIAS_TEMPLATE = """# ===== lhm ssh hardening drop-in =====
-# Managed by lhm. Remove this file to revert. sshd_config.d drop-ins take
-# precedence over the main sshd_config (first obtained value wins).
-# Supported OpenSSH versions only use SSHv2; this legacy directive is ignored.
-Protocol 2
-Port {port}
-PermitRootLogin no
-PasswordAuthentication no
-PermitEmptyPasswords no
-KbdInteractiveAuthentication no
-ChallengeResponseAuthentication no
-PubkeyAuthentication yes
-# Use one explicit path so the effective-config probe can verify it unambiguously.
-AuthorizedKeysFile .ssh/authorized_keys
-AuthenticationMethods publickey
-X11Forwarding no
-AllowAgentForwarding no
-AllowTcpForwarding no
-MaxAuthTries 3
-MaxStartups 3:50:10
-MaxSessions 4
-ClientAliveInterval 300
-ClientAliveCountMax 2
-LoginGraceTime 30
-AllowUsers {allow_users}
-"""
 SSHD_DROPIN = Path("/etc/ssh/sshd_config.d/99-lhm.conf")
 _SSHD_DROPIN_UID = 0
 HOME_ROOT = Path("/home")
@@ -90,51 +66,11 @@ HOME_ROOT = Path("/home")
 # activation (Ubuntu 24.04 default) ssh.service has never run, so /run/sshd
 # does not exist yet and every gate would fail on a fresh server.
 PRIVSEP_DIR = Path("/run/sshd")
-DEFAULT_PORT = 22345
-KEY_TYPES = (
-    "ssh-ed25519",
-    "ssh-rsa",
-    "ecdsa-sha2-nistp256",
-    "ecdsa-sha2-nistp384",
-    "ecdsa-sha2-nistp521",
-    "sk-ssh-ed25519@openssh.com",
-    "sk-ecdsa-sha2-nistp256@openssh.com",
-)
-USER_RE = re.compile(r"[a-z_][a-z0-9_-]{0,31}")
 _MAX_SOURCE_BYTES = 1024 * 1024
-_MAX_KEY_LINE_BYTES = 16 * 1024
-_KEY_WHITESPACE = " \t"
 SOCKET_UNITS = ("ssh.socket", "sshd.socket")
 SERVICE_UNITS = ("ssh.service", "sshd.service")
 _UNIT_STATES = ("enabled", "enabled-runtime", "static", "disabled")
 _RETRY = 75
-
-# SEC 2 NIST domain parameters: coordinate size, field prime, and coefficient b (a = -3).
-_ECDSA_CURVES = {
-    "nistp256": (
-        32,
-        0xFFFFFFFF00000001000000000000000000000000FFFFFFFFFFFFFFFFFFFFFFFF,
-        0x5AC635D8AA3A93E7B3EBBD55769886BC651D06B0CC53B0F63BCE3C3E27D2604B,
-    ),
-    "nistp384": (
-        48,
-        (1 << 384) - (1 << 128) - (1 << 96) + (1 << 32) - 1,
-        int(
-            "B3312FA7E23EE7E4988E056BE3F82D19181D9C6EFE8141120314088F5013875AC6"
-            "56398D8A2ED19D2A85C8EDD3EC2AEF",
-            16,
-        ),
-    ),
-    "nistp521": (
-        66,
-        (1 << 521) - 1,
-        int(
-            "0051953EB9618E1C9A1F929A21A0B68540EEA2DA725B99B315F3B8B489918EF109"
-            "E156193951EC7E937B1652C0BD3BB1BF073573DF883D2C34F1EF451FD46B503F00",
-            16,
-        ),
-    ),
-}
 
 
 class SshError(ValueError):
@@ -174,101 +110,8 @@ def _retryable_recovery_error(exc: Exception) -> bool:
     )
 
 
-def _ecdsa_point_ok(curve: str, point: bytes) -> bool:
-    size, p, b = _ECDSA_CURVES[curve]
-    if len(point) != 2 * size + 1 or point[0] != 4:
-        return False
-    x = int.from_bytes(point[1 : 1 + size])
-    y = int.from_bytes(point[1 + size :])
-    # These curves have cofactor 1; any finite point on the curve is in the subgroup.
-    return x < p and y < p and (y * y - x * x * x + 3 * x - b) % p == 0
-
-
-def _key_blob_ok(key_type: str, blob: str) -> bool:
-    """Parse the complete RFC 4251 length-prefixed OpenSSH public key."""
-    if len(blob) > 8192:
-        return False
-    try:
-        raw = base64.b64decode(blob, validate=True)
-    except (binascii.Error, ValueError):
-        return False
-    offset = 0
-
-    def field() -> bytes:
-        nonlocal offset
-        (size,) = struct.unpack_from(">I", raw, offset)
-        offset += 4
-        end = offset + size
-        if end > len(raw):
-            raise ValueError("truncated SSH string")
-        value = raw[offset:end]
-        offset = end
-        return value
-
-    def positive_mpint() -> int:
-        value = field()
-        if not value or value[0] & 0x80:
-            raise ValueError("not a positive SSH integer")
-        if value[0] == 0 and (len(value) == 1 or not value[1] & 0x80):
-            raise ValueError("non-canonical SSH integer")
-        return int.from_bytes(value)
-
-    try:
-        if field() != key_type.encode("ascii"):
-            return False
-        if key_type == "ssh-rsa":
-            exponent, modulus = positive_mpint(), positive_mpint()
-            if not (3 <= exponent < modulus and exponent % 2 and modulus % 2):
-                return False
-            if not 1024 <= modulus.bit_length() <= 16384:
-                return False
-        elif "ed25519" in key_type:
-            key = field()
-            if len(key) != 32 or not any(key):
-                return False
-        else:
-            curve = key_type.removesuffix("@openssh.com").rsplit("-", 1)[-1]
-            if field() != curve.encode("ascii"):
-                return False
-            if not _ecdsa_point_ok(curve, field()):
-                return False
-        if key_type.startswith("sk-"):
-            application = field()
-            if not application or b"\0" in application:
-                return False
-        return offset == len(raw)
-    except (struct.error, ValueError):
-        return False
-
-
-def _strip_key_line(line: str) -> str:
-    return line.removesuffix("\r").strip(_KEY_WHITESPACE)
-
-
-def is_pubkey_line(line: str) -> bool:
-    """Validate an OpenSSH ``type base64 [comment]`` record and its key blob."""
-    stripped = _strip_key_line(line)
-    if not stripped or stripped.startswith("#"):
-        return False
-    if any((ord(char) < 32 and char != "\t") or ord(char) == 127 for char in stripped):
-        return False
-    parts = re.split(r"[ \t]+", stripped, maxsplit=2)
-    if len(parts) < 2 or parts[0] not in KEY_TYPES:
-        return False
-    return _key_blob_ok(parts[0], parts[1])
-
-
 def _parse_pubkey(text: str) -> str:
-    for line in text.split("\n"):
-        stripped = _strip_key_line(line)
-        if not stripped or stripped.startswith("#"):
-            continue
-        if not is_pubkey_line(line):
-            raise SshError("refusing: --key does not look like an SSH public key")
-        if len(stripped.encode("utf-8")) > _MAX_KEY_LINE_BYTES:
-            raise SshError("refusing: public key line exceeds the size limit")
-        return stripped
-    raise SshError("refusing: --key contains no public key")
+    return ssh_keys.parse_pubkey(text, error_cls=SshError)
 
 
 def _sudo_invoker(
@@ -474,29 +317,8 @@ def users_with_keys(runner: Runner) -> list[str]:
     return [account.name for account in _accounts_with_keys(runner)]
 
 
-def desired_conf(port: int = DEFAULT_PORT, allow_users: Sequence[str] = ()) -> str:
-    return render_template(TEMPLATE, port=str(port), allow_users=" ".join(allow_users))
-
-
 def _managed_allow_users(snapshot: bytes) -> list[str]:
-    try:
-        text = snapshot.decode("utf-8")
-    except UnicodeDecodeError:
-        raise SshError(f"refusing SSH drop-in with invalid UTF-8: {SSHD_DROPIN}") from None
-    port_line = re.search(r"^Port ([0-9]{1,5})$", text, re.MULTILINE)
-    users_line = re.search(r"^AllowUsers (.+)$", text, re.MULTILINE)
-    if port_line and users_line:
-        port = int(port_line[1])
-        names = users_line[1].split(" ")
-        if 1 <= port <= 65535 and all(USER_RE.fullmatch(name) for name in names):
-            # A full comparison rejects extra directives, Match blocks and hand edits.
-            if text in (
-                desired_conf(port, names),
-                _LEGACY_TEMPLATE.format(port=port, allow_users=" ".join(names)),
-                _LEGACY_ALIAS_TEMPLATE.format(port=port, allow_users=" ".join(names)),
-            ):
-                return names
-    raise SshError(f"refusing to overwrite unrecognized SSH drop-in: {SSHD_DROPIN}")
+    return ssh_config.parse_managed_dropin(snapshot, dropin=SSHD_DROPIN, error_cls=SshError)[1]
 
 
 def _account_command(runner: Runner, argv: list[str], action: str) -> str:
@@ -1164,78 +986,15 @@ def _recover_service(
 
 
 def _conflict_hint(keyword: str, expected: str) -> str:
-    """Name earlier sshd_config.d drop-ins that set ``keyword`` to something else."""
-    names: list[str] = []
-    try:
-        siblings = sorted(SSHD_DROPIN.parent.glob("*.conf"))
-    except OSError:
-        return ""
-    for path in siblings:
-        if path == SSHD_DROPIN:
-            continue
-        try:
-            text = path.read_text(encoding="utf-8")
-        except OSError:
-            continue
-        for line in text.splitlines():
-            stripped = line.strip()
-            if stripped.startswith("#"):
-                continue
-            parts = stripped.split()
-            if len(parts) >= 2 and parts[0].lower() == keyword and parts[1].lower() != expected:
-                names.append(f"{path} ({stripped})")
-                break
-    if not names:
-        return ""
-    return (
-        "conflicting earlier drop-in(s) "
-        + ", ".join(names)
-        + " (sshd takes the first obtained value): remove or fix them"
-    )
+    return ssh_config.conflict_hint(keyword, expected, dropin=SSHD_DROPIN)
 
 
-def _effective_problems(
-    config: dict[str, str], port: int, required_users: Sequence[str] = ()
-) -> list[str]:
-    problems: list[str] = []
-    if config.get("port") != str(port):
-        problems.append(f"port {config.get('port', 'unknown')}")
-    if config.get("permitrootlogin") != "no":
-        problems.append(f"permitrootlogin {config.get('permitrootlogin', 'unknown')}")
-    if config.get("passwordauthentication") != "no":
-        problems.append(f"passwordauthentication {config.get('passwordauthentication', 'unknown')}")
-    # The template writes AllowUsers, but an earlier drop-in wins first-match. An
-    # empty effective AllowUsers means "everyone may log in" (no problem).
-    allowed = set(config.get("allowusers", "").split())
-    missing = [name for name in required_users if name not in allowed]
-    if allowed and missing:
-        effective = " ".join(sorted(allowed))
-        problems.append(f"allowusers missing {', '.join(missing)} (effective: {effective})")
-    return problems
+_requires_publickey_everywhere = ssh_config.requires_publickey_everywhere
+_effective_problems = ssh_config.effective_problems
 
 
 def _conflict_detail(problems: list[str]) -> str:
-    hints = []
-    expected = {
-        "permitrootlogin": "no",
-        "passwordauthentication": "no",
-    }
-    for problem in problems:
-        keyword, _, value = problem.partition(" ")
-        if keyword in expected and value != expected[keyword]:
-            hint = _conflict_hint(keyword, expected[keyword])
-            if hint:
-                hints.append(hint)
-    detail = "sshd -T effective config conflicts with the 99-lhm drop-in: " + ", ".join(problems)
-    if hints:
-        detail += "; " + "; ".join(dict.fromkeys(hints))
-    else:
-        detail += (
-            "; an earlier sshd_config.d/*.conf or sshd_config line wins"
-            " (first obtained value): remove or fix it"
-        )
-    detail += "; sshd not reloaded"
-    return detail
+    return ssh_config.conflict_detail(problems, dropin=SSHD_DROPIN)
 
 
 def ensure_privsep_dir() -> bool:
@@ -2439,9 +2198,7 @@ def _apply_confirmed_hardening(
             )
         )
         if outcome != "written":
-            record(write_attempted=False, backup=None)
-            results.append(_verify_hardening(runner, port, accounts))
-            return results
+            raise SshError("SSH drop-in changed during write; rerun to review the new plan")
         gate = runner.run(["sshd", "-t"], check=False)
         if not gate.ok:
             detail = f"rejected the drop-in (rc={gate.returncode}); sshd not reloaded"
@@ -2541,19 +2298,27 @@ def _apply_confirmed_hardening(
     return results
 
 
-def inspect(runner: Runner, *, port: int = DEFAULT_PORT) -> dict[str, object]:
+def inspect(runner: Runner, *, port: int | None = None) -> dict[str, object]:
     """Read-only state used by ``check``."""
     snapshot = None
     present: bool | None
     names: list[str] | None
+    managed_port: int | None = None
     try:
         snapshot = _dropin_snapshot(require_trusted=True)
         present = snapshot is not None
-        names = [] if snapshot is None else list(dict.fromkeys(_managed_allow_users(snapshot)))
+        if snapshot is None:
+            names = []
+        else:
+            managed_port, raw_names = ssh_config.parse_managed_dropin(
+                snapshot, dropin=SSHD_DROPIN, error_cls=SshError
+            )
+            names = list(dict.fromkeys(raw_names))
     except SshError:
         present, names = True, None
     except OSError:
         present, names = None, None  # An I/O error can hide the file itself.
+    expected_port = port if port is not None else (managed_port or DEFAULT_PORT)
     unlisted = unverified = None
     # Unprivileged query reports the managed list without attempting a UID/GID switch.
     if names is not None and geteuid() == 0 and not runner.dry_run and mutations_allowed():
@@ -2570,13 +2335,22 @@ def inspect(runner: Runner, *, port: int = DEFAULT_PORT) -> dict[str, object]:
     return {
         "dropin": str(SSHD_DROPIN),
         "dropin_present": present,
-        "dropin_current": bool(names) and snapshot == desired_conf(port, names).encode("utf-8"),
+        "dropin_current": bool(names)
+        and snapshot == desired_conf(expected_port, names).encode("utf-8"),
+        "expected_port": expected_port,
         "authorized_users": names,
         "unlisted_key_holders": unlisted,
         "unverified_managed_keys": unverified,
         "effective": {
             key: effective.get(key, "unavailable")
-            for key in ("port", "permitrootlogin", "passwordauthentication")
+            for key in (
+                "port",
+                "permitrootlogin",
+                "passwordauthentication",
+                "kbdinteractiveauthentication",
+                "permitemptypasswords",
+                "authenticationmethods",
+            )
         },
     }
 

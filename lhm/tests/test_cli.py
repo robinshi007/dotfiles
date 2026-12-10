@@ -1345,3 +1345,35 @@ def test_apply_dry_run_is_unaffected_by_the_abort_code(
     monkeypatch.setattr(cli, "is_root", lambda: False)
     assert cli.main(["apply", "updates", "--dry-run"]) == 0
     assert not target.exists()
+
+
+def test_check_ssh_accepts_custom_port_and_reports_unknown_when_unprobeable(
+    fake_exec: FakeExec, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from lhm.modules import ssh
+
+    dropin = tmp_path / "99-lhm.conf"
+    dropin.write_text(ssh.desired_conf(2200, ["ops"]), encoding="utf-8")
+    monkeypatch.setattr(ssh, "SSHD_DROPIN", dropin)
+    monkeypatch.setattr(ssh, "_SSHD_DROPIN_UID", dropin.stat().st_uid)
+    monkeypatch.setattr(ssh, "geteuid", lambda: 0)
+    monkeypatch.setattr(ssh, "users_with_keys", lambda _runner: ["ops"])
+    fake_exec.responses.append(
+        (
+            "sshd -T",
+            0,
+            "port 2200\npermitrootlogin no\npasswordauthentication no\n"
+            "kbdinteractiveauthentication no\npermitemptypasswords no\n"
+            "authenticationmethods publickey\n",
+            "",
+        )
+    )
+    ok, detail = cli._check_ssh(Runner(exec_fn=fake_exec))
+    assert ok is True
+    assert detail == "key-only ssh on port 2200"
+
+    # When sshd -T cannot be probed on an otherwise configured host, report UNKNOWN (None).
+    unprobeable = FakeExec([("sshd -T", 1, "", "Permission denied")])
+    ok, detail = cli._check_ssh(Runner(exec_fn=unprobeable))
+    assert ok is None
+    assert "effective port unavailable" in detail

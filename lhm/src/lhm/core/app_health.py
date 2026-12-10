@@ -513,6 +513,7 @@ def probe(
     expected_process: tuple[int, str],
     previous: ProbeResult | None = None,
     expected_ids: tuple[int, int] | None = None,
+    wait_for_listener: bool = False,
 ) -> ProbeResult:
     """Verify stable local health, preserving credentials unless expected IDs are supplied.
 
@@ -540,7 +541,7 @@ def probe(
         if previous is not None:
             _verify_restart(previous, config, identity)
         _verify_credentials(identity, previous, expected_ids)
-        if previous is None:
+        if previous is None and not wait_for_listener:
             _, _, listener = _tcp_snapshot(identity.pid, config.port)
         else:
             listener = _wait_for_listener(runner, config, identity, deadline)

@@ -29,6 +29,7 @@ import hashlib
 import subprocess
 import sys
 
+MAX_DECOMPRESSED_BYTES = 512 << 20
 digest = hashlib.sha256()
 size = 0
 with subprocess.Popen(
@@ -36,6 +37,10 @@ with subprocess.Popen(
 ) as apt:
     for chunk in iter(lambda: apt.stdout.read(1 << 20), b""):
         size += len(chunk)
+        if size > MAX_DECOMPRESSED_BYTES:
+            apt.kill()
+            apt.wait()
+            sys.exit("compressed APT index exceeds size limit")
         digest.update(chunk)
     if apt.wait() != 0:
         sys.exit(1)
@@ -182,7 +187,7 @@ def _source_options(entry: str) -> dict[str, str]:
         records = _deb822(text)
         if index < len(records):
             return records[index]
-    elif index < len(lines := text.splitlines()):
+    elif index < len(lines := text.split("\n")):
         options = _list_line_options(lines[index])
         if options is not None:
             return options
@@ -195,9 +200,18 @@ def _list_line_options(line: str) -> dict[str, str] | None:
 
 
 def _list_options(text: str) -> dict[str, str]:
-    return {
-        key.lower(): value for option in text.split() for key, _, value in [option.partition("=")]
-    }
+    options: dict[str, str] = {}
+    for option in text.split():
+        key, sep, value = option.partition("=")
+        if not sep or not key:
+            return {}
+        lowered = key.lower()
+        # Reject duplicate keys and APT +=/-= list modifiers so unscoped keys
+        # cannot be smuggled alongside signed-by=.
+        if lowered.endswith(("+", "-")) or lowered in options:
+            return {}
+        options[lowered] = value
+    return options
 
 
 def _source_is_scoped(release: Release, uri: str, options: dict[str, str]) -> bool:

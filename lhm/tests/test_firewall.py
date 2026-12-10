@@ -1668,3 +1668,26 @@ def test_changed_sysctl_file_is_rechecked_under_locks_before_writes(
 
     assert "UFW evidence changed" in results[0].detail
     assert not any(cmd[0] == "ufw" and cmd[1] != "status" for cmd in exec_fn.calls)
+
+
+@pytest.mark.parametrize(
+    ("rule_line", "expected"),
+    [
+        ("22345/tcp                  DENY IN     203.0.113.5\n", False),
+        ("22345/tcp                  LIMIT IN    Anywhere\n", False),
+        ("22345/tcp                  DENY IN     Anywhere\n", True),
+        ("22345/tcp                  REJECT IN   Anywhere\n", True),
+    ],
+)
+def test_status_denies_ssh_ignores_scoped_deny_and_limit_rules(
+    rule_line: str, expected: bool
+) -> None:
+    status = checks.parse_ufw_status(
+        "Status: active\n"
+        "Default: deny (incoming), allow (outgoing), disabled (routed)\n"
+        "To                         Action      From\n"
+        "--                         ------      ----\n"
+        + rule_line
+        + "22345/tcp                  ALLOW IN    Anywhere\n"
+    )
+    assert firewall._status_denies_ssh(status, 4) is expected

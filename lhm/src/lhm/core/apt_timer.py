@@ -9,7 +9,7 @@ from pathlib import Path
 
 from lhm.core.apt_runtime import LAUNCHER, runtime_identity, verify_runtime_tree
 from lhm.core.distro import DistroError
-from lhm.core.files import ensure_dir, locked_target, remove_file, write_dropin
+from lhm.core.files import ensure_dir, fsync_dir, locked_target, remove_file, write_dropin
 from lhm.core.runner import CommandError, Runner
 
 HELPER = Path("/usr/local/libexec/lhm-apt-security")
@@ -216,8 +216,10 @@ def maintenance_timer_guarded() -> bool:
 
 
 def _sync_path(path: Path, *, directory: bool = False) -> None:
-    flags = os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW
-    fd = os.open(path, flags | (os.O_DIRECTORY if directory else 0))
+    if directory:
+        fsync_dir(path)
+        return
+    fd = os.open(path, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW)
     try:
         os.fsync(fd)
     finally:
@@ -245,10 +247,12 @@ def _observe_unit(runner: Runner, unit: str, *names: str) -> dict[str, str]:
     )
     entries = [line.partition("=") for line in text.splitlines()]
     values = {key: value for key, _, value in entries}
+    if "Job" in properties and "Job" not in values:
+        values["Job"] = ""
     fragments = {f"/{prefix}lib/systemd/system/{unit}" for prefix in ("", "usr/")}
     if (
         any(not sep for _, sep, _ in entries)
-        or len(entries) != len(properties)
+        or len(entries) != len({key for key, _, _ in entries})
         or values.keys() != set(properties)
         or values["FragmentPath"] not in fragments
         or values["LoadState"] != "loaded"
@@ -313,14 +317,17 @@ def _verify_guard(runner: Runner, unit: str) -> None:
         if (
             len(fields) >= 2
             and fields[0] == "a(sbbsi)"
-            and fields[1] in {"1", "2"}
+            and fields[1].isascii()
+            and fields[1].isdigit()
+            and int(fields[1]) >= 1
             and len(fields) == 2 + 5 * int(fields[1])
         ):
             conditions = [fields[i : i + 5] for i in range(2, len(fields), 5)]
             expected = ["ConditionPathExists", "false", "true", str(_pending_path())]
+            # Require our non-trigger ConditionPathExists guard and forbid any
+            # trigger ("|") condition that could OR-bypass it.
             if sum(condition[:4] == expected for condition in conditions) == 1 and all(
-                condition[:4] in (expected, ["ConditionACPower", "false", "false", "true"])
-                and condition[4] in {"-1", "0", "1"}
+                condition[1] == "false" and condition[4] in {"-1", "0", "1"}
                 for condition in conditions
             ):
                 return
@@ -607,11 +614,17 @@ def _confirm_quiesced(runner: Runner) -> None:
         state = runner.capture(
             ["systemctl", "show", "--all", "--property=UnitFileState,ActiveState,Job", unit]
         )
-        lines = state.splitlines()
-        values = dict(line.split("=", 1) for line in lines)
-        if len(lines) != 3 or values not in (
-            {"UnitFileState": "disabled", "ActiveState": "inactive", "Job": job}
-            for job in ("", "0")
+        entries = [line.partition("=") for line in state.splitlines()]
+        values = {key: value for key, _, value in entries}
+        if "Job" not in values:
+            values["Job"] = ""
+        if (
+            any(not sep for _, sep, _ in entries)
+            or len(entries) != len({key for key, _, _ in entries})
+            or values not in (
+                {"UnitFileState": "disabled", "ActiveState": "inactive", "Job": job}
+                for job in ("", "0")
+            )
         ):
             raise DistroError(f"{unit} could not be confirmed disabled and inactive")
 

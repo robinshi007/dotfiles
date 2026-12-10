@@ -23,9 +23,14 @@ esac
 umask 077
 
 repo=$(CDPATH= cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd -P)
+common=$(dirname -- "${BASH_SOURCE[0]}")/_install_common.sh
 commit=$(git -C "$repo" rev-parse --verify 'HEAD^{commit}')
 git -C "$repo" show "$commit:lhm/scripts/install-cli.sh" |
     cmp -s -- "${BASH_SOURCE[0]}" - || die 'run the installer from reviewed Git HEAD'
+git -C "$repo" show "$commit:lhm/scripts/_install_common.sh" |
+    cmp -s -- "$common" - || die 'run the installer from reviewed Git HEAD'
+# shellcheck source=lhm/scripts/_install_common.sh
+source "$common"
 
 python=/usr/bin/python3.13
 "$python" -I -S -B -c '
@@ -116,7 +121,8 @@ if ! IFS= read -r answer || [[ $answer != y ]]; then
     exit 3
 fi
 
-root_script=$(cat <<'ROOT'
+root_script=$(
+    cat <<'ROOT'
 set -euo pipefail
 umask 022
 cd /
@@ -126,18 +132,9 @@ etc=/etc
 dest=$opt/lhm
 name=$1 digest=$2 manifest=$3 mode=$4 commit=$5
 
-die() { printf 'install-cli: %s\n' "$*" >&2; exit 1; }
-trusted_dir() {
-    local found
-    found=$(find -P "$1" -maxdepth 0 -type d -uid 0 ! -perm /022 -printf x) \
-        || die "cannot inspect $1"
-    [[ $found == x ]] || die "untrusted directory: $1"
-}
-
-entry() {
-    find -P "$1" -mindepth 1 -maxdepth 1 -name "$2" -printf x -quit \
-        || die "cannot inspect $1"
-}
+ROOT
+    lhm_root_helpers 'install-cli'
+    cat <<'ROOT'
 
 take_lock() {
     local path=$1 found fd

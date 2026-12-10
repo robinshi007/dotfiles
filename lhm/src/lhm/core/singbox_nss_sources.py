@@ -27,7 +27,12 @@ _DROP_INS = (
     "/lib/userdb",
 )
 _ARCH = {"x86_64": ("amd64", "x86_64-linux-gnu"), "aarch64": ("arm64", "aarch64-linux-gnu")}
-_RELEASES = {"12": ("bookworm", "252", "36"), "13": ("trixie", "257", "41")}
+_RELEASES = {
+    ("debian", "12"): ("bookworm", "252", "36", r"(?:~|\+)deb12u[0-9]+"),
+    ("debian", "13"): ("trixie", "257", "41", r"(?:~|\+)deb13u[0-9]+"),
+    ("ubuntu", "22.04"): ("jammy", "249", "35", r"ubuntu[0-9]+(?:\.[0-9]+)*"),
+    ("ubuntu", "24.04"): ("noble", "255", "39", r"ubuntu[0-9]+(?:\.[0-9]+)*"),
+}
 _PROVIDER = "io.systemd.DynamicUser"
 _USERDB = "/run/systemd/userdb"
 _MANAGER_DIR = "/run/systemd"
@@ -153,23 +158,20 @@ def _rules(data: bytes) -> tuple[_Rule, ...]:
     return tuple((db, config[db]) for db in _DATABASES if db in config)
 
 
-def _release(data: bytes) -> tuple[str, str, str]:
+def _release(data: bytes) -> tuple[str, str, str, str]:
     fields: dict[bytes, str] = {}
     for line in data.split(b"\n"):
         key, _, value = line.partition(b"=")
         if key in (b"ID", b"VERSION_ID", b"VERSION_CODENAME"):
-            if key in fields or not re.fullmatch(rb'(?:"[a-z0-9]+"|[a-z0-9]+)', value):
+            if key in fields or not re.fullmatch(rb'(?:"[a-z0-9.]+"|[a-z0-9.]+)', value):
                 raise SourceError("unsupported Debian os-release")
             fields[key] = value.strip(b'"').decode("ascii")
+    distro = fields.get(b"ID", "")
     release = fields.get(b"VERSION_ID", "")
-    supported = _RELEASES.get(release)
-    if (
-        supported is None
-        or fields.get(b"ID") != "debian"
-        or fields.get(b"VERSION_CODENAME") != supported[0]
-    ):
+    supported = _RELEASES.get((distro, release))
+    if supported is None or fields.get(b"VERSION_CODENAME") != supported[0]:
         raise SourceError("systemd NSS is restricted to supported Debian releases")
-    return release, supported[1], supported[2]
+    return release, supported[1], supported[2], supported[3]
 
 
 def _versions(status: bytes, arch: bytes) -> dict[bytes, str]:
@@ -242,7 +244,7 @@ class _Build:
 def _build(root: int, etc: int, lib: str) -> _Build:
     release_path = "/usr/lib/os-release"
     data, release_info = _file(root, release_path, 64 * 1024)
-    release, manager, libc = _release(data)
+    release, manager, libc, revision = _release(data)
     try:
         override = os.stat("os-release", dir_fd=etc, follow_symlinks=False)
     except FileNotFoundError:
@@ -254,14 +256,18 @@ def _build(root: int, etc: int, lib: str) -> _Build:
                 "os-release", dir_fd=etc
             ) not in ("../usr/lib/os-release", release_path):
                 raise SourceError("unsupported Debian os-release alias")
-        elif _release(_read(etc, "os-release", 64 * 1024)[0]) != (release, manager, libc):
+        elif _release(_read(etc, "os-release", 64 * 1024)[0]) != (
+            release,
+            manager,
+            libc,
+            revision,
+        ):
             raise SourceError("conflicting Debian os-release files")
     arch, triplet = _ARCH[os.uname().machine]
     status_path = "/var/lib/dpkg/status"
     status, status_info = _file(root, status_path, 32 * 1024 * 1024)
     versions = _versions(status, arch.encode("ascii"))
     version = versions[b"systemd"]
-    revision = rf"(?:~|\+)deb{release}u[0-9]+"
     if (
         versions[b"libnss-systemd"] != version
         or not re.fullmatch(rf"{manager}(?:\.[0-9]+)*-[0-9]+(?:{revision})?", version)

@@ -205,11 +205,15 @@ def _fork_chmod(
     with ExitStack() as fds:
         read_fd, write_fd = os.pipe2(os.O_CLOEXEC | os.O_NONBLOCK)
         fds.callback(os.close, read_fd)
-        fds.callback(os.close, write_fd)
-        pid = os.fork()
+        try:
+            pid = os.fork()
+        except BaseException:
+            os.close(write_fd)
+            raise
         if pid == 0:
             _chmod_child(fd, mode, expected, account, write_fd, lock_fd)
             os._exit(1)
+        os.close(write_fd)
         poll = select.poll()
         child: int | None = None
         try:
@@ -239,8 +243,13 @@ def _fork_chmod(
             raise
         if os.WIFSIGNALED(status) and os.WTERMSIG(status) == signal.SIGALRM:
             raise TimeoutError(errno.ETIMEDOUT, "SSH chmod child timed out")
-        receipt = os.read(read_fd, _RECEIPT.size + 1)
-        if status != 0 or len(receipt) != _RECEIPT.size:
+        if status != 0:
+            raise SshPermissionsError("SSH chmod child did not report a result")
+        try:
+            receipt = os.read(read_fd, _RECEIPT.size + 1)
+        except BlockingIOError as exc:
+            raise SshPermissionsError("SSH chmod child did not report a result") from exc
+        if len(receipt) != _RECEIPT.size:
             raise SshPermissionsError("SSH chmod child did not report a result")
         code, ctime = _RECEIPT.unpack(receipt)
         if code in _TRANSIENT:

@@ -605,6 +605,13 @@ def _provision(runner: Runner, root: int, etc: int, state: _State) -> list[StepR
             or isinstance(exc, _InventoryTimeout)
             or not _discard_unactivated(runner, root, etc, fd, state)
         )
+        if backup and not retained:
+            try:
+                os.unlink(backup, dir_fd=etc)
+                os.fsync(etc)
+                backup = ""
+            except OSError:
+                pass
         evidence = f"; inspect {_SWAP} and {_FSTAB}; no swap was disabled" if retained else ""
         if backup:
             evidence += f"; backup: {_FSTAB.with_name(backup)}"

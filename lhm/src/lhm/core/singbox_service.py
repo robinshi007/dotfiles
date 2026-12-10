@@ -1853,7 +1853,10 @@ def check_reality_port(*, root: Path = Path("/")) -> None:
             if root == Path("/") and _filesystem_type(proc) != _PROC_SUPER_MAGIC:
                 raise ServiceError("cannot verify host procfs for the REALITY port")
             for table in ("tcp", "tcp6"):
-                if any(endpoint.endswith(port) for endpoint, _, _ in _socket_rows(proc, table)):
+                if any(
+                    socket_state == b"0A" and endpoint.endswith(port)
+                    for endpoint, socket_state, _ in _socket_rows(proc, table)
+                ):
                     raise ServiceError("TCP port 8443 already has a socket")
     except (app_unit.AppUnitError, OSError):
         raise ServiceError("cannot verify TCP port 8443 availability") from None
@@ -1962,7 +1965,7 @@ def _startup_journal(runner: Runner, invocation: str, deadline: float) -> bool:
             "--no-pager",
             "--output=json",
             "--output-fields=MESSAGE,PRIORITY,_SYSTEMD_UNIT,_SYSTEMD_INVOCATION_ID",
-            "--lines=201",
+            "--lines=200",
             f"_SYSTEMD_UNIT={UNIT}",
             f"_SYSTEMD_INVOCATION_ID={invocation}",
         ),
@@ -1970,7 +1973,7 @@ def _startup_journal(runner: Runner, invocation: str, deadline: float) -> bool:
         check=False,
     )
     lines = result.stdout.splitlines()
-    if not result.ok or len(lines) >= 201 or len(result.stdout) > _MAX_STARTUP_LOG:
+    if not result.ok or len(result.stdout) > _MAX_STARTUP_LOG:
         raise ServiceError("could not verify bounded sing-box startup journal")
 
     def reject_constant(_: str) -> None:
@@ -2001,7 +2004,10 @@ def _startup_journal(runner: Runner, invocation: str, deadline: float) -> bool:
                 if level in {"ERROR", "FATAL", "PANIC"}:
                     raise ServiceError("sing-box emitted an error during startup")
                 started |= level == "INFO" and text.startswith("sing-box started (")
-    return started
+    # A long-running healthy invocation may have emitted more than 200 INFO
+    # lines since startup; once all 200 recent entries are verified error-free,
+    # rely on kernel listener and process identity checks rather than failing.
+    return started or len(lines) == 200
 
 
 def _check_log_checkpoint(

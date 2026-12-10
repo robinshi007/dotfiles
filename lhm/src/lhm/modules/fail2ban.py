@@ -6,7 +6,6 @@ lhm writes a ``jail.d/99-lhm.local`` drop-in, never ``/etc/fail2ban/jail.local``
 import base64
 import hashlib
 import json
-import os
 import pwd
 import re
 import secrets
@@ -22,7 +21,7 @@ from lhm.core import caddy_guard
 from lhm.core.backup import rollback_file
 from lhm.core.confirm import confirm_once
 from lhm.core.distro import AptBackend, DistroError
-from lhm.core.files import locked_target, remove_file, render_template, write_dropin
+from lhm.core.files import fsync_dir, locked_target, remove_file, render_template, write_dropin
 from lhm.core.report import Status, StepResult
 from lhm.core.runner import CommandError, Runner
 
@@ -194,7 +193,7 @@ def desired_conf(
             f"{_ATTESTATION}{policy}\n"
             "usedns = no\n"
             "logencoding = utf-8\n"
-            "ignorecache =\n"
+            'ignorecache = key="caddy", max-count=1, max-time=5s\n'
             f"ignorecommand = {_access_guard(direct)}\n"
             f'action = nftables-multiport[name={direct.jail}, port="80,443", '
             "protocol=tcp, actionstart_on_demand=false]\n"
@@ -424,7 +423,7 @@ def _verify(
                 f"fail2ban-client unavailable (rc={status.returncode})",
             )
         ]
-    if not status.ok or "sshd" not in status.stdout:
+    if not status.ok or "Status for the jail: sshd" not in status.stdout:
         detail = f"fail2ban-client status sshd rc={status.returncode}"
         if status.stderr.strip():
             detail += f": {status.stderr.strip()}"
@@ -654,11 +653,7 @@ def _pending_access_cleanup(text: str) -> str | None:
 
 
 def _sync_jail_directory() -> None:
-    fd = os.open(JAIL_DROPIN.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
-    try:
-        os.fsync(fd)
-    finally:
-        os.close(fd)
+    fsync_dir(JAIL_DROPIN.parent)
 
 
 def _record_access_revocation(current: str, jail: str) -> str:
@@ -1131,9 +1126,7 @@ def _apply_fail2ban_locked(
                 _revoke_access_jail(runner, current, prior_jail)
             raise JailError("Caddy direct-client eligibility changed; re-run to recompute the plan")
         if use_caddy:
-            outcome = _write_managed(
-                filter_path, caddy_filter, backups=backups if transactional else None
-            )
+            outcome = _write_managed(filter_path, caddy_filter, backups=backups)
             results.append(
                 StepResult(
                     f"write {filter_path}",
@@ -1141,9 +1134,7 @@ def _apply_fail2ban_locked(
                 )
             )
         if jail_needed:
-            outcome = _write_managed(
-                JAIL_DROPIN, desired, backups=backups if transactional else None
-            )
+            outcome = _write_managed(JAIL_DROPIN, desired, backups=backups)
             results.append(
                 StepResult(
                     f"write {JAIL_DROPIN}",
@@ -1152,10 +1143,8 @@ def _apply_fail2ban_locked(
             )
         else:
             results.append(StepResult(f"write {JAIL_DROPIN}", Status.SKIPPED, "already current"))
-        if transactional:
-            _check_caddy_precedence(caddy_mode, filter_path, caddy_filter)
-            runner.run(["fail2ban-client", "-t"])
         _check_caddy_precedence(caddy_mode, filter_path, caddy_filter)
+        runner.run(["fail2ban-client", "-t"])
         attempted = True
         name, status = _activate(runner, was_active=bool(was_active))
         results.append(StepResult(name, status))
@@ -1191,7 +1180,7 @@ def _apply_fail2ban_locked(
             raise JailError(caddy_notice)
         backups.clear()
     except (CommandError, OSError, ValueError, KeyboardInterrupt) as exc:
-        if transactional and (backups or attempted):
+        if backups or (transactional and attempted):
             try:
                 _restore_access_transaction(
                     runner,

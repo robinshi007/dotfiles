@@ -9,11 +9,38 @@ SINCE=$(cat "$STATE_FILE" 2>/dev/null || date -u '+%Y-%m-%d %H:%M:%S' -d '1 hour
 NOW=$(date -u '+%Y-%m-%d %H:%M:%S')
 
 ERRS=$(journalctl --since "$SINCE" --until "$NOW" -p err --no-pager -q | tail -n 50 || true)
-BANS=$(/usr/bin/fail2ban-client status sshd 2>/dev/null | sed -n 's/.*Currently banned:[[:space:]]*//p' || echo 0)
+BANS=$(/usr/bin/fail2ban-client status sshd 2>/dev/null | sed -n 's/.*Currently banned:[[:space:]]*//p' || true)
+case "$BANS" in
+    ''|*[!0-9]*) BANS=0 ;;
+esac
 
+DELIVERED=1
 if [ -n "$ERRS" ] || [ "$BANS" -gt 0 ]; then
-    PAYLOAD=$(printf '{"text": "lhm alert %s\\nssh port: %s, banned: %s\\nerrors:\\n%s"}' \
-        "$(hostname)" "${ssh_port}" "$BANS" "$(printf '%s' "$ERRS" | head -c 2000 | sed 's/"/\\"/g')")
-    curl -fsS -m 10 -H 'Content-Type: application/json' -d "$PAYLOAD" "$WEBHOOK_URL" >/dev/null || true
+    if ! LHM_WEBHOOK_URL="$WEBHOOK_URL" \
+        LHM_ALERT_HOST="$(hostname)" \
+        LHM_ALERT_PORT='${ssh_port}' \
+        LHM_ALERT_BANS="$BANS" \
+        LHM_ALERT_ERRS="$ERRS" \
+        /usr/bin/python3 -I - <<'PY' >/dev/null 2>&1; then
+import json, os, urllib.request
+host = os.environ["LHM_ALERT_HOST"]
+port = os.environ["LHM_ALERT_PORT"]
+bans = os.environ["LHM_ALERT_BANS"]
+errs = os.environ["LHM_ALERT_ERRS"][:2000]
+text = f"lhm alert {host}\nssh port: {port}, banned: {bans}\nerrors:\n{errs}"
+data = json.dumps({"text": text}).encode("utf-8")
+req = urllib.request.Request(
+    os.environ["LHM_WEBHOOK_URL"],
+    data=data,
+    headers={"Content-Type": "application/json"},
+    method="POST",
+)
+with urllib.request.urlopen(req, timeout=10):
+    pass
+PY
+        DELIVERED=0
+    fi
 fi
-mkdir -p "$(dirname "$STATE_FILE")" && echo "$NOW" > "$STATE_FILE"
+if [ "$DELIVERED" -eq 1 ]; then
+    mkdir -p "$(dirname "$STATE_FILE")" && echo "$NOW" > "$STATE_FILE"
+fi

@@ -7,19 +7,25 @@
 #   backup --target  -> timer active, one archived run with a sha256 manifest
 . /opt/scenarios/lib.sh
 
-echo "-- sandbox ssh --"
+echo "-- sandbox (refuse ssh, sandbox fail2ban if installed) --"
 run_lhm apply sandbox ssh
-expect_lhm_ok "apply sandbox ssh"
-dropin=/etc/systemd/system/ssh.service.d/99-lhm-sandbox.conf
-assert_file "$dropin" "sandbox drop-in written for ssh.service"
-assert_contains "$(cat "$dropin")" "ProtectHome=read-only" "ProtectHome=read-only (sshd key reads)"
-if out=$(systemd-analyze security ssh.service 2>&1); then
-    ok "systemd-analyze security ssh.service runs"
-    assert_contains "$out" "Overall exposure level" "exposure score reported"
+if [ "$LHM_RC" -ne 0 ]; then
+    ok "apply sandbox ssh refused to prevent SSH/sudo lockout"
 else
-    fail "systemd-analyze security ssh.service failed: $(printf '%s' "$out" | tail -n 2 | tr '\n' '|')"
+    fail "apply sandbox ssh should be refused"
 fi
-assert_eq "$(systemctl is-active ssh 2>&1)" "active" "ssh still runs under the sandbox"
+if systemctl show -p LoadState --value fail2ban.service 2>/dev/null | grep -qx loaded; then
+    run_lhm apply sandbox fail2ban
+    expect_lhm_ok "apply sandbox fail2ban"
+    dropin=/etc/systemd/system/fail2ban.service.d/99-lhm-sandbox.conf
+    assert_file "$dropin" "sandbox drop-in written for fail2ban.service"
+    if out=$(systemd-analyze security fail2ban.service 2>&1); then
+        ok "systemd-analyze security fail2ban.service runs"
+        assert_contains "$out" "Overall exposure level" "exposure score reported"
+    else
+        fail "systemd-analyze security fail2ban.service failed: $(printf '%s' "$out" | tail -n 2 | tr '\n' '|')"
+    fi
+fi
 
 echo "-- logging --"
 run_lhm apply logging

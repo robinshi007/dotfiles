@@ -55,6 +55,21 @@ def validate_target(value: str) -> Path:
     resolved = target.resolve(strict=False)
     if resolved == Path("/"):
         raise TargetError("refusing backup target '/': use a dedicated directory")
+    for shared in (
+        Path("/tmp"),
+        Path("/var"),
+        Path("/var/tmp"),
+        Path("/var/backups"),
+        Path("/var/lib"),
+        Path("/usr"),
+        Path("/opt"),
+        Path("/srv"),
+        Path("/run"),
+    ):
+        if resolved == shared:
+            raise TargetError(
+                f"refusing backup target {value!r}: use a dedicated subdirectory under {shared}"
+            )
     for guarded in (Path("/home"), Path("/etc")):
         if resolved == guarded or guarded in resolved.parents:
             raise TargetError(

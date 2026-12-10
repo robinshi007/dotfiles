@@ -174,7 +174,7 @@ def admin_effective_config(
             if option in config:
                 raise AdminSshConfigError(f"duplicate effective {_RAW_OPTIONS[option]} setting")
             config[option] = value
-        elif option == "allowusers" and option in config:
+        elif option in {"allowusers", "port"} and option in config:
             config[option] = f"{config[option]} {value.strip()}"
         else:
             config[option] = value.strip()

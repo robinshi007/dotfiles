@@ -282,4 +282,18 @@ for mode in setup collect; do
     assert_no_paths "$tree" "$home" -name '.dot-sync.*' -print
 done
 
+# Publish-time failure must clean up empty parent directories created during staging.
+fresh
+mkdir -p -- "$tree/freshdir/nested"
+printf payload >"$tree/freshdir/nested/item"
+cat >"$base/bin/ln" <<'EOF'
+#!/usr/bin/env bash
+printf 'Injected publish failure\n' >&2
+exit 1
+EOF
+chmod +x -- "$base/bin/ln"
+PATH=$base/bin:$PATH reject 'Injected publish failure' setup -r
+assert_missing "$home/.freshdir"
+assert_no_paths "$tree" "$home" -name '.dot-sync.*' -print
+
 printf 'PASS: isolated dotfile sync\n'

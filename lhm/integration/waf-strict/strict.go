@@ -66,6 +66,8 @@ func Client(timeout time.Duration) *http.Client {
 		Transport: &http.Transport{
 			DisableCompression:     true,
 			MaxResponseHeaderBytes: maxResponseBytes,
+			MaxIdleConns:           32,
+			MaxIdleConnsPerHost:    16,
 			IdleConnTimeout:        30 * time.Second,
 		},
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },

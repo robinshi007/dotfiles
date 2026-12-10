@@ -479,6 +479,7 @@ def _verified_probe(
         config,
         expected_process=(generation.pid, generation.invocation_id),
         expected_ids=ids,
+        wait_for_listener=True,
     )
     process = result.process
     if (

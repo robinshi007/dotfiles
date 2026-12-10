@@ -85,6 +85,7 @@ def install(tmp_path: Path) -> Install:
     for name in ("scripts", "src/lhm/core", "src/lhm/modules", "templates"):
         (project / name).mkdir(parents=True)
     script = Path(shutil.copy2(SCRIPT, project / "scripts"))
+    shutil.copy2(SCRIPT.with_name("_install_common.sh"), project / "scripts/_install_common.sh")
     sources = project / "src/lhm"
     (sources / "__init__.py").touch()
     shutil.copyfile(PROJECT / "src/lhm/core/apt_runtime.py", sources / "core/apt_runtime.py")

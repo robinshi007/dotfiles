@@ -81,9 +81,13 @@ dot_backup() (
 )
 
 dot_apply() (
-    local rel from to stage metadata
-    local -a staged=() destinations=()
-    trap 'for stage in "${staged[@]}"; do rm -f -- "$stage/file"; rmdir -- "$stage"; done' EXIT
+    umask 022
+    local rel from to stage metadata dir
+    local -a staged=() destinations=() created_dirs=()
+    trap '
+        for stage in "${staged[@]}"; do rm -f -- "$stage/file"; rmdir -- "$stage" 2>/dev/null || true; done
+        for ((idx=${#created_dirs[@]}-1; idx>=0; idx--)); do rmdir -- "${created_dirs[$idx]}" 2>/dev/null || true; done
+    ' EXIT
 
     # Stage all copies before replacing any file. A failed copy leaves originals intact.
     for rel in "${pending[@]}"; do
@@ -94,7 +98,18 @@ dot_apply() (
             from=$home/$rel to=$tree/${mapped[$rel]}
         fi
         if [[ ${actions[$rel]} == create ]]; then
-            mkdir -p -- "${to%/*}"
+            dir=${to%/*}
+            if [[ ! -d $dir ]]; then
+                local cur=$dir missing=()
+                while [[ ! -d $cur && $cur != / && $cur != . ]]; do
+                    missing+=("$cur")
+                    cur=${cur%/*}
+                done
+                mkdir -p -- "$dir"
+                for ((idx=${#missing[@]}-1; idx>=0; idx--)); do
+                    created_dirs+=("${missing[$idx]}")
+                done
+            fi
         else
             dot_verify_target "$rel" "$to"
         fi
@@ -102,7 +117,9 @@ dot_apply() (
         staged+=("$stage")
         destinations+=("$to")
         cp -- "$from" "$stage/file"
-        if [[ ${actions[$rel]} == replace ]]; then
+        if [[ ${actions[$rel]} == create ]]; then
+            chmod go-w -- "$stage/file"
+        else
             chmod u+w -- "$stage/file"
             # GNU cp's mode preservation includes the access ACL.
             cp --attributes-only --preserve=mode,ownership -- "$to" "$stage/file"
@@ -130,6 +147,7 @@ dot_apply() (
         fi
         dot_ok "Applied: $(printf '%q' "$to")"
     done
+    created_dirs=()
 )
 
 dot_main() {

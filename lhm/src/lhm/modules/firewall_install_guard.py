@@ -372,7 +372,12 @@ def _admit(stream: TextIO, environ: Mapping[str, str], root: Path) -> None:
     for tool in ("dpkg-divert", "dpkg-statoverride"):
         result = _query(f"/usr/bin/{tool}", "--list", env=environ)
         empty = tool == "dpkg-statoverride" and result.returncode == 1 and not result.stdout
-        if (result.returncode and not empty) or result.stderr or "/ufw" in result.stdout:
+        if (
+            (result.returncode and not empty)
+            or result.stderr
+            or "/ufw" in result.stdout
+            or "/20-ufw.conf" in result.stdout
+        ):
             raise AdmissionError(f"unverified or residual UFW entries in {tool}")
     _require_safe_triggers(archive, environ)
     _require_no_preseed(environ, root)

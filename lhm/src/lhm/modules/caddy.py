@@ -10,7 +10,7 @@ import stat
 import struct
 import tempfile
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
 from time import monotonic
@@ -1027,7 +1027,11 @@ def _publish(
             boot_enable = _BootEnable.snapshot(current, fragment)
             try:
                 runner.run(["systemctl", "enable", "--no-reload", UNIT])
-            finally:
+            except BaseException:
+                with suppress(OSError):
+                    boot_enable.mark_created()
+                raise
+            else:
                 boot_enable.mark_created()
             # Track the new link before the reload can learn an unsafe unit.
             runner.run(["systemctl", "daemon-reload"])

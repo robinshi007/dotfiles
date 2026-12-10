@@ -40,7 +40,8 @@ def parse_allow(value: str) -> str:
 
 
 INBOUND_ALLOW_ACTIONS = frozenset({"ALLOW", "ALLOW IN"})
-INBOUND_BLOCK_ACTIONS = frozenset({"DENY", "DENY IN", "REJECT", "REJECT IN", "LIMIT", "LIMIT IN"})
+INBOUND_DENY_ACTIONS = frozenset({"DENY", "DENY IN", "REJECT", "REJECT IN"})
+INBOUND_BLOCK_ACTIONS = INBOUND_DENY_ACTIONS | frozenset({"LIMIT", "LIMIT IN"})
 
 
 def _rule_covers(existing: checks.UfwRule, rule: str, family: Family) -> bool:
@@ -605,12 +606,14 @@ def _plan_firewall(
                             "firewall", Status.FAIL, "SSH listener ports changed; no changes made"
                         )
                     ]
+            current_status = _ufw_status(runner)
             if (
-                settings is None
+                current_status != status
+                or settings is None
                 or firewall_ufw.settings(runner) != settings
                 or _local_ipv6_capability() != ("enabled" if 6 in families else "disabled")
                 or (not enabled and _first_enable_problem(runner, settings))
-                or _ordering_problem(runner, status, rules, families, active=enabled)
+                or _ordering_problem(runner, current_status, rules, families, active=enabled)
             ):
                 return [
                     StepResult("firewall", Status.FAIL, "UFW evidence changed; no changes made")
@@ -762,7 +765,6 @@ def _audit_status_family(entry: checks.UfwRule) -> Family | None:
 
 
 def _status_denies_ssh(status: checks.UfwStatus, family: Family) -> bool:
-    target = f"{SSH_RULE} (v6)" if family == 6 else SSH_RULE
     for entry in status.rules:
         if entry.action not in INBOUND_ALLOW_ACTIONS | INBOUND_BLOCK_ACTIONS:
             continue
@@ -770,11 +772,7 @@ def _status_denies_ssh(status: checks.UfwStatus, family: Family) -> bool:
         if entry_family is not None and entry_family != family:
             continue
         if _port_may_intersect(entry, SSH_RULE):
-            return (
-                entry.action in {"DENY", "DENY IN"}
-                and entry.to == target
-                and _rule_covers(entry, SSH_RULE, family)
-            )
+            return entry.action in INBOUND_DENY_ACTIONS and _rule_covers(entry, SSH_RULE, family)
     return False
 
 

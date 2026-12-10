@@ -6,8 +6,9 @@ import logging
 import sys
 from contextlib import nullcontext, redirect_stdout
 from pathlib import Path
-from typing import Any, Callable, Literal
+from typing import Any, Callable
 
+from lhm import checkers as checkers_module
 from lhm.core import checks, colors, waf_policy
 from lhm.core.backup import backup_file, newest_backup, rollback_file
 from lhm.core.colors import Color
@@ -529,10 +530,16 @@ def _query_ssh(runner: Runner) -> QueryTable:
     payload["dropin_current"] = state["dropin_current"]
     payload.update(user_fields)
     rows = [[key, payload[key]] for key in keys]
+    expected_port = str(state.get("expected_port", ssh_module.DEFAULT_PORT))
     row_colors = []
     for key in keys:
         value = payload[key]
-        ok = None if value == "unavailable" else SSHD_TARGETS[key](value)
+        if value == "unavailable":
+            ok = None
+        elif key == "port":
+            ok = value == expected_port
+        else:
+            ok = SSHD_TARGETS[key](value)
         row_colors.append([None, _judge(ok)])
     rows.append(["99-lhm drop-in", dropin_status])
     row_colors.append(dropin_color)
@@ -630,7 +637,7 @@ def _query_fail2ban(runner: Runner) -> QueryTable:
     ]
 
     sshd_targets = (
-        ("bantime", "14400"),
+        ("bantime", "28800"),
         ("maxretry", "3"),
         ("findtime", "1800"),
     )
@@ -948,216 +955,18 @@ def _query_all(
     return EXIT_OK
 
 
-def _check_updates(runner: Runner) -> tuple[bool | None, str]:
-    try:
-        state = updates_module.inspect(runner)
-    except DistroError as exc:
-        return None, f"cannot probe: {exc}"
-    problems: list[str] = []
-    unknown: list[str] = []
-    if state["installed"] is False:
-        problems.append("package missing")
-    elif state["installed"] is None:
-        unknown.append("package status unverified")
-    if state["apt_conf_current"] is None:
-        unknown.append(str(state.get("apt_policy_error", "security policy unverified")))
-    elif state["apt_conf_current"] is False:
-        problems.append(str(state.get("apt_policy_error", "effective security policy differs")))
-    if problems:
-        return False, ", ".join(problems)
-    if unknown:
-        return None, ", ".join(unknown)
-    return True, "security-only unattended upgrades"
+_check_updates = checkers_module.check_updates
+_check_ssh = checkers_module.check_ssh
+_check_firewall = checkers_module.check_firewall
+_check_fail2ban = checkers_module.check_fail2ban
+_check_sysctl = checkers_module.check_sysctl
+_check_sandbox = checkers_module.check_sandbox
+_check_logging = checkers_module.check_logging
+_check_audit = checkers_module.check_audit
+_check_alert = checkers_module.check_alert
+_check_backup = checkers_module.check_backup
 
-
-def _check_ssh(runner: Runner) -> tuple[bool, str]:
-    state = ssh_module.inspect(runner)
-    problems = []
-    names = state["authorized_users"]
-    unverified = state["unverified_managed_keys"]
-    if names is None:
-        problems.append("99-lhm drop-in unreadable or unrecognized")
-    else:
-        if not names:
-            problems.append("no lhm-managed authorized users")
-        elif unverified is None:
-            problems.append("managed SSH keys not probed")
-        elif unverified:
-            problems.append("unverified managed SSH keys: " + ", ".join(unverified))
-        if not state["dropin_present"]:
-            problems.append("99-lhm drop-in missing")
-        elif not state["dropin_current"]:
-            problems.append("99-lhm drop-in differs")
-    effective = state["effective"]
-    if effective["port"] != str(ssh_module.DEFAULT_PORT):
-        problems.append(f"effective port {effective['port']}")
-    if effective["permitrootlogin"] != "no":
-        problems.append(f"permitrootlogin {effective['permitrootlogin']}")
-    if effective["passwordauthentication"] != "no":
-        problems.append(f"passwordauthentication {effective['passwordauthentication']}")
-    return not problems, ", ".join(problems) if problems else "key-only ssh on port 22345"
-
-
-def _check_firewall(runner: Runner) -> tuple[bool | None, str]:
-    state = firewall_module.inspect(runner)
-    if not state["available"]:
-        return None, "ufw status unavailable"
-    if not state["active"]:
-        return False, "ufw inactive"
-    problems = []
-    incoming = state["default_incoming"]
-    if incoming != "deny":
-        problems.append(f"default incoming {incoming or 'unknown'}")
-    ssh_allowed = state["ssh_allowed"]
-    if ssh_allowed is not True:
-        problems.append(str(state["ssh_detail"]))
-    if ssh_allowed is False or (incoming and incoming != "deny"):
-        return False, ", ".join(problems)
-    if ssh_allowed is None or not incoming:
-        return None, ", ".join(problems)
-    return True, f"active, deny incoming, {state['ssh_detail'] or 'ssh allowed'}"
-
-
-def _check_fail2ban(runner: Runner) -> tuple[bool, str]:
-    state = fail2ban_module.inspect(runner)
-    problems = []
-    if not state["installed"]:
-        problems.append("package missing")
-    if not state["jail_current"]:
-        problems.append("jail.d/99-lhm.local missing or differs")
-    if state["caddy_enabled"] and not state["caddy_filter_present"]:
-        if state["caddy_filter_present"] is None:
-            problems.append(f"caddy jail enabled but {state['caddy_filter']} unverifiable")
-        else:
-            problems.append("caddy jail enabled but filter.d/caddy-lhm.conf missing")
-    if state["installed"] and not state["dbfile_present"]:
-        if state["dbfile_present"] is None:
-            problems.append(f"dbfile at {state['dbfile']} unverifiable")
-        else:
-            # bantime.increment is silently inert without a dbfile.
-            problems.append(f"no dbfile at {state['dbfile']} (bantime.increment inert)")
-    if not state["active"]:
-        problems.append("fail2ban not active")
-    return not problems, ", ".join(problems) if problems else "sshd jail configured and active"
-
-
-def _check_sysctl() -> tuple[bool, str]:
-    state = sysctl_module.inspect()
-    problems = []
-    if not state["dropin_current"]:
-        problems.append("99-lhm.conf missing or differs")
-    for key, spec in state["spot_checks"].items():
-        if spec["current"] != spec["want"]:
-            problems.append(f"{key}={spec['current'] or 'unavailable'}")
-    return not problems, ", ".join(problems) if problems else "drop-in current, spot checks match"
-
-
-def _check_sandbox() -> tuple[bool, str]:
-    state = sandbox_module.inspect()
-    problems = [service for service, spec in state.items() if not spec["current"]]
-    if len(problems) == len(state):
-        return False, "no sandbox drop-ins present"
-    return not problems, (
-        "sandbox drop-ins current"
-        if not problems
-        else "differs: " + ", ".join(problems)
-    )
-
-
-def _check_logging(runner: Runner) -> tuple[bool | Literal["conflict"] | None, str]:
-    state = logging_module.inspect(runner)
-    problems: list[str] = []
-    unknown: list[str] = []
-    for current, unverified, problem in (
-        (
-            state["journald_current"],
-            "journald drop-in unreadable or malformed",
-            "journald drop-in missing or differs",
-        ),
-        (
-            state["merged_current"],
-            "merged on-disk journald policy unverified",
-            "merged on-disk journald policy differs",
-        ),
-        (
-            state["journal_persistent"],
-            "active persistent journal unverified",
-            "active journal is not persistent",
-        ),
-        (
-            state["logrotate_current"],
-            "logrotate config unreadable or malformed",
-            "logrotate config missing or differs",
-        ),
-    ):
-        if current is None:
-            unknown.append(unverified)
-        elif current is False:
-            problems.append(problem)
-    pending = state["activation_pending"]
-    if pending is None:
-        unknown.append("journald activation marker unreadable or malformed")
-    elif pending:
-        problems.append("journald activation pending")
-    if state["merged_current"] is False or state["journal_persistent"] is False:
-        return "conflict", ", ".join(problems + unknown)
-    if None in (state["journald_current"], state["logrotate_current"], pending):
-        return None, ", ".join(unknown + problems)
-    if problems:
-        return False, ", ".join(problems + unknown)
-    if unknown:
-        return None, ", ".join(unknown)
-    return True, "merged on-disk policy matches, active persistent journal observed, logrotate set"
-
-
-def _check_audit(runner: Runner) -> tuple[bool, str]:
-    state = audit_module.inspect(runner)
-    problems = []
-    if not state["installed"]:
-        problems.append("package missing")
-    if not state["active"]:
-        problems.append("auditd not active")
-    if not state["rules_current"]:
-        problems.append("99-lhm.rules missing or differs")
-    return not problems, ", ".join(problems) if problems else "auditd active, rules current"
-
-
-def _check_alert(runner: Runner) -> tuple[bool, str]:
-    state = alert_module.inspect(runner)
-    problems = []
-    if not state["script_present"]:
-        problems.append("alert script missing")
-    if not (state["timer_present"] and state["service_present"]):
-        problems.append("systemd units missing")
-    if not state["active"]:
-        problems.append("timer not active")
-    return not problems, ", ".join(problems) if problems else "alert timer active"
-
-
-def _check_backup(runner: Runner) -> tuple[bool, str]:
-    state = backup_module.inspect(runner)
-    problems = []
-    if not state["script_present"]:
-        problems.append("backup script missing")
-    if not (state["timer_present"] and state["service_present"]):
-        problems.append("systemd units missing")
-    if not state["active"]:
-        problems.append("timer not active")
-    return not problems, ", ".join(problems) if problems else "backup timer active"
-
-
-CHECKERS = {
-    "updates": _check_updates,
-    "ssh": _check_ssh,
-    "firewall": _check_firewall,
-    "fail2ban": _check_fail2ban,
-    "sysctl": lambda _runner: _check_sysctl(),
-    "sandbox": lambda _runner: _check_sandbox(),
-    "logging": _check_logging,
-    "audit": _check_audit,
-    "alert": _check_alert,
-    "backup": _check_backup,
-}
+CHECKERS = dict(checkers_module.CHECKERS)
 
 
 def _handle_check(args: argparse.Namespace, runner: Runner, as_json: bool) -> int:
@@ -1358,11 +1167,9 @@ def _run_module(
     if not runner.dry_run and not is_root():
         print("lhm: apply requires root (refusing; use --dry-run to plan)", file=sys.stderr)
         return EXIT_FAIL
-    # Keep progress separate from the terminal hardening results.
+    # Keep progress separate from the terminal hardening results and JSON output.
     hardening = name == "ssh" and options.get("command") == "ssh-hardening"
-    redirect_progress = (hardening and (as_json or not runner.dry_run)) or (
-        name in {"app-service", "swap"} and as_json
-    )
+    redirect_progress = as_json or (hardening and not runner.dry_run)
     try:
         with redirect_stdout(sys.stderr) if redirect_progress else nullcontext():
             if runner.dry_run:
@@ -1421,25 +1228,35 @@ def _handle_apply_all(args: argparse.Namespace, runner: Runner, as_json: bool) -
     if not runner.dry_run and not is_root():
         print("lhm: apply requires root (refusing; use --dry-run to plan)", file=sys.stderr)
         return EXIT_FAIL
+    progress_stream = sys.stderr if as_json else sys.stdout
     if runner.dry_run:
-        print("dry-run: no changes will be made")
+        print("dry-run: no changes will be made", file=progress_stream)
     if "ssh" not in options:
         print(
             "lhm: ssh skipped: pass --ssh-user NAME --key FILE to include it "
             "(ssh-hardening is never run without a key)",
             file=sys.stderr,
         )
+    all_results: list[StepResult] = []
     for name in APPLY_ALL_ORDER:
         module = resolve(name)
         if module is None:
+            if as_json and all_results:
+                print_steps(all_results, as_json=True)
             print(f"lhm: unknown module: {name}", file=sys.stderr)
             return EXIT_USAGE
         if name == "ssh" and name not in options:
             continue
-        print(f"== {name} ==", flush=True)
-        results = module.apply(runner, **options.get(name, {}))
-        print_steps(results, as_json=as_json)
+        print(f"== {name} ==", file=progress_stream, flush=True)
+        with redirect_stdout(sys.stderr) if as_json else nullcontext():
+            results = module.apply(runner, **options.get(name, {}))
+        if as_json:
+            all_results.extend(results)
+        else:
+            print_steps(results, as_json=False)
         if any(result.status is Status.ABORTED for result in results):
+            if as_json:
+                print_steps(all_results, as_json=True)
             print(
                 f"lhm: apply all aborted at '{name}'; earlier steps may already have changed "
                 "the system; exit 3",
@@ -1447,12 +1264,16 @@ def _handle_apply_all(args: argparse.Namespace, runner: Runner, as_json: bool) -
             )
             return EXIT_ABORT
         if any(result.status is Status.FAIL for result in results):
+            if as_json:
+                print_steps(all_results, as_json=True)
             print(
                 f"lhm: apply all stopped at '{name}' (FAIL); "
                 "inspect the failed step and use 'lhm rollback FILE' where a path is named",
                 file=sys.stderr,
             )
             return EXIT_FAIL
+    if as_json:
+        print_steps(all_results, as_json=True)
     return EXIT_OK
 
 
