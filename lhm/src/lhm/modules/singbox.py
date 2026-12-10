@@ -9,7 +9,7 @@ import re
 import stat
 import tempfile
 from collections.abc import Iterator
-from contextlib import contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass, replace
 from ipaddress import IPv4Address
 from pathlib import Path
@@ -714,11 +714,12 @@ def _preflight(
 
     runtime, plan = None, None
     if mode == "service":
+        service.require_identity_policy(root=_FS_ROOT)
         runtime = _runtime(runner, owned=receipt is not None)
         if generate:
             if receipt is not None or _present(_canonical_config()):
                 raise SingboxError("refusing to adopt an unmanaged service or canonical config")
-            service.check_config_destination(root=_FS_ROOT)
+            service.preflight_generated_config(runner, root=_FS_ROOT)
         elif action == "uninstall" and receipt is not None:
             service.verify_uninstall(runner, root=_FS_ROOT)
         elif action == "install" or (action in {"update", "configure"} and receipt is not None):
@@ -788,6 +789,8 @@ def _operation(
     runner: Runner, action: str, mode: str, config: Path | None, domains: tuple[str, str] | None
 ) -> tuple[_Installed, _DomainState | None]:
     _guard(mode)
+    if mode == "service":
+        service.require_identity_policy(root=_FS_ROOT)
     if mode == "service" and _present(_profile_stage()):
         raise SingboxError("unresolved service profile staging; inspect it before retrying")
     profile = _profile_receipt() if mode == "service" else None
@@ -1139,6 +1142,8 @@ def _install(
         )
         if current != (installed, domain):
             raise SingboxError("service state changed during config verification")
+        _guard(mode)
+        service.recheck_identity(runner, root=_FS_ROOT)
         _begin("install", mode, installed, receipt, profile=profile)
         if installed.runtime is None:
             raise SingboxError("missing prior service runtime")
@@ -1163,6 +1168,8 @@ def _install(
         raise SingboxError("installation state changed during artifact staging")
     if profile is not None and plan is not None:
         receipt = _profile_candidate(receipt, profile, log=plan._log)
+    _guard(mode)
+    service.recheck_identity(runner, root=_FS_ROOT)
     _begin("install", mode, installed, receipt, profile=profile)
     result = _publish_install(runner, mode, plan, payload, receipt, domain, profile)
     _remove(_pending(mode))
@@ -1226,6 +1233,8 @@ def _install_fresh_profile(
     payload, candidate = _acquire()
     if _operation(runner, "install", mode, None, state.domains) != (installed, state):
         raise SingboxError("installation state changed during artifact staging")
+    _guard(mode)
+    service.recheck_identity(runner, root=_FS_ROOT)
     content = singbox_profile.generate_config()
     reality_receipt = None
     if reality is not None and address is not None:
@@ -1244,6 +1253,8 @@ def _install_fresh_profile(
     )
     candidate = _profile_candidate(candidate, profile, log=None)
     staged = replace(state, paths=profile.paths)
+    _guard(mode)
+    service.recheck_identity(runner, root=_FS_ROOT)
     try:
         _begin("install", mode, installed, candidate, profile=profile, stage_profile=True)
         with _staged_profile_config(content) as source:
@@ -1628,6 +1639,7 @@ def _update(
         else None
     )
     old_history = versions.encode(plan.stored, mode) if plan.stored is not None else None
+    service.recheck_identity(runner, root=_FS_ROOT)
     _begin(
         action,
         mode,
@@ -1853,6 +1865,7 @@ def lifecycle(
 ) -> list[StepResult]:
     """Install, configure, update, or uninstall exactly one LHM-owned mode."""
     name = f"sing-box {action}"
+    scope = ExitStack()
     try:
         if action not in ("install", "configure", "update", "uninstall"):
             raise SingboxError("expected install, configure, update, or uninstall")
@@ -1879,17 +1892,66 @@ def lifecycle(
                 raise SingboxError("domain flags require service install without --config")
             domains = validate_domains(domains)
         if runner.dry_run or not mutations_allowed():
-            return [
-                StepResult(
-                    name,
-                    Status.PLANNED,
-                    _plan(action, mode, config, domains, rollback=rollback, reality=reality),
-                )
-            ]
+            detail = _plan(action, mode, config, domains, rollback=rollback, reality=reality)
+            if mode != "client":
+                detail += "; conditional: systemd NSS identity evidence is not verified in dry-run"
+            return [StepResult(name, Status.PLANNED, detail)]
         if not is_root():
             raise SingboxError("root is required; use --dry-run to preview the plan")
 
         selected = _select(mode)
+        identity = None
+        if selected == "service":
+            # Do not call _operation here: systemctl show of a named unit can implicitly load it.
+            _guard(selected)
+            backend = _receipt(selected)
+            prior_profile = _profile_receipt()
+            identity = service.prepare_identity(
+                runner,
+                root=_FS_ROOT,
+                owned_digest=backend.unit if backend else None,
+                config=config,
+                require_config=action == "install" and domains is None,
+                allow_reality=bool(prior_profile and prior_profile.reality),
+                ownership_only=action == "uninstall"
+                and backend is not None
+                and prior_profile is None,
+                bind_config=action == "install",
+            )
+            if identity is not None:
+                if backend is not None:
+                    _assert_owned(selected, backend)
+                if not confirm_once(
+                    [
+                        _plan(
+                            action,
+                            selected,
+                            config,
+                            domains or (prior_profile.domains if prior_profile else None),
+                            rollback=rollback,
+                            reality=reality,
+                        ),
+                        "Conditional plan: acknowledge that no external identity or membership "
+                        "source is in use, even if it is currently offline.",
+                        f"Reserve {service.USER}, UID {identity.uid} and GID {identity.gid} "
+                        "exclusively for this unit; ensure there are no concurrent identity, "
+                        "provider or unit changes, or other uses of this name or these IDs.",
+                        "The identity check can load unit definitions and update PID 1 dependency "
+                        "metadata and caches. The check does not start, enable or reload units. "
+                        "If the check succeeds, apply the plan above.",
+                    ],
+                    allow_bypass=False,
+                ):
+                    return [StepResult(name, Status.ABORTED, "confirmation declined")]
+                _guard(selected)
+                # Initial proof + guards through lifecycle commit, including up to
+                # three provisioning proofs and one extra generated-profile proof.
+                max_proofs = {"install": 8 if domains else 7, "update": 5}.get(action, 3)
+                scope.enter_context(
+                    service.authorize_identity(
+                        runner, _FS_ROOT, identity, confirmed=True, max_proofs=max_proofs
+                    )
+                )
         prior, profile = _operation(runner, action, selected, config, domains)
         if (
             reality is not None
@@ -1918,6 +1980,7 @@ def lifecycle(
         if action == "update":
             if prior.receipt is None:
                 raise SingboxError("missing installed sing-box ownership receipt")
+            service.recheck_identity(runner, root=_FS_ROOT)
             version_plan = _version_plan(selected, prior.receipt, rollback=rollback)
         if detail := _satisfied(action, prior, version_plan.latest if version_plan else None):
             if prior.runtime is not None:
@@ -1939,7 +2002,7 @@ def lifecycle(
             ):
                 raise SingboxError("version history changed during verification")
             return [StepResult(name, Status.SKIPPED, detail)]
-        if not confirm_once(
+        if identity is None and not confirm_once(
             [
                 _plan(
                     action,
@@ -1954,6 +2017,21 @@ def lifecycle(
         ):
             return [StepResult(name, Status.ABORTED, "confirmation declined")]
 
+        if action == "install" and selected == "service":
+            if _operation(runner, action, selected, config, domains) != (prior, profile):
+                raise SingboxError("installed state changed; rerun to review the new plan")
+
+        service.recheck_identity(runner, root=_FS_ROOT)
+        if identity is not None:
+            # Keep a full window for each proof after we create the lifecycle lock.
+            remaining = 1  # Under the lifecycle lock.
+            if action in ("install", "update"):
+                remaining += 1  # After staging, before the transaction.
+            if action == "install" and prior.receipt is None:
+                remaining += 3 if identity.proof is None else 1  # Account provisioning.
+                if profile is not None and profile.receipt is None:
+                    remaining += 1  # After generating profile credentials.
+            service.require_identity_recheck_budget(remaining)
         _directory(STATE_DIR, create=True)
         # Use the same lock for inference and both modes; no mutation before consent.
         with (
@@ -1962,6 +2040,8 @@ def lifecycle(
         ):
             if _select(mode) != selected:
                 raise SingboxError("installed modes changed; rerun to review the new plan")
+            _guard(selected)
+            service.recheck_identity(runner, root=_FS_ROOT)
             current, checked_profile = _operation(runner, action, selected, config, domains)
             if (current, checked_profile) != (prior, profile):
                 raise SingboxError("installed state changed; rerun to review the new plan")
@@ -2000,3 +2080,5 @@ def lifecycle(
             ]
     except _ERRORS as exc:
         return [StepResult(name, Status.FAIL, str(exc))]
+    finally:
+        scope.close()

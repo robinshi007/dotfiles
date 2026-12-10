@@ -612,6 +612,13 @@ class ServiceHost:
 @pytest.fixture
 def service_host(host: Path, releases: Releases, monkeypatch: pytest.MonkeyPatch) -> ServiceHost:
     fake = ServiceHost(host)
+    (host / "etc").mkdir(mode=0o755)
+    (host / "etc/nsswitch.conf").write_text(
+        "passwd: files\ngroup: files\nshadow: files\ngshadow: files\n"
+    )
+    (host / "etc/nsswitch.conf").chmod(0o600)
+    monkeypatch.setattr(singbox.service, "_ROOT_UID", os.geteuid())
+    monkeypatch.setattr(singbox.service.app_identity, "_ROOT_UID", os.geteuid())
     monkeypatch.setattr(singbox.service, "preflight", fake.preflight)
     monkeypatch.setattr(singbox.service, "provision", fake.provision)
     monkeypatch.setattr(singbox.service, "verify", fake.verify)
@@ -624,7 +631,8 @@ def service_host(host: Path, releases: Releases, monkeypatch: pytest.MonkeyPatch
 
 def test_service_install_reinstall_and_uninstall_order(service_host: ServiceHost) -> None:
     fake = service_host
-    assert fake.lifecycle("install") is Status.CHANGED
+    (result,) = singbox.lifecycle(Runner(exec_fn=fake.run), action="install", mode="service")
+    assert result.status is Status.CHANGED, result.detail
     assert fake.events == ["provision", "daemon-reload", "enable", "ready"]
     assert fake.active == "active" and fake.enabled == "enabled"
     assert not singbox.CLIENT_BINARY.exists()

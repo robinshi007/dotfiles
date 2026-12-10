@@ -7,11 +7,11 @@ import os
 import stat
 import subprocess
 import sys
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Collection, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import replace
 from functools import partial
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import BinaryIO
 from uuid import UUID
 
@@ -25,10 +25,13 @@ from lhm.core import (
     app_unit,
     singbox_artifact,
     singbox_display,
+    singbox_nss_sources,
     singbox_profile,
     singbox_service,
+    singbox_unit_disk,
+    singbox_unit_manager,
 )
-from lhm.core.confirm import BYPASS_ENV
+from lhm.core.confirm import BYPASS_ENV, confirm_once
 from lhm.core.runner import Runner
 from lhm.modules import caddy, singbox, singbox_caddy
 
@@ -73,6 +76,7 @@ class Host:
         self.listener_ready = True
         self.startup_errors: set[bytes] = set()
         self.profile = False
+        self.journal_only = False
         self.users = [app_identity._User("root", 0, 0, "root", "/root", "/bin/bash", True)]
         self.groups = [app_identity._Group("root", 0, (), True)]
 
@@ -220,7 +224,7 @@ class Host:
                 for offset, port in enumerate(ports)
             )
         )
-        if self.emit_startup_marker and not self.profile:
+        if self.emit_startup_marker and not (self.profile or self.journal_only):
             with self.path(LOG).open("a") as stream:
                 stream.write("INFO[0000] sing-box started (0.01s)\n")
 
@@ -246,7 +250,7 @@ class Host:
             if startup_error:
                 self.events.append("startup-error")
             output = ""
-            if startup_error or (self.profile and self.emit_startup_marker):
+            if startup_error or ((self.profile or self.journal_only) and self.emit_startup_marker):
                 output = (
                     json.dumps(
                         {
@@ -898,6 +902,720 @@ def test_profile_dry_run_and_declined_install_never_generate_credentials(
     assert host.snapshot() == before and not host.events and not profile_caddy.routes
 
 
+@pytest.mark.parametrize("args", [DOMAIN_ARGS, ("--type", "service", "--config", SOURCE)])
+def test_service_install_rejects_unsupported_nss_without_side_effects(
+    host: Host, profile_caddy: ProfileCaddy, monkeypatch: pytest.MonkeyPatch, args: tuple[str, ...]
+) -> None:
+    nss = host.path("/etc/nsswitch.conf")
+    nss.write_text(nss.read_text().replace("passwd: files", "passwd: files example-provider"))
+    before = host.snapshot()
+    generate = singbox_profile.generate_config
+    generated = False
+
+    def track_generation() -> bytes:
+        nonlocal generated
+        generated = True
+        return generate()
+
+    monkeypatch.setattr(singbox_profile, "generate_config", track_generation)
+    detail = host.run("install", *args, status="FAIL")
+    assert "unsupported host" in detail and "files-only NSS" in detail
+    assert "example-provider" not in detail and "unresolved" not in detail
+    assert host.snapshot() == before  # No journal, account files, or generated config.
+    assert not host.downloads and not host.events and not generated and not profile_caddy.routes
+
+
+@pytest.mark.parametrize("problem", ["cached-uid", "malformed-passwd"])
+def test_profile_refuses_unverifiable_identity_before_download(
+    host: Host, profile_caddy: ProfileCaddy, monkeypatch: pytest.MonkeyPatch, problem: str
+) -> None:
+    if problem == "cached-uid":
+
+        def cached_user(key: str | int) -> app_identity._User | None:
+            if isinstance(key, int) and key != 0:
+                return app_identity._User("cached", key, 42, "", "/", "", True)
+            return host.nss_user(key)
+
+        monkeypatch.setattr(app_identity, "_effective_user", cached_user)
+    else:
+        host.append("passwd", "private-malformed-record")
+    before = host.snapshot()
+    detail = host.run("install", *DOMAIN_ARGS, status="FAIL")
+    assert detail == "could not verify service account, files or unit"
+    assert host.snapshot() == before and not host.events and not profile_caddy.routes
+
+
+@pytest.mark.parametrize("args", [DOMAIN_ARGS, ("--type", "service", "--config", SOURCE)])
+def test_service_install_rechecks_nss_after_confirmation_before_writes(
+    host: Host, profile_caddy: ProfileCaddy, monkeypatch: pytest.MonkeyPatch, args: tuple[str, ...]
+) -> None:
+    def confirm(_plan: list[str]) -> bool:
+        host.append("nsswitch.conf", "initgroups: files example-provider")
+        return True
+
+    before = host.snapshot()
+    nss = Path("etc/nsswitch.conf")
+    mode, content = before[nss]
+    assert content is not None
+    before[nss] = (mode, content + b"initgroups: files example-provider\n")
+    monkeypatch.setattr(singbox, "confirm_once", confirm)
+    monkeypatch.setattr(singbox_profile, "generate_config", lambda: pytest.fail("generated config"))
+    assert "files-only NSS" in host.run("install", *args, status="FAIL")
+    assert host.snapshot() == before
+    assert not host.events and not profile_caddy.routes
+
+
+def test_profile_rechecks_nss_under_lifecycle_lock(
+    host: Host, profile_caddy: ProfileCaddy, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    locked_target = singbox.locked_target
+
+    @contextmanager
+    def change_nss_during_lock(path: Path) -> Iterator[None]:
+        with locked_target(path):
+            host.append("nsswitch.conf", "initgroups: files example-provider")
+            yield
+
+    monkeypatch.setattr(singbox, "locked_target", change_nss_during_lock)
+    monkeypatch.setattr(singbox_profile, "generate_config", lambda: pytest.fail("generated config"))
+    assert "files-only NSS" in host.run("install", *DOMAIN_ARGS, status="FAIL")
+    assert not host.path(f"{STATE}/service.pending").exists()
+    assert not host.path(CONFIG).exists() and not host.path("/etc/lhm/app-identities").exists()
+    assert not host.events and not profile_caddy.routes
+
+
+def test_profile_preserves_existing_pending_even_on_unsupported_nss(
+    host: Host, profile_caddy: ProfileCaddy, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pending = host.path(f"{STATE}/service.pending")
+    pending.parent.mkdir(parents=True)
+    pending.write_bytes(b"previous transaction")
+    inode = pending.stat().st_ino
+    host.append("nsswitch.conf", "initgroups: files example-provider")
+    before = host.snapshot()
+    monkeypatch.setattr(singbox_profile, "generate_config", lambda: pytest.fail("generated config"))
+    detail = host.run("install", *DOMAIN_ARGS, status="FAIL")
+    assert "unresolved service lifecycle" in detail and str(pending) in detail
+    assert pending.stat().st_ino == inode and host.snapshot() == before
+    assert not host.events and not profile_caddy.routes
+
+
+@pytest.fixture
+def systemd_nss(host: Host, monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    events: list[str] = []
+    host.journal_only = True
+    host.path(SOURCE).write_text(json.dumps({"inbounds": [LISTENER]}))
+    host.path("/etc/nsswitch.conf").write_text(
+        "passwd: files systemd\ngroup: files systemd\nshadow: files\ngshadow: files\n"
+    )
+    monkeypatch.setattr(singbox_unit_disk, "_ROOT_UID", os.geteuid())
+    directory = PurePosixPath("/etc/systemd/system")
+    foreign = directory / "agent@nightly.service"
+    host.path(str(foreign)).write_text("[Service]\nUser=backup\n")
+    host.path(str(foreign)).chmod(0o644)
+    template = directory / "audit@.service"
+    host.path(str(template)).write_text("[Service]\nUser=backup\n")
+    host.path(str(template)).chmod(0o644)
+    wants = host.path("/etc/systemd/system/multi-user.target.wants")
+    wants.mkdir()
+    (wants / "audit@dormant.service").symlink_to(template)
+    host.append("passwd", "backup:x:34:34::/:/usr/sbin/nologin")
+    source = singbox_nss_sources.SourceProof(
+        ((b"passwd", (b"files", b"systemd")),), "257.13-1~deb13u1", (), ()
+    )
+    monkeypatch.setattr(singbox_nss_sources, "inspect_sources", lambda _etc, *, root: source)
+    mount = singbox_unit_manager.ListedUnit(
+        "proc.mount", app_unit._unit_object("proc.mount"), "loaded", "active", "mounted", "", 0
+    )
+    kernel_mount = singbox_unit_manager.UnitIdentity(
+        mount.name,
+        frozenset({mount.name}),
+        None,
+        PurePosixPath("/proc/self/mountinfo"),
+        (),
+        False,
+        False,
+        None,
+        None,
+        (),
+        kernel_mount=singbox_unit_manager.KernelMount(PurePosixPath("/proc"), "proc", "proc"),
+    )
+
+    def inventory(_runner: Runner) -> singbox_unit_manager.ManagerInventory:
+        files = [singbox_unit_manager.UnitFile(foreign, "disabled")]
+        if host.loaded:
+            files.append(singbox_unit_manager.UnitFile(directory / UNIT, "enabled"))
+        return singbox_unit_manager.ManagerInventory(
+            (directory,), tuple(files), (mount,), ":1.1", 1
+        )
+
+    def identities(
+        _runner: Runner,
+        observed: singbox_unit_manager.ManagerInventory,
+        *,
+        confirmed: bool,
+        concrete_units: set[str],
+    ) -> tuple[singbox_unit_manager.UnitIdentity, ...]:
+        assert confirmed and events[0] == "consent"
+        assert {foreign.name, "audit@dormant.service"} <= concrete_units
+        events.append("effective")
+        concrete = (
+            *observed.unit_files,
+            singbox_unit_manager.UnitFile(directory / "audit@dormant.service", "enabled"),
+        )
+        units = tuple(
+            singbox_unit_manager.UnitIdentity(
+                item.name,
+                frozenset({item.name}),
+                template if item.name == "audit@dormant.service" else item.path,
+                None,
+                (),
+                False,
+                False,
+                ACCOUNT if item.name == UNIT else "backup",
+                ACCOUNT if item.name == UNIT else None,
+                (),
+            )
+            for item in concrete
+        )
+        return (*units, kernel_mount)
+
+    def consent(plan: list[str], *, allow_bypass: bool) -> bool:
+        assert allow_bypass is False
+        assert host.commands == [] or host.loaded
+        assert "offline" in " ".join(plan) and "dependency" in " ".join(plan)
+        events.append("consent")
+        return True
+
+    monkeypatch.setattr(singbox_unit_manager, "read_inventory", inventory)
+    monkeypatch.setattr(singbox_unit_manager, "inspect_identities", identities)
+    monkeypatch.setattr(singbox, "confirm_once", consent)
+    return events
+
+
+@pytest.mark.parametrize("case", ["normal", "profile", "boundary", "cumulative", "late"])
+def test_systemd_nss_budget_only_counts_identity_work(
+    host: Host,
+    systemd_nss: list[str],
+    profile_caddy: ProfileCaddy,
+    monkeypatch: pytest.MonkeyPatch,
+    case: str,
+) -> None:
+    now = 0.0
+    inspect = singbox_unit_manager.inspect_identities
+    inventory = singbox_unit_manager.read_inventory
+    inspect_disk = singbox_unit_disk.inspect_disk
+    confirm = singbox.confirm_once
+    acquire = singbox._acquire
+    disk_deadlines: list[float | None] = []
+
+    def timed_inspect(
+        runner: Runner,
+        evidence: singbox_unit_manager.ManagerInventory,
+        *,
+        confirmed: bool,
+        concrete_units: set[str],
+    ) -> tuple[singbox_unit_manager.UnitIdentity, ...]:
+        nonlocal now
+        units = inspect(runner, evidence, confirmed=confirmed, concrete_units=concrete_units)
+        if case == "boundary" and systemd_nss.count("effective") <= 2:
+            now += 55
+        else:
+            now += {"cumulative": 56, "late": 68}.get(case, 47)
+        return units
+
+    def timed_inventory(runner: Runner) -> singbox_unit_manager.ManagerInventory:
+        nonlocal now
+        if case == "late" and systemd_nss.count("effective") == 1:
+            now += 4
+        return inventory(runner)
+
+    def slow_confirmation(plan: list[str], *, allow_bypass: bool) -> bool:
+        nonlocal now
+        now += 1_000
+        return confirm(plan, allow_bypass=allow_bypass)
+
+    def slow_download() -> tuple[bytes, singbox._Receipt]:
+        nonlocal now
+        now += 1_000
+        return acquire()
+
+    def track_disk(
+        root: Path,
+        paths: Sequence[str | PurePosixPath],
+        user: str,
+        uid: int,
+        gid: int,
+        *,
+        owned_fragment_sha256: str | None = None,
+        loaded_units: Collection[str] = (),
+        deadline: float | None = None,
+    ) -> singbox_unit_disk.DiskInventory:
+        disk_deadlines.append(deadline)
+        return inspect_disk(
+            root,
+            paths,
+            user,
+            uid,
+            gid,
+            owned_fragment_sha256=owned_fragment_sha256,
+            loaded_units=loaded_units,
+            deadline=deadline,
+        )
+
+    monkeypatch.setattr(singbox_unit_manager, "monotonic", lambda: now)
+    monkeypatch.setattr(singbox_unit_disk, "monotonic", lambda: now, raising=False)
+    monkeypatch.setattr(singbox_unit_disk, "inspect_disk", track_disk)
+    monkeypatch.setattr(singbox_unit_manager, "inspect_identities", timed_inspect)
+    monkeypatch.setattr(singbox_unit_manager, "read_inventory", timed_inventory)
+    monkeypatch.setattr(singbox, "confirm_once", slow_confirmation)
+    monkeypatch.setattr(singbox, "_acquire", slow_download)
+    before = host.snapshot()
+    host.profile = case == "profile"
+    args = DOMAIN_ARGS if host.profile else ("--type", "service", "--config", SOURCE)
+    if case in {"normal", "profile", "boundary"}:
+        host.run("install", *args)
+        assert systemd_nss.count("effective") == (8 if host.profile else 7)
+        assert host.nss_user(ACCOUNT) is not None and "enable" in host.events
+        assert bool(profile_caddy.routes) == host.profile
+    else:
+        detail = host.run("install", *args, status="FAIL")
+        assert ("operation budget" if case == "cumulative" else "deadline") in detail
+        assert systemd_nss.count("effective") == (2 if case == "cumulative" else 1)
+        assert host.snapshot() == before and not host.events
+    assert disk_deadlines[:3] == [None, 1070.0, 1070.0]
+
+
+@pytest.mark.parametrize("implicit", [False, True], ids=["explicit", "canonical"])
+def test_systemd_nss_interactive_static_allocation_and_lifecycle(
+    host: Host, systemd_nss: list[str], monkeypatch: pytest.MonkeyPatch, implicit: bool
+) -> None:
+    host.append("passwd", "olduser:x:998:999::/:/usr/sbin/nologin")
+    host.path("/etc/systemd/system/agent@nightly.service").write_text("[Service]\nUser=998\n")
+    inspect = singbox_unit_manager.inspect_identities
+
+    def numeric_user(
+        runner: Runner,
+        evidence: singbox_unit_manager.ManagerInventory,
+        *,
+        confirmed: bool,
+        concrete_units: set[str],
+    ) -> tuple[singbox_unit_manager.UnitIdentity, ...]:
+        units = inspect(runner, evidence, confirmed=confirmed, concrete_units=concrete_units)
+        return tuple(
+            replace(unit, user=998) if unit.name == "agent@nightly.service" else unit
+            for unit in units
+        )
+
+    monkeypatch.setattr(singbox_unit_manager, "inspect_identities", numeric_user)
+    args = () if implicit else ("--config", SOURCE)
+    if implicit:
+        retained = host.path(CONFIG)
+        retained.parent.mkdir()
+        retained.write_bytes(host.path(SOURCE).read_bytes())
+    host.run("install", "--type", "service", *args)
+    user = host.nss_user(ACCOUNT)
+    assert user is not None and (user.uid, user.gid) == (999, 998)
+    assert user.shell == "/usr/sbin/nologin" and user.home == "/nonexistent"
+    assert host.path(UNIT_PATH).read_bytes() == singbox_service._render(None)
+    assert not host.path(LOG).exists()
+    assert host.events == ["download", "groupadd", "useradd", "check", "daemon-reload", "enable"]
+    assert systemd_nss.count("consent") == 1 and systemd_nss.count("effective") == 7
+    assert (
+        host.path("/etc/lhm/app-identities/sing-box.service")
+        .read_text()
+        .startswith("lhm-app-v3 account 999 998 ")
+    )
+    host.version = "1.2.4"
+    host.run("update", "--type", "service")
+    assert systemd_nss.count("effective") == 7 + 5
+    host.run("uninstall", "--type", "service")
+    assert systemd_nss.count("effective") == 7 + 5 + 3
+    assert host.nss_user(ACCOUNT) == user and not host.path(UNIT_PATH).exists()
+
+
+@pytest.mark.parametrize("source", [None, "/proc/1/mountinfo"])
+def test_systemd_nss_rejects_imprecise_kernel_mount_source(
+    host: Host, systemd_nss: list[str], monkeypatch: pytest.MonkeyPatch, source: str | None
+) -> None:
+    inspect = singbox_unit_manager.inspect_identities
+
+    def change_source(
+        runner: Runner,
+        evidence: singbox_unit_manager.ManagerInventory,
+        *,
+        confirmed: bool,
+        concrete_units: set[str],
+    ) -> tuple[singbox_unit_manager.UnitIdentity, ...]:
+        units = inspect(runner, evidence, confirmed=confirmed, concrete_units=concrete_units)
+        return tuple(
+            replace(unit, source_path=PurePosixPath(source) if source is not None else None)
+            if unit.kernel_mount is not None
+            else unit
+            for unit in units
+        )
+
+    monkeypatch.setattr(singbox_unit_manager, "inspect_identities", change_source)
+    before = host.snapshot()
+    detail = host.run("install", "--type", "service", "--config", SOURCE, status="FAIL")
+    assert "source is unproven" in detail
+    assert before == host.snapshot() and not host.events
+
+
+@pytest.mark.parametrize("on_disk", [False, True])
+def test_systemd_nss_kernel_mount_requires_audited_dropin(
+    host: Host, systemd_nss: list[str], monkeypatch: pytest.MonkeyPatch, on_disk: bool
+) -> None:
+    dropin = PurePosixPath("/etc/systemd/system/proc.mount.d/override.conf")
+    if on_disk:
+        path = host.path(str(dropin))
+        path.parent.mkdir()
+        path.write_text("[Mount]\nOptions=nosuid,nodev,noexec\n")
+    inspect = singbox_unit_manager.inspect_identities
+
+    def add_dropin(
+        runner: Runner,
+        evidence: singbox_unit_manager.ManagerInventory,
+        *,
+        confirmed: bool,
+        concrete_units: set[str],
+    ) -> tuple[singbox_unit_manager.UnitIdentity, ...]:
+        units = inspect(runner, evidence, confirmed=confirmed, concrete_units=concrete_units)
+        return tuple(
+            replace(unit, drop_in_paths=(dropin,)) if unit.kernel_mount is not None else unit
+            for unit in units
+        )
+
+    monkeypatch.setattr(singbox_unit_manager, "inspect_identities", add_dropin)
+    before = host.snapshot()
+    status = "CHANGED" if on_disk else "FAIL"
+    detail = host.run("install", "--type", "service", "--config", SOURCE, status=status)
+    if not on_disk:
+        assert "source is unproven" in detail
+        assert before == host.snapshot() and not host.events
+
+
+@pytest.mark.parametrize("rollback", [False, True])
+def test_systemd_nss_rechecks_after_candidate_before_update_pending(
+    host: Host, systemd_nss: list[str], monkeypatch: pytest.MonkeyPatch, rollback: bool
+) -> None:
+    host.run("install", "--type", "service", "--config", SOURCE)
+    host.version = "1.2.4"
+    if rollback:
+        host.run("update", "--type", "service")
+    receipt = host.path(f"{STATE}/service.json").read_bytes()
+    binary = host.path(SERVICE).read_bytes()
+    verify = singbox_service.verify_candidate
+
+    def add_collision(
+        runner: Runner, path: Path, *, root: Path, allow_reality: bool = False
+    ) -> None:
+        verify(runner, path, root=root, allow_reality=allow_reality)
+        foreign = host.path("/etc/systemd/system/changed.service")
+        foreign.write_text("[Service]\nUser=singbox\n")
+        foreign.chmod(0o644)
+
+    monkeypatch.setattr(singbox_service, "verify_candidate", add_collision)
+    host.events.clear()
+    args = ("--rollback",) if rollback else ()
+    detail = host.run("update", "--type", "service", *args, status="FAIL")
+    assert "claims the candidate identity" in detail
+    assert not host.path(f"{STATE}/service.pending").exists()
+    assert host.path(f"{STATE}/service.json").read_bytes() == receipt
+    assert host.path(SERVICE).read_bytes() == binary and "try-restart" not in host.events
+
+
+def test_systemd_nss_uninstalls_owned_nonprofile_service_with_broken_config(
+    host: Host, systemd_nss: list[str]
+) -> None:
+    host.run("install", "--type", "service", "--config", SOURCE)
+    host.path(CONFIG).write_bytes(b"{")
+    host.run("uninstall", "--type", "service")
+    assert host.path(CONFIG).read_bytes() == b"{"
+    assert not host.path(UNIT_PATH).exists() and host.nss_user(ACCOUNT) is not None
+
+
+@pytest.mark.parametrize("when", ["consent", "download"])
+@pytest.mark.parametrize("implicit", [False, True], ids=["explicit", "canonical"])
+def test_systemd_nss_binds_config_before_consent(
+    host: Host,
+    systemd_nss: list[str],
+    monkeypatch: pytest.MonkeyPatch,
+    when: str,
+    implicit: bool,
+) -> None:
+    config = host.path(CONFIG if implicit else SOURCE)
+    args = () if implicit else ("--config", SOURCE)
+    if implicit:
+        config.parent.mkdir()
+        config.write_bytes(host.path(SOURCE).read_bytes())
+    replacement = json.dumps({"inbounds": [dict(LISTENER, listen_port=9090)]}).encode()
+
+    def accept_then_replace(_plan: list[str], *, allow_bypass: bool) -> bool:
+        assert not allow_bypass
+        config.write_bytes(replacement)
+        systemd_nss.append("consent")
+        return True
+
+    if when == "consent":
+        monkeypatch.setattr(singbox, "confirm_once", accept_then_replace)
+    else:
+        acquire = singbox._acquire
+
+        def acquire_then_replace() -> tuple[bytes, singbox._Receipt]:
+            result = acquire()
+            config.write_bytes(replacement)
+            return result
+
+        monkeypatch.setattr(singbox, "_acquire", acquire_then_replace)
+    before = host.snapshot()
+    detail = host.run("install", "--type", "service", *args, status="FAIL")
+    key = config.relative_to(host.root)
+    before[key] = (before[key][0], replacement)
+    assert "configuration changed" in detail
+    if when == "consent":
+        assert before == host.snapshot()
+        assert systemd_nss == ["consent"] and host.commands == host.events == []
+    else:
+        assert host.events == ["download"]
+        assert host.nss_user(ACCOUNT) is None and host.nss_group(ACCOUNT) is None
+        forbidden = (SERVICE, UNIT_PATH, f"{STATE}/service.pending")
+        assert not any(host.path(path).exists() for path in forbidden)
+        if implicit:
+            assert config.read_bytes() == replacement
+        else:
+            assert not host.path(CONFIG).exists()
+
+
+@pytest.mark.parametrize(
+    ("profile", "drift_at"),
+    [(False, "download"), (True, "download"), (True, "generation"), (True, "last-unit")],
+    ids=["provided-config", "generated-profile", "after-profile-generation", "last-unit-drift"],
+)
+def test_systemd_nss_install_rechecks_before_credentials_and_pending(
+    host: Host,
+    systemd_nss: list[str],
+    profile_caddy: ProfileCaddy,
+    monkeypatch: pytest.MonkeyPatch,
+    profile: bool,
+    drift_at: str,
+) -> None:
+    host.profile = profile
+    inspect = singbox_unit_manager.inspect_identities
+    generate = singbox_profile.generate_config
+    generated = False
+
+    def change_last_unit(
+        runner: Runner,
+        evidence: singbox_unit_manager.ManagerInventory,
+        *,
+        confirmed: bool,
+        concrete_units: set[str],
+    ) -> tuple[singbox_unit_manager.UnitIdentity, ...]:
+        units = inspect(runner, evidence, confirmed=confirmed, concrete_units=concrete_units)
+        last = next(unit for unit in units if unit.name == "audit@dormant.service")
+        others = tuple(unit for unit in units if unit != last)
+        changed = bool(host.downloads) if drift_at == "download" else generated
+        if changed:
+            last = (
+                replace(last, group=34)
+                if drift_at == "last-unit"
+                else replace(last, supplementary_groups=(999,))
+            )
+        return (*others, last)
+
+    def track_generation() -> bytes:
+        nonlocal generated
+        generated = True
+        return generate()
+
+    monkeypatch.setattr(singbox_unit_manager, "inspect_identities", change_last_unit)
+    monkeypatch.setattr(singbox_profile, "generate_config", track_generation)
+    args = DOMAIN_ARGS if profile else ("--type", "service", "--config", SOURCE)
+    detail = host.run("install", *args, status="FAIL")
+    expected = (
+        "effective PID 1 execution identities changed"
+        if drift_at == "last-unit"
+        else "claims the sing-box identity"
+    )
+    assert expected in detail
+    assert host.events == ["download"] and not profile_caddy.routes
+    assert generated is (drift_at != "download")
+    assert host.nss_user(ACCOUNT) is None and host.nss_group(ACCOUNT) is None
+    forbidden = (CONFIG, SERVICE, UNIT_PATH, f"{STATE}/service.pending")
+    assert not any(host.path(path).exists() for path in forbidden)
+
+
+def test_systemd_nss_locked_pending_precedes_any_further_unit_load(
+    host: Host, systemd_nss: list[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    original_lock = singbox.locked_target
+    pending = host.path(f"{STATE}/service.pending")
+    at_lock: list[str] = []
+
+    @contextmanager
+    def interrupted(path: Path) -> Iterator[None]:
+        with original_lock(path):
+            at_lock.extend(systemd_nss)
+            pending.write_bytes(b"intervening transaction")
+            yield
+
+    monkeypatch.setattr(singbox, "locked_target", interrupted)
+    detail = host.run("install", "--type", "service", "--config", SOURCE, status="FAIL")
+    assert "unresolved service lifecycle" in detail
+    assert pending.read_bytes() == b"intervening transaction"
+    assert systemd_nss == at_lock and not host.events
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "dry-run",
+        "decline",
+        "bypass",
+        "log",
+        "disk",
+        "manager",
+        "drift",
+        "fragmentless",
+        "runtime-uid",
+        "runtime-gid",
+    ],
+)
+def test_systemd_nss_refuses_without_persistent_effects(
+    host: Host, systemd_nss: list[str], monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    args = ("--type", "service", "--config", SOURCE)
+    status = "FAIL"
+    if case == "dry-run":
+        args += ("--dry-run",)
+        status = "PLANNED"
+    elif case == "decline":
+        monkeypatch.setattr(singbox, "confirm_once", lambda _plan, *, allow_bypass: False)
+        status = "ABORTED"
+    elif case == "bypass":
+        monkeypatch.setattr(singbox, "confirm_once", confirm_once)
+        status = "ABORTED"
+    elif case == "log":
+        host.path(SOURCE).write_text(json.dumps({"log": {"output": ""}}))
+    elif case in {"disk", "drift"}:
+        other = host.path("/etc/systemd/system/other.service")
+        other.write_text("[Service]\nUser=singbox\n")
+        other.chmod(0o644)
+        if case == "drift":
+            other.write_text("[Service]\nUser=backup\n")
+
+            def change(_plan: list[str], *, allow_bypass: bool) -> bool:
+                assert not allow_bypass
+                other.write_text("[Service]\nUser=auditor\n")
+                return True
+
+            monkeypatch.setattr(singbox, "confirm_once", change)
+    elif case in {"manager", "fragmentless", "runtime-uid", "runtime-gid"}:
+        inspect = singbox_unit_manager.inspect_identities
+
+        def collide(
+            runner: Runner,
+            evidence: singbox_unit_manager.ManagerInventory,
+            *,
+            confirmed: bool,
+            concrete_units: set[str],
+        ) -> tuple[singbox_unit_manager.UnitIdentity, ...]:
+            unit, *rest = inspect(
+                runner, evidence, confirmed=confirmed, concrete_units=concrete_units
+            )
+            if case == "fragmentless":
+                return (replace(unit, fragment_path=None), *rest)
+            if case == "runtime-uid":
+                return (replace(unit, runtime_uid=999), *rest)
+            if case == "runtime-gid":
+                return (replace(unit, runtime_gid=999), *rest)
+            return (replace(unit, supplementary_groups=(999,)), *rest)
+
+        monkeypatch.setattr(singbox_unit_manager, "inspect_identities", collide)
+
+    before = host.snapshot()
+    detail = host.run("install", *args, status=status)
+    if case == "drift":
+        key = Path("etc/systemd/system/other.service")
+        before[key] = (0o644, b"[Service]\nUser=auditor\n")
+    if case == "dry-run":
+        assert "not verified" in detail
+    assert host.snapshot() == before
+    assert host.commands == host.events == []
+    assert not host.downloads
+
+
+def test_systemd_nss_existing_pending_blocks_even_identity_queries(
+    host: Host, systemd_nss: list[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pending = host.path(f"{STATE}/service.pending")
+    pending.parent.mkdir(parents=True)
+    pending.write_bytes(b"previous transaction")
+    inode = pending.stat().st_ino
+    monkeypatch.setattr(
+        singbox_nss_sources, "inspect_sources", lambda *_a, **_k: pytest.fail("queried identity")
+    )
+    before = host.snapshot()
+    detail = host.run("install", "--type", "service", "--config", SOURCE, status="FAIL")
+    assert "unresolved" in detail
+    assert pending.stat().st_ino == inode and host.snapshot() == before
+    assert host.commands == host.events == systemd_nss == []
+
+
+def test_systemd_nss_audits_loaded_debian_template_instance_before_consent(
+    host: Host, systemd_nss: list[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    directory = host.path("/usr/lib/systemd/system")
+    directory.mkdir(mode=0o755, parents=True)
+    (directory / "user@.service").write_text(
+        "[Unit]\nDescription=User Manager for UID %i\n[Service]\n"
+        "User=%i\nPAMName=systemd-user\nExecStart=/usr/lib/systemd/systemd --user\n"
+    )
+    read_inventory = singbox_unit_manager.read_inventory
+
+    def add_instance(runner: Runner) -> singbox_unit_manager.ManagerInventory:
+        current = read_inventory(runner)
+        name = "user@999.service"
+        loaded = singbox_unit_manager.ListedUnit(
+            name, app_unit._unit_object(name), "loaded", "active", "running", "", 0
+        )
+        return replace(current, units=(*current.units, loaded))
+
+    monkeypatch.setattr(singbox_unit_manager, "read_inventory", add_instance)
+    before = host.snapshot()
+    detail = host.run("install", "--type", "service", "--config", SOURCE, status="FAIL")
+    assert "User claims the candidate identity" in detail
+    assert host.snapshot() == before and host.commands == host.events == systemd_nss == []
+
+
+def test_systemd_nss_drift_after_groupadd_keeps_partial_receipt(
+    host: Host, systemd_nss: list[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    inspect = singbox_nss_sources.inspect_sources
+
+    def drift(etc: int, *, root: Path) -> singbox_nss_sources.SourceProof:
+        source = inspect(etc, root=root)
+        return (
+            replace(source, dynamic_users=(("new", 61234),))
+            if "groupadd" in host.events
+            else source
+        )
+
+    monkeypatch.setattr(singbox_nss_sources, "inspect_sources", drift)
+    detail = host.run("install", "--type", "service", "--config", SOURCE, status="FAIL")
+    assert "evidence changed" in detail and "unresolved" in detail
+    assert host.events == ["download", "groupadd"]
+    assert host.nss_group(ACCOUNT) is not None and host.nss_user(ACCOUNT) is None
+    assert host.path(f"{STATE}/service.pending").is_file()
+    assert (
+        host.path("/etc/lhm/app-identities/sing-box.service")
+        .read_text()
+        .startswith("lhm-app-v3 reserved ")
+    )
+    assert not any(host.path(path).exists() for path in (CONFIG, UNIT_PATH, SERVICE))
+
+
 @pytest.mark.parametrize("index", [0, 1])
 def test_either_hostname_collision_fails_before_generation_and_writes(
     host: Host,
@@ -921,6 +1639,36 @@ def test_existing_foreign_canonical_config_prevents_profile_install(
     before = host.snapshot()
     assert "unmanaged" in host.run("install", *DOMAIN_ARGS, status="FAIL")
     assert host.snapshot() == before and not host.events and not profile_caddy.routes
+
+
+def test_profile_refuses_unrelated_config_directory_entries_before_download(
+    host: Host, profile_caddy: ProfileCaddy, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    parent = host.path(CONFIG).parent
+    parent.mkdir(mode=0o700)
+    (parent / "unrelated.txt").write_bytes(b"unrelated data")
+    before = host.snapshot()
+    monkeypatch.setattr(singbox_profile, "generate_config", lambda: pytest.fail("generated config"))
+    assert "configuration directory with unexpected entries" in host.run(
+        "install", *DOMAIN_ARGS, status="FAIL"
+    )
+    assert host.snapshot() == before and not host.downloads and not host.events
+    assert not profile_caddy.routes
+
+
+def test_profile_refuses_existing_socket_without_service_before_side_effects(
+    host: Host, profile_caddy: ProfileCaddy, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    assert not host.loaded and not host.path(UNIT_PATH).exists()
+    socket = host.path(UNIT_PATH).with_suffix(".socket")
+    socket.write_text("[Socket]\nListenStream=127.0.0.1:10000\n")
+    socket.chmod(0o644)
+    before = host.snapshot()
+    monkeypatch.setattr(singbox_profile, "generate_config", lambda: pytest.fail("generated config"))
+    detail = host.run("install", *DOMAIN_ARGS, status="FAIL")
+    assert detail == "could not verify service account, files or unit"
+    assert host.snapshot() == before and not host.downloads and not host.events
+    assert not profile_caddy.routes
 
 
 def test_volatile_canonical_destination_refuses_profile_before_generation(
@@ -961,6 +1709,7 @@ def test_profile_keeps_both_hostname_path_bindings_and_credentials_through_lifec
     assert all(path.startswith("/") and UUID(path[1:]).version == 4 for path in paths)
     assert len({*paths, f"/{vless['users'][0]['uuid']}"}) == 3
     assert profile_caddy.routes == dict(zip(DOMAINS, paths, strict=True))
+    assert host.events[:4] == ["download", "groupadd", "useradd", "check"]
     assert host.events[-2:] == ["enable", "routes-installed"]
     receipt = host.path(f"{STATE}/profile.json")
     private = receipt.read_bytes()

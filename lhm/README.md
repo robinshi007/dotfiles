@@ -394,8 +394,48 @@ won't replace a different config already at that path. The unit is
 `sing-box.service` and runs as the dedicated `singbox` nologin user. Before
 `systemctl enable --now sing-box.service`, LHM validates the config as that
 user in a temporary unit with the same filesystem sandbox.
-Dedicated account verification requires files-only NSS for account and group
-databases.
+LHM creates the dedicated **static** account automatically on supported hosts.
+The usual policy is `files` only for `passwd`, `group`, `shadow` and `gshadow`
+(`initgroups` absent or `files`). For sing-box service mode only, LHM can also
+check the known `files systemd` combinations on supported Debian 12 and 13
+builds. This is not support for `systemd` alone, additional providers, arbitrary
+NSS actions, or manually created accounts. The service itself never uses
+`DynamicUser=`. The Debian `files systemd` path is journal-only: omit
+`log.output` entirely. Files-only installs can still use the managed file log.
+
+On this Debian path the first plan is conditional. The operator must
+interactively acknowledge that there are no external identity or group
+membership sources, including offline sources, and reserve the displayed
+`singbox` name, UID and GID exclusively without concurrent changes to
+identities, providers or units. `LHM_CONFIRM_BYPASS=1` does not accept this
+acknowledgement. After consent, LHM checks concrete unit identities and can
+populate PID 1's dependency metadata and caches; this check does not start,
+enable or reload units. No download, credential generation or lifecycle
+journal precedes that check. LHM verifies the observed local sources, PID 1
+DynamicUsers and supported disk/manager unit evidence; this is not proof about
+external, currently offline or future providers, or every process that can
+change credentials. Unresolved identity expansions, collisions and drift fail
+closed. A fragmentless execution unit is refused unless PID 1 proves it is an
+active kernel mount from `/proc/self/mountinfo` with no identity overrides and
+all drop-ins verified on disk. A dry run does not load units or verify this proof.
+
+Before consent, the read-only PID 1 inventory has a 30-second deadline.
+After consent, each full proof has up to 70 seconds. Individual serial
+`busctl` calls are capped at 5 seconds in either phase, or the remaining phase
+time if shorter. Each proof permits at most 512 execution candidates,
+1,600 PID 1 calls and 16 MiB of combined output (2 MiB per call); exceeding
+a limit fails closed rather than returning partial evidence. Mandatory rechecks
+use fresh evidence and share an operation allowance: 460 seconds for install
+with a supplied or retained config (up to 7 proofs), 530 seconds with domain
+flags (up to 8), 320 seconds for update or rollback (up to 5), and 180 seconds
+for uninstall or configure (up to 3). These are limits on full proof work,
+not end-to-end command time: confirmation and artifact downloads do not spend
+them. Before creating the lifecycle lock, LHM requires enough of the allowance
+to cover every remaining full recheck. A later individual proof failure during
+account provisioning still leaves the existing unresolved transaction marker.
+The [Debian 13.8 VM report](integration/singbox-reality/README.md#debian-138-files-systemd-vm-smoke)
+records partial checks with `--config`, not a successful service lifecycle or
+validation of the generated Caddy/REALITY profile path.
 
 For the automatic Caddy HTTPS profile, supply both distinct hostnames instead
 of `--config`:
@@ -454,8 +494,9 @@ The 1.14.6 run also verified Caddy route coexistence. Separate VLESS and
 Trojan WebSocket checks through Caddy using its local CA returned four
 protected echoes per version. Wrong-credential attempts made zero observed
 protected upstream connections between healthy controls; this does not
-prove server-side authentication rejection. Successful systemd install,
-REALITY append, uninstall, and public ACME remain unverified.
+prove server-side authentication rejection. Real systemd install, reboot,
+update, rollback, uninstall, REALITY append, and public ACME acceptance remain
+open.
 
 The config directory and file are `root:singbox`, modes `0750` and `0640`.
 LHM rejects extended POSIX ACLs on checked service files and extended or
@@ -502,10 +543,14 @@ credentials), logs, and account. A failed operation exits **1**
 and can leave files behind. On failure after switching binaries, update
 attempts to restore the previous binary and service state. Inspect the
 reported step and, for service mode, check `systemctl status sing-box.service`.
-An unresolved transaction blocks changes to that mode until resolved.
+An unresolved transaction blocks changes to that mode until resolved. An
+existing `/var/lib/lhm/sing-box/service.pending` is not cleared on retry.
+Stop on unknown state; inspect pending markers, receipts and unit state
+read-only without exposing credentials. Do not clear locks or markers to retry.
 
 Mutating runs require root and use the usual single confirmation
-(`LHM_CONFIRM_BYPASS=1` for unattended runs, no `--yes`); `--dry-run` plans
+(`LHM_CONFIRM_BYPASS=1` for unattended runs except on the Debian `files systemd`
+service path above; no `--yes`); `--dry-run` plans
 without applying. sing-box is not part of `apply all`. The managed service has
 no extra Linux capabilities: configurations needing TUN devices, transparent
 proxying, routing/firewall changes, or privileged binds are not supported.

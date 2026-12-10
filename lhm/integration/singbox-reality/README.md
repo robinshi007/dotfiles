@@ -110,7 +110,106 @@ python3 -IB integration/singbox-reality/run.py --websocket-only \
   systemd smoke do not establish a CLI commit, post-approval target preflight,
   credential reveal, public ACME, or public reachability.
 
-### Operator handoff for the two unrun scenarios
+### Debian 13.8 `files systemd` VM smoke
+
+On a disposable amd64 Debian 13.8 VM under QEMU TCG with real systemd PID 1
+and the supported `files systemd` NSS policy:
+
+| Check | Observed result |
+| --- | --- |
+| Offline, real interactive CLI with an explicit config | Reached pinned archive acquisition after consent; failed at DNS. |
+| Constrained network, standalone HTTPS probe | Succeeded; this was not a CLI install. |
+| Constrained network, real interactive CLI with an explicit config | Failed **before consent** with `PID 1 unit evidence deadline exceeded`. The generic message does not distinguish an individual call deadline from the inventory deadline. |
+| Subsequent isolated preconsent check | Succeeded; it did not replay the full interactive CLI run or establish the cause of the earlier failure. |
+
+No `singbox` account, service receipt, or pending marker was observed after the
+failed CLI runs. A separately timed cold authorized proof took about 47 seconds
+(about 38 seconds in PID 1 queries). The preconsent inventory budget is 30
+seconds and the authorized full proof budget is 70 seconds; a single `busctl`
+call is capped at 5 seconds in either phase. This is **not** acceptance of
+install, reboot, update, rollback, or uninstall. Neither CLI run used the
+domain flags, generated credentials or routes, or exercised Caddy or REALITY.
+No host was deployed.
+
+To repeat the smoke, use independent clean snapshots of a guest with the above
+NSS policy, the same LHM revision, and a private root console. Keep one guest
+offline; for the other, allow only the DNS and HTTPS needed for the stock pinned
+artifact and its authorized redirects, with normal CA and hostname verification.
+From the root console, create a root-only config with a free loopback port and
+no `log.output`. For example, on a clean guest:
+
+```sh
+unset LHM_CONFIRM_BYPASS
+umask 077
+cat >/root/sing-box-smoke.json <<'EOF'
+{"inbounds":[{"type":"mixed","listen":"127.0.0.1","listen_port":18080}],
+ "outbounds":[{"type":"direct","tag":"direct"}]}
+EOF
+lhm install sing-box --type service --config /root/sing-box-smoke.json --dry-run
+lhm install sing-box --type service --config /root/sing-box-smoke.json
+```
+
+The dry run is only a preview. Answer `y` in the real foreground TTY only if
+the displayed plan and identity reservation are authorized. Test HTTPS
+separately against the pinned upstream asset under the same network policy;
+record the result without redirect URLs. Do not substitute the transport
+probe for LHM's built-in size and digest checks. For an isolated preconsent
+diagnostic on another clean snapshot with the same explicit config, run from
+`lhm/` as root with the guest's project Python:
+
+```sh
+PYTHONPATH=src python3 -B - <<'PY'
+from pathlib import Path
+from lhm.core.runner import Runner
+from lhm.core.singbox_service import prepare_identity
+
+evidence = prepare_identity(
+    Runner(), root=Path("/"), owned_digest=None,
+    config=Path("/root/sing-box-smoke.json"), require_config=True,
+    allow_reality=False, bind_config=True,
+)
+if evidence is None:
+    raise SystemExit("expected files systemd identity policy")
+print("PASS preconsent")
+PY
+```
+
+### Manual VPS acceptance: explicit-config service lifecycle
+
+Use an operator-authorized disposable Debian VPS with private recovery console
+access, verified artifact access, and the supported NSS policy. This is a
+future manual check, not an instruction to deploy on a live host. Use the
+explicit config above for this case; the generated profile is a separate case
+below. Record `PASS`, `FAIL`, or `NOT RUN` per operation, with guest release,
+architecture, systemd version, LHM revision, NSS policy, network mode, command
+exit status, last completed phase, elapsed time, and any redacted error.
+Capture only presence or selected version fields from receipts, never raw
+profiles, keys, URLs with tokens, or credentials.
+
+- **Install:** Require CLI success, the static `singbox` account, `service.json`
+  with the pinned version, no `service.pending`, an active/enabled unit, and the
+  expected loopback listener and invocation-scoped journal readiness. No
+  `profile.json` is expected for this fresh explicit-config case.
+- **Reboot:** Only after a known clean commit, record a changed boot ID, active
+  and enabled service, a new ready invocation and the same listener, account
+  IDs, config and receipt version. Readiness alone does not prove proxy traffic.
+- **Update and rollback:** Run `lhm update sing-box --type service` with approved
+  artifact access and verify a real version switch, readiness, and receipt
+  version. A `SKIPPED` update is not switch evidence. With a verified previous
+  generation, run `lhm update sing-box --type service --rollback` and verify the
+  previous binary and receipt version are restored with readiness. Check the
+  config and account IDs are unchanged and no pending marker remains after
+  either commit.
+- **Uninstall:** Run `lhm uninstall sing-box --type service`; verify the unit,
+  listener, managed binary, service receipt, and version history are gone with
+  no pending marker. Verify the config, logs, and static account are retained.
+
+**Stop on unknown state** or a pending transaction; inspect markers, receipts,
+and unit state read-only from the private console. Do not retry, clear locks or
+markers, or proceed to reboot/update/rollback/uninstall to recover an unresolved
+operation.
+
+### Operator handoff: generated Caddy/REALITY scenarios
 
 Use two independent disposable amd64 VM states with real systemd, persistent
 ext4, files-only passwd/group NSS, and private root console access. Start with

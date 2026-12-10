@@ -7,7 +7,7 @@ import hashlib
 import os
 import re
 import stat
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -36,6 +36,10 @@ _NO_PRIMARY_GID = 2**32 - 1
 
 class IdentityError(ValueError):
     """The dedicated identity could not be safely verified or provisioned."""
+
+
+class UnsupportedNSSError(IdentityError):
+    """NSS configuration does not establish files-only identity resolution."""
 
 
 @dataclass(frozen=True)
@@ -271,13 +275,13 @@ def _check_nss(etc: int) -> None:
         db = db.strip()
         if sep and (db in databases or db == "initgroups"):
             if db in config:
-                raise IdentityError("duplicate NSS identity configuration")
+                raise UnsupportedNSSError("duplicate NSS identity configuration")
             config[db] = tuple(rule.split())
     # A missing getent record cannot distinguish absence from an offline provider.
     if any(config.get(db) != ("files",) for db in databases) or config.get(
         "initgroups", ("files",)
     ) != ("files",):
-        raise IdentityError(
+        raise UnsupportedNSSError(
             "unsupported NSS configuration: passwd/group/shadow/gshadow must use only files "
             "(initgroups absent or files); other providers cannot prove identity absence"
         )
@@ -407,7 +411,7 @@ class _Inventory:
     users: tuple[_User, ...]
     groups: tuple[_Group, ...]
 
-    def reserve(self, proofs: dict[str, _Proof]) -> _Proof:
+    def available_ids(self, proofs: dict[str, _Proof]) -> tuple[int, int]:
         uids = {user.uid for user in self.users} | {proof.uid for proof in proofs.values()}
         gids = (
             {group.gid for group in self.groups}
@@ -417,6 +421,10 @@ class _Inventory:
         uid, gid = self._free_id(uids), self._free_id(gids)
         if _effective_user(uid) is not None or _effective_group(gid) is not None:
             raise _manual("effective NSS still maps a locally unused UID or GID")
+        return uid, gid
+
+    def reserve(self, proofs: dict[str, _Proof]) -> _Proof:
+        uid, gid = self.available_ids(proofs)
         return _Proof(uid, gid, uuid4().hex)
 
     @staticmethod
@@ -427,9 +435,14 @@ class _Inventory:
         raise IdentityError("no unused local system ID is available")
 
 
-def _inventory(etc: int) -> _Inventory:
-    _check_nss(etc)
-    users, groups = _users(_lines(etc, "passwd")), _groups(_lines(etc, "group"))
+def _inventory(etc: int, *, check_nss: Callable[[int], None] | None = None) -> _Inventory:
+    (check_nss if check_nss is not None else _check_nss)(etc)
+    try:
+        users, groups = _users(_lines(etc, "passwd")), _groups(_lines(etc, "group"))
+    except IdentityError:
+        raise
+    except ValueError:
+        raise IdentityError("malformed local passwd or group database") from None
     # Verify a known positive answer too; two null keyed results alone are
     # not evidence that effective NSS can see the authoritative database.
     root_users = [user for user in users if user.uid == 0]
