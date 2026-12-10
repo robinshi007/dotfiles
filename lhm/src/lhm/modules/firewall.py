@@ -606,14 +606,12 @@ def _plan_firewall(
                             "firewall", Status.FAIL, "SSH listener ports changed; no changes made"
                         )
                     ]
-            current_status = _ufw_status(runner)
             if (
-                current_status != status
-                or settings is None
+                settings is None
                 or firewall_ufw.settings(runner) != settings
                 or _local_ipv6_capability() != ("enabled" if 6 in families else "disabled")
                 or (not enabled and _first_enable_problem(runner, settings))
-                or _ordering_problem(runner, current_status, rules, families, active=enabled)
+                or _ordering_problem(runner, status, rules, families, active=enabled)
             ):
                 return [
                     StepResult("firewall", Status.FAIL, "UFW evidence changed; no changes made")

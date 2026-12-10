@@ -1354,6 +1354,7 @@ def test_check_ssh_accepts_custom_port_and_reports_unknown_when_unprobeable(
 
     dropin = tmp_path / "99-lhm.conf"
     dropin.write_text(ssh.desired_conf(2200, ["ops"]), encoding="utf-8")
+    dropin.chmod(0o644)
     monkeypatch.setattr(ssh, "SSHD_DROPIN", dropin)
     monkeypatch.setattr(ssh, "_SSHD_DROPIN_UID", dropin.stat().st_uid)
     monkeypatch.setattr(ssh, "geteuid", lambda: 0)

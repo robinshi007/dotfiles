@@ -124,7 +124,6 @@ trusted_dir /usr
 trusted_dir /usr/local
 if [[ ! -e $libexec && ! -L $libexec ]]; then
     if mkdir -m 0755 -- "$libexec"; then
-        chown 0:0 -- "$libexec"
         chmod 00755 -- "$libexec"
     else
         [[ -d $libexec ]]
@@ -137,7 +136,6 @@ found=$(entry "$libexec" lhm-apt-security)
 # The private runtime stays in place; rename the sole launcher inode into
 # position as the publication point.
 stage=$(mktemp -d -- "$libexec/.lhm-apt-security.XXXXXXXX")
-chown 0:0 -- "$stage"
 chmod 00700 -- "$stage"
 publishing=false
 cleanup() {

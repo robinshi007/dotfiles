@@ -202,9 +202,10 @@ Use this checkout environment unprivileged; it does not provision workers.
 
 Before running live `apply updates` (including through `apply all`), use a
 trusted checkout at a reviewed, committed `HEAD` containing the installer,
-worker sources and templates. The installer bundles that commit, not
-working-tree edits. Use the same release for the worker and CLI. From `lhm/`,
-as an unprivileged user:
+`scripts/_install_common.sh`, worker sources and templates. The installer
+verifies both itself and `scripts/_install_common.sh` against `HEAD` and
+bundles that commit, not working-tree edits. Use the same release for the
+worker and CLI. From `lhm/`, as an unprivileged user:
 
 ```sh
 uv sync --locked --managed-python --python 3.13

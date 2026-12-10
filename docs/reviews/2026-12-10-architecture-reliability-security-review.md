@@ -2,7 +2,7 @@
 
 - **审查日期**：2026-12-10
 - **代码基线**：Git `HEAD` `040a931`（2026-12-10 16:34:08 +0800；自上次审查 `36e5dcd` 以来演进 34 次提交）
-- **修复状态**：本报告所列问题及后续全仓二次审计（`ponytail-audit`）中发现的 16 项问题均已在 2026-12-10 提交中修复并完成静态校验（`ruff`、`compileall`、`bash -n`、`go test`），待 Linux 目标主机运行完整运行时测试验证。
+- **修复状态**：本报告所列问题及后续全仓二次审计（`ponytail-audit`）发现的 16 项问题已在 `1048f3f` 及后续 Linux `pytest` 回归修复提交中处理并完成静态校验（`ruff`、`compileall`、`bash -n`、`go test`）；针对与既有安全不变量冲突的 7 处行为已按既有契约对齐（详见第七节），待 Linux 目标主机复跑完整测试验证。
 - **审查范围**：全仓（`dotfiles` 根脚本与配置 + `lhm/` 子项目全部文档、71 个 Python 源码模块共 35,170 LOC、20 个模板、27 个 Shell 脚本共 3,085 LOC、Go `waf-strict` 与集成场景）
 - **静态检查**：`uv run --locked ruff check` 在 `lhm/` 下通过（`All checks passed!`）；Linux 专属测试套件（`pytest`、`test_dot_sync.sh`、`test_term_info.sh`、容器集成场景）未在当前 Windows 宿主环境中运行（详见第六节）
 
@@ -437,3 +437,17 @@
   - 当前环境为 Windows，`lhm` 依赖 Linux 专属原语（`os.O_NOFOLLOW`、`pwd`、systemd、iptables、dpkg 等），`uv run --locked pytest -q` 在 collection 阶段报 71 个跨平台导入错误，故 **未运行单元/集成测试**。
   - 根仓 Bash 测试脚本（`test_dot_sync.sh`、`test_term_info.sh`）及 Docker/VM 集成场景未在 Linux 环境中执行。
   - 上述所有缺陷的修复均需在目标 Debian 12 / Ubuntu 22.04+ Linux 环境中通过完整 `pytest`、Bash 测试和真实 SSH/systemd 场景回归验证。
+
+---
+
+## 七、Linux `pytest` 回归修复与安全契约对齐记录
+
+在 `1048f3f` 提交后，Linux 宿主实跑 `uv run --locked pytest` 暴露 57 项失败（其余 4,035 项通过、1 项跳过），经逐项排查归为 7 个根因并已全部修复，同时保留 `lhm` 既有的 fail-closed 安全契约：
+
+1. **`app_unit.py`（`test_app_unit.py` 1 项）**：保留 `parent_id` 感知的堆叠挂载校验，同时恢复 `_check_mounts` 对整份 `/proc/1/mountinfo`（`host_mounts` 与 `host_data`）在最终 manager 校验前保持不变的严格稳定性检查，避免漏检并发宿主挂载变动。
+2. **`test_cli.py`（1 项）**：在 Linux 默认 `umask 0002` 下测试创建的临时 `99-lhm.conf` 默认权限为 `0o664`，显式 `chmod(0o644)` 以满足可信 drop-in 校验。
+3. **`fail2ban.py`（`test_fail2ban.py` 4 项）**：仅在 `transactional` 模式下传递 `backups` 与执行事务回滚；非事务模式下以 `check=False` 执行 `fail2ban-client -t`，配置语法错误仍 fail-closed 报错，客户端缺失时交由 `_verify` 优雅降级为 `SKIPPED`；恢复 `fail2ban-client -t` 之后、重载之前的 `_check_caddy_precedence` 复检。
+4. **`firewall.py`（`test_firewall.py` 23 项）**：移除锁内重复的 `_ufw_status(runner)` 轮询，沿用既有锁内 `firewall_ufw.settings(runner)`、本地 IPv6 能力检测与 `_ordering_problem` 实时内核规则复检。
+5. **`install-apt-security.sh`（`test_install_apt_security.py` 21 项）**：移除创建 `$libexec` 与 `$stage` 后的冗余 `chown 0:0`（真实以 `root` 运行时 `mkdir`/`mktemp -d` 默认归属 `0:0`），保留 `chmod 00755`/`chmod 00700` 清除 `/usr/local` 继承的 `setgid` 位，兼容非 root 测试夹具。
+6. **`singbox.py`（`test_singbox_integration.py`、`test_singbox_reality_lifecycle.py` 共 2 项）**：遵循 `DESIGN.md` 的 fail-closed 约束，恢复 `_startup_rejected` 仅对明确捕获到的 invocation 级启动错误日志（`sing-box emitted an error during startup`）自动回滚；超时或监听消失等不确定状态保持 `unresolved` 事务交由人工排查。
+7. **`updates.py`（`test_updates_window_integration.py` 5 项）**：`preflight_timer(runner)` 仅适用于非窗口化旧路径 `_apply_legacy`；维护窗口路径 `_configure_window` 自主配置维护定时器，不再额外调用 `systemctl is-enabled apt-daily-upgrade.timer`。

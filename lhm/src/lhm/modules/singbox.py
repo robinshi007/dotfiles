@@ -1353,20 +1353,9 @@ class _CandidateFailed(SingboxError):
         self.runtime = runtime
 
 
-_DEFINITIVE_STARTUP_ERRORS = (
-    "sing-box emitted an error during startup",
-    "sing-box did not stay active during startup",
-    "sing-box startup readiness deadline expired",
-    "configured sing-box listener disappeared during startup verification",
-    "invocation-scoped sing-box completion log disappeared",
-)
-
-
 def _startup_rejected(exc: service.ServiceError) -> bool:
-    # Auto-rollback on definitive candidate startup failures while keeping
-    # uncertain readiness probe failures fail-closed for operator inspection.
-    message = str(exc)
-    return any(message.startswith(prefix) for prefix in _DEFINITIVE_STARTUP_ERRORS)
+    # The readiness probe emits this only for an invocation-scoped journal error.
+    return exc.args == ("sing-box emitted an error during startup",)
 
 
 def _restart_candidate(

@@ -1133,25 +1133,12 @@ def _check_mounts(
             stat.S_IMODE(state.st_mode),
         ) != (actual_state.st_uid, actual_state.st_gid, stat.S_IMODE(actual_state.st_mode)):
             raise AppUnitError("running application state mount has a different identity")
-        relevant_host_points = {
-            point
-            for point in (scope, state_path, *temp_paths, *home_paths)
-            if point in host_mounts
-        } | {
-            point
-            for point in mounts
-            if point in host_mounts and any(point.is_relative_to(api) for api in api_paths)
-        }
         yield
-        host_after_rows = _mountinfo(_proc_file(host, "mountinfo", read_limit))
-        host_after_mounts = _visible_mounts(host_fs, host_after_rows)
         if (
             mounts != _visible_mounts(proc_fs, rows)
-            or any(
-                host_after_mounts.get(point) != host_mounts.get(point)
-                for point in relevant_host_points
-            )
+            or host_mounts != _visible_mounts(host_fs, host_rows)
             or mount_data != _proc_file(proc, "mountinfo", read_limit)
+            or host_data != _proc_file(host, "mountinfo", read_limit)
             or not _same_proc_root(proc, proc_fs)
             or not _same_proc_root(host, host_fs)
             or not os.path.samestat(root.stat(), os.fstat(host_fs))

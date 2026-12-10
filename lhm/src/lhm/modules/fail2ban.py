@@ -1126,7 +1126,9 @@ def _apply_fail2ban_locked(
                 _revoke_access_jail(runner, current, prior_jail)
             raise JailError("Caddy direct-client eligibility changed; re-run to recompute the plan")
         if use_caddy:
-            outcome = _write_managed(filter_path, caddy_filter, backups=backups)
+            outcome = _write_managed(
+                filter_path, caddy_filter, backups=backups if transactional else None
+            )
             results.append(
                 StepResult(
                     f"write {filter_path}",
@@ -1134,7 +1136,9 @@ def _apply_fail2ban_locked(
                 )
             )
         if jail_needed:
-            outcome = _write_managed(JAIL_DROPIN, desired, backups=backups)
+            outcome = _write_managed(
+                JAIL_DROPIN, desired, backups=backups if transactional else None
+            )
             results.append(
                 StepResult(
                     f"write {JAIL_DROPIN}",
@@ -1143,8 +1147,14 @@ def _apply_fail2ban_locked(
             )
         else:
             results.append(StepResult(f"write {JAIL_DROPIN}", Status.SKIPPED, "already current"))
+        if transactional:
+            _check_caddy_precedence(caddy_mode, filter_path, caddy_filter)
+            runner.run(["fail2ban-client", "-t"])
+        else:
+            test_result = runner.run(["fail2ban-client", "-t"], check=False)
+            if not test_result.ok and not _client_missing(test_result):
+                raise CommandError(test_result)
         _check_caddy_precedence(caddy_mode, filter_path, caddy_filter)
-        runner.run(["fail2ban-client", "-t"])
         attempted = True
         name, status = _activate(runner, was_active=bool(was_active))
         results.append(StepResult(name, status))
@@ -1180,7 +1190,7 @@ def _apply_fail2ban_locked(
             raise JailError(caddy_notice)
         backups.clear()
     except (CommandError, OSError, ValueError, KeyboardInterrupt) as exc:
-        if backups or (transactional and attempted):
+        if transactional and (backups or attempted):
             try:
                 _restore_access_transaction(
                     runner,

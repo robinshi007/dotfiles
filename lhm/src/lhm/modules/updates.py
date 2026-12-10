@@ -571,7 +571,6 @@ class UpdatesModule:
     ) -> list[StepResult]:
         results: list[StepResult] = []
         try:
-            preflight_timer(runner)
             _reject_admin_exclusions(runner)
             apt = AptSecurity(runner)
             uris = self._ensure_sources(apt, results)
