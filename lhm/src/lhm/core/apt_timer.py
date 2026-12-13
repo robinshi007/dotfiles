@@ -3,16 +3,19 @@
 import os
 import re
 import shlex
-import stat
-from contextlib import ExitStack
+from collections.abc import Iterator
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
 from lhm.core.apt_runtime import LAUNCHER, runtime_identity, verify_runtime_tree
 from lhm.core.distro import DistroError
-from lhm.core.files import ensure_dir, fsync_dir, locked_target, remove_file, write_dropin
+from lhm.core.files import ensure_dir, locked_target, remove_file, write_dropin
+from lhm.core.fs_trust import open_dir, open_regular
 from lhm.core.runner import CommandError, Runner
 
 HELPER = Path("/usr/local/libexec/lhm-apt-security")
+_TRUST_ROOT = Path("/")
+_ROOT_UID = 0
 DROPIN = Path("/etc/systemd/system/apt-daily-upgrade.service.d/51-lhm.conf")
 DOWNLOAD_DROPIN = Path("/etc/systemd/system/apt-daily.service.d/51-lhm.conf")
 UNIT = "apt-daily-upgrade.service"
@@ -34,21 +37,40 @@ _TIMER_CONF = (
 _DOWNLOAD_TIMER_CONF = "[Timer]\nPersistent=false\n"
 
 
+@contextmanager
+def _trusted_open(path: Path, *, executable: bool = False, file: bool = False) -> Iterator[int]:
+    def check_directory(depth: int, info: os.stat_result) -> None:
+        if info.st_uid != _ROOT_UID or info.st_mode & 0o022:
+            raise DistroError(f"untrusted systemd/helper directory for {path}")
+
+    def check_file(info: os.stat_result) -> None:
+        if (
+            info.st_uid != _ROOT_UID
+            or info.st_mode & 0o022
+            or info.st_nlink != 1
+            or (executable and not info.st_mode & 0o100)
+        ):
+            raise DistroError(f"untrusted systemd/helper path: {path}")
+
+    with ExitStack() as stack:
+        try:
+            root = os.open(_TRUST_ROOT, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+            stack.callback(os.close, root)
+            parent = path.parent if executable or file else path
+            parts = parent.relative_to(_TRUST_ROOT).parts
+            fd, _ = stack.enter_context(open_dir(root, parts, check=check_directory))
+            if executable or file:
+                fd, _ = stack.enter_context(open_regular(fd, path.name, check=check_file))
+        except FileNotFoundError:
+            raise
+        except (OSError, ValueError) as exc:
+            raise DistroError(f"untrusted systemd/helper path: {path}") from exc
+        yield fd
+
+
 def _trusted_path(path: Path, *, executable: bool = False, file: bool = False) -> None:
-    for directory in reversed(path.parents):
-        info = directory.lstat()
-        if not stat.S_ISDIR(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022:
-            raise DistroError(f"untrusted systemd/helper parent: {directory}")
-    info = path.lstat()
-    expected = stat.S_ISREG if executable or file else stat.S_ISDIR
-    if (
-        not expected(info.st_mode)
-        or info.st_uid != 0
-        or info.st_mode & 0o022
-        or (executable and not info.st_mode & 0o100)
-        or ((executable or file) and info.st_nlink != 1)
-    ):
-        raise DistroError(f"untrusted systemd/helper path: {path}")
+    with _trusted_open(path, executable=executable, file=file):
+        pass
 
 
 def _exec_start(runner: Runner, unit: str) -> tuple[str, str] | None:
@@ -64,27 +86,36 @@ def _exec_start(runner: Runner, unit: str) -> tuple[str, str] | None:
 
 
 def _verify_helper(runner: Runner, *, windowed: bool = False) -> None:
-    _trusted_path(HELPER, executable=True)
-    with HELPER.open(encoding="ascii", newline="") as contents:
-        script = contents.read(4096)
+    try:
+        _check_worker(runner, windowed=windowed)
+    except (DistroError, OSError, UnicodeError, CommandError) as exc:
+        raise DistroError(
+            f"{exc}; verify the installed release before upgrading with "
+            "scripts/install-apt-security.sh --upgrade --from <reviewed-old-commit>; "
+            "do not replace an unknown helper"
+        ) from exc
+
+
+def _check_worker(runner: Runner, *, windowed: bool) -> None:
+    with _trusted_open(HELPER, executable=True) as fd:
+        with os.fdopen(fd, "rb", closefd=False) as contents:
+            script = contents.read(4096).decode("ascii")
     prefix = re.escape(str(HELPER.parent / ".lhm-apt-security."))
     match = re.search(rf'^runtime="({prefix}[a-zA-Z0-9]{{8}})"$', script, re.MULTILINE)
     if not match or script != LAUNCHER.format(runtime=match[1]):
         raise DistroError("APT helper does not match the dedicated installer's launcher")
     runtime = Path(match[1])
-    _trusted_path(runtime)
-    verify_runtime_tree(runtime)
-    _trusted_path(runtime / "entry.py", file=True)
-    _trusted_path(runtime / "python/bin/python3.13", executable=True)
+    with _trusted_open(runtime) as fd:
+        observed = verify_runtime_tree(runtime, fd)
     expected = runtime_identity()
-    if runtime_identity(runtime) != expected:
-        raise DistroError("APT worker release fingerprint differs; reinstall the dedicated helper")
-    probe = [str(HELPER), "--probe"]
-    if windowed:
-        probe.append("--windowed")
-    observed = runner.capture(probe, timeout=30.0)
-    if observed != f"{expected}\n":
-        raise DistroError("APT worker release fingerprint differs; reinstall the dedicated helper")
+    if observed != expected:
+        raise DistroError("APT worker release fingerprint differs")
+    for mode in (windowed, not windowed):
+        probe = [str(HELPER), "--probe"]
+        if mode:
+            probe.append("--windowed")
+        if runner.capture(probe, timeout=30.0) != f"{expected}\n":
+            raise DistroError("APT worker release fingerprint differs")
 
 
 def preflight_timer(runner: Runner) -> None:
@@ -159,10 +190,12 @@ def _service_conf(argv: str) -> str:
 
 
 def _dropin_text(path: Path) -> str | None:
-    if not path.exists() and not path.is_symlink():
+    try:
+        with _trusted_open(path, file=True) as fd:
+            with os.fdopen(fd, "rb", closefd=False) as contents:
+                return contents.read().decode("ascii")
+    except FileNotFoundError:
         return None
-    _trusted_path(path, file=True)
-    return path.read_bytes().decode("ascii")
 
 
 def _pending_path() -> Path:
@@ -216,14 +249,8 @@ def maintenance_timer_guarded() -> bool:
 
 
 def _sync_path(path: Path, *, directory: bool = False) -> None:
-    if directory:
-        fsync_dir(path)
-        return
-    fd = os.open(path, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW)
-    try:
+    with _trusted_open(path, file=not directory) as fd:
         os.fsync(fd)
-    finally:
-        os.close(fd)
 
 
 def _sync_dropin(path: Path) -> None:
@@ -621,7 +648,8 @@ def _confirm_quiesced(runner: Runner) -> None:
         if (
             any(not sep for _, sep, _ in entries)
             or len(entries) != len({key for key, _, _ in entries})
-            or values not in (
+            or values
+            not in (
                 {"UnitFileState": "disabled", "ActiveState": "inactive", "Job": job}
                 for job in ("", "0")
             )

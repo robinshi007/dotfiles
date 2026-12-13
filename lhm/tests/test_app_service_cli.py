@@ -8,10 +8,10 @@ import pytest
 from conftest import FakeExec
 from test_app_service import CONTENT, UNIT, Host
 
-from lhm import cli
+from lhm import cli, cli_parser, cli_query
 from lhm.core.confirm import BYPASS_ENV, confirm_once
 from lhm.core.runner import Runner
-from lhm.modules import MODULES, app_service, resolve
+from lhm.modules import MODULES, app_service, resolve, sandbox
 
 
 @pytest.fixture(autouse=True)
@@ -29,7 +29,7 @@ def live_host(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Host:
 
 @pytest.mark.parametrize("command", ["query", "apply"])
 def test_app_service_requires_one_explicit_unit(command: str) -> None:
-    parser = cli.build_parser()
+    parser = cli_parser.build_parser()
     prefix = [command, "app-service"]
     for units in ([], ["myapp.service", "other.service"]):
         with pytest.raises(SystemExit) as error:
@@ -208,8 +208,8 @@ def test_app_service_is_not_implicit_in_all_or_sandbox(monkeypatch: pytest.Monke
     assert isinstance(resolve("app-service"), app_service.AppServiceModule)
     assert all(module.name != "app-service" for module in MODULES)
     query_all = Mock(return_value=cli.EXIT_OK)
-    monkeypatch.setattr(cli, "_query_all", query_all)
+    monkeypatch.setattr(cli_query, "_query_all", query_all)
     assert cli.main(["query", "all", "--dry-run", "--json"]) == cli.EXIT_OK
     assert "app-service" not in query_all.call_args.args[1]
     assert "app-service" not in cli.APPLY_ALL_ORDER
-    assert set(cli.sandbox_module.WHITELIST) == {"nginx", "fail2ban"}
+    assert set(sandbox.WHITELIST) == {"nginx", "fail2ban"}

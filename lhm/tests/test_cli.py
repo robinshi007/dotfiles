@@ -1,4 +1,5 @@
 import json
+import os
 import sys
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
@@ -8,18 +9,20 @@ from unittest.mock import Mock
 import pytest
 from conftest import FakeExec
 
-from lhm import cli
-from lhm.core import apt_timer, apt_view, resources
+from lhm import checkers, cli, cli_rollback
+from lhm.core import apt_timer, apt_view, colors, resources
 from lhm.core.confirm import BYPASS_ENV
+from lhm.core.files import locked_target
 from lhm.core.report import Status, StepResult
 from lhm.core.runner import Runner
+from lhm.modules import fail2ban, ssh, ssh_accounts, ssh_runtime, ssh_watchdog, sysctl, updates
 
 SSH_HARDENING = ("apply", "ssh-hardening")
 
 
 @pytest.fixture(autouse=True)
 def _isolate_ssh_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(cli.ssh_module, "HOME_ROOT", tmp_path / "absent-home")
+    monkeypatch.setattr(ssh, "HOME_ROOT", tmp_path / "absent-home")
 
 
 def test_query_system_has_local_info_without_public_ip(
@@ -161,9 +164,7 @@ def _runner_factory(fake_exec: Any) -> Any:
 
 
 @pytest.fixture
-def updates_runtime(
-    fake_exec: FakeExec, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> Path:
+def updates_runtime(fake_exec: FakeExec, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
     from lhm.modules import updates
 
     run = tmp_path / "run"
@@ -172,6 +173,8 @@ def updates_runtime(
     monkeypatch.setattr(updates, "CONTROL_PATH", run / "lhm-apt-control")
     monkeypatch.setattr(updates, "APT_CONF", tmp_path / "51-lhm")
     monkeypatch.setattr(updates, "read_policy", lambda: None)
+    monkeypatch.setattr(apt_timer, "_TRUST_ROOT", tmp_path)
+    monkeypatch.setattr(apt_timer, "_ROOT_UID", os.geteuid())
     for name in ("TIMER_DROPIN", "DOWNLOAD_TIMER_DROPIN", "DROPIN", "DOWNLOAD_DROPIN"):
         path = getattr(apt_timer, name)
         monkeypatch.setattr(apt_timer, name, tmp_path / "systemd" / path.parent.name / path.name)
@@ -274,7 +277,7 @@ def test_updates_policy_status_for_query_and_check(
     if current is None:
         state["apt_policy_error"] = reason
     fake_exec.responses.append(("ufw status verbose", 0, "Status: inactive\n", ""))
-    monkeypatch.setattr(cli.updates_module, "inspect", lambda _runner: state)
+    monkeypatch.setattr(updates, "inspect", lambda _runner: state)
     monkeypatch.setattr(cli, "Runner", _runner_factory(fake_exec))
 
     assert cli.main(["query", "updates"]) == cli.EXIT_OK
@@ -305,12 +308,12 @@ def test_updates_policy_status_for_query_and_check(
 
 
 def test_rollback_dry_run_needs_no_root(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(cli, "is_root", lambda: False)
-    assert cli.main(["rollback", str(cli.ssh_module.SSHD_DROPIN), "--dry-run"]) == 0
+    monkeypatch.setattr(cli_rollback, "is_root", lambda: False)
+    assert cli.main(["rollback", str(ssh.SSHD_DROPIN), "--dry-run"]) == 0
 
 
 def test_rollback_relative_path_is_usage_error(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(cli, "is_root", lambda: True)
+    monkeypatch.setattr(cli_rollback, "is_root", lambda: True)
     assert cli.main(["rollback", "relative/file"]) == 2
 
 
@@ -333,8 +336,8 @@ def test_rollback_aborts_without_tty_or_confirmation(
     target = tmp_path / "sshd_config"
     target.write_text("current\n", encoding="utf-8")
     (tmp_path / "sshd_config.bak").write_text("previous\n", encoding="utf-8")
-    monkeypatch.setattr(cli.ssh_module, "SSHD_DROPIN", target)
-    monkeypatch.setattr(cli, "is_root", lambda: True)
+    monkeypatch.setattr(ssh, "SSHD_DROPIN", target)
+    monkeypatch.setattr(cli_rollback, "is_root", lambda: True)
     monkeypatch.delenv(BYPASS_ENV, raising=False)
     monkeypatch.setattr("sys.stdin.isatty", lambda: tty)
     prompt = Mock(side_effect=answers)
@@ -353,12 +356,12 @@ def test_rollback_backs_up_current_file_first(
     target.write_text("current\n", encoding="utf-8")
     (tmp_path / "sshd_config.bak").write_text("previous\n", encoding="utf-8")
     if ssh_target:
-        monkeypatch.setattr(cli.ssh_module, "SSHD_DROPIN", target)
+        monkeypatch.setattr(ssh, "SSHD_DROPIN", target)
     else:
-        monkeypatch.setattr(cli.sysctl_module, "SYSCTL_DROPIN", target)
+        monkeypatch.setattr(sysctl, "SYSCTL_DROPIN", target)
     current = Mock(return_value=None)
-    monkeypatch.setattr(cli.ssh_watchdog, "current", current)
-    monkeypatch.setattr(cli, "is_root", lambda: True)
+    monkeypatch.setattr(ssh_watchdog, "current", current)
+    monkeypatch.setattr(cli_rollback, "is_root", lambda: True)
     monkeypatch.delenv(BYPASS_ENV, raising=False)
     monkeypatch.setattr("sys.stdin.isatty", lambda: True)
     prompt = Mock(side_effect=["y", "n"])
@@ -378,18 +381,18 @@ def test_rollback_refuses_ssh_watchdog_state_under_target_lock(
     target = tmp_path / "99-lhm.conf"
     target.write_text("current\n", encoding="utf-8")
     (tmp_path / "99-lhm.conf.bak").write_text("previous\n", encoding="utf-8")
-    monkeypatch.setattr(cli.ssh_module, "SSHD_DROPIN", target)
-    monkeypatch.setattr(cli, "is_root", lambda: True)
-    monkeypatch.setattr(cli, "confirm_once", lambda _plan: True)
+    monkeypatch.setattr(ssh, "SSHD_DROPIN", target)
+    monkeypatch.setattr(cli_rollback, "is_root", lambda: True)
+    monkeypatch.setattr(cli_rollback, "confirm_once", lambda _plan: True)
 
     def current() -> SimpleNamespace:
-        with pytest.raises(BlockingIOError), cli.locked_target(target):
+        with pytest.raises(BlockingIOError), locked_target(target):
             pytest.fail("watchdog checked outside the SSH target lock")
         if state == "unreadable":
-            raise cli.ssh_watchdog.WatchdogError("invalid watchdog state")
+            raise ssh_watchdog.WatchdogError("invalid watchdog state")
         return SimpleNamespace(phase=state)
 
-    monkeypatch.setattr(cli.ssh_watchdog, "current", current)
+    monkeypatch.setattr(ssh_watchdog, "current", current)
     assert cli.main(["rollback", str(target)]) == cli.EXIT_FAIL
     err = capsys.readouterr().err
     assert "SSH watchdog" in err
@@ -411,9 +414,9 @@ def test_rollback_rejects_unmanaged_and_symlink_paths(
     alias.symlink_to(outside, target_is_directory=True)
     leaf = tmp_path / "leaf"
     leaf.symlink_to(target)
-    monkeypatch.setattr(cli, "is_root", lambda: True)
-    monkeypatch.setattr(cli.ssh_module, "SSHD_DROPIN", alias / "config")
-    monkeypatch.setattr(cli.sysctl_module, "SYSCTL_DROPIN", leaf)
+    monkeypatch.setattr(cli_rollback, "is_root", lambda: True)
+    monkeypatch.setattr(ssh, "SSHD_DROPIN", alias / "config")
+    monkeypatch.setattr(sysctl, "SYSCTL_DROPIN", leaf)
     for path in (target, alias / "config", leaf):
         for flags in ([], ["--dry-run"]):
             assert cli.main(["rollback", str(path), *flags]) == 2
@@ -446,11 +449,12 @@ def test_rollback_cannot_restore_old_caddy_policy_via_managed_paths_or_aliases(
     old.write_text(old_permit, encoding="utf-8")
     alias = tmp_path / "alias.conf"
     alias.symlink_to(target)
-    monkeypatch.setattr(f"lhm.modules.{module}.{attribute}", target)
-    monkeypatch.setattr(cli.sysctl_module, "SYSCTL_DROPIN", alias)
-    monkeypatch.setattr(cli, "is_root", lambda: True)
+    owner = "lhm.core.caddy_files" if module == "caddy" else "lhm.modules.fail2ban"
+    monkeypatch.setattr(f"{owner}.{attribute}", target)
+    monkeypatch.setattr(sysctl, "SYSCTL_DROPIN", alias)
+    monkeypatch.setattr(cli_rollback, "is_root", lambda: True)
     confirm = Mock(return_value=True)
-    monkeypatch.setattr(cli, "confirm_once", confirm)
+    monkeypatch.setattr(cli_rollback, "confirm_once", confirm)
 
     for flags in ([], ["--dry-run"]):
         assert cli.main(["rollback", str(target), *flags]) == cli.EXIT_USAGE
@@ -477,8 +481,8 @@ def test_rollback_managed_file_without_backup_fails(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     target = tmp_path / "managed"
-    monkeypatch.setattr(cli.ssh_module, "SSHD_DROPIN", target)
-    monkeypatch.setattr(cli, "is_root", lambda: True)
+    monkeypatch.setattr(ssh, "SSHD_DROPIN", target)
+    monkeypatch.setattr(cli_rollback, "is_root", lambda: True)
     assert cli.main(["rollback", str(target)]) == 1
     assert "no backup found" in capsys.readouterr().err
 
@@ -490,10 +494,10 @@ def test_rollback_refuses_target_held_by_another_operation(
     target.write_text("current", encoding="utf-8")
     older = target.with_suffix(".bak")
     older.write_text("previous", encoding="utf-8")
-    monkeypatch.setattr(cli.ssh_module, "SSHD_DROPIN", target)
-    monkeypatch.setattr(cli, "is_root", lambda: True)
-    monkeypatch.setattr(cli, "confirm_once", lambda _plan: True)
-    with cli.locked_target(target):
+    monkeypatch.setattr(ssh, "SSHD_DROPIN", target)
+    monkeypatch.setattr(cli_rollback, "is_root", lambda: True)
+    monkeypatch.setattr(cli_rollback, "confirm_once", lambda _plan: True)
+    with locked_target(target):
         assert cli.main(["rollback", str(target)]) == 1
     assert target.read_text(encoding="utf-8") == "current"
     assert not target.with_suffix(".bak.1").exists()
@@ -505,15 +509,15 @@ def test_rollback_refuses_backup_that_changed_after_preview(
     target = tmp_path / "managed"
     target.write_text("current", encoding="utf-8")
     target.with_suffix(".bak").write_text("previous", encoding="utf-8")
-    monkeypatch.setattr(cli.ssh_module, "SSHD_DROPIN", target)
-    monkeypatch.setattr(cli, "is_root", lambda: True)
+    monkeypatch.setattr(ssh, "SSHD_DROPIN", target)
+    monkeypatch.setattr(cli_rollback, "is_root", lambda: True)
 
     def confirm(_plan: list[str]) -> bool:
         target.with_suffix(".bak.1").write_text("a newer backup", encoding="utf-8")
         return True
 
-    monkeypatch.setattr(cli.ssh_watchdog, "current", lambda: None)
-    monkeypatch.setattr(cli, "confirm_once", confirm)
+    monkeypatch.setattr(ssh_watchdog, "current", lambda: None)
+    monkeypatch.setattr(cli_rollback, "confirm_once", confirm)
     assert cli.main(["rollback", str(target)]) == 1
     assert "backup changed" in capsys.readouterr().err
     assert target.read_text(encoding="utf-8") == "current"
@@ -545,9 +549,10 @@ def test_apply_ssh_hardening_dry_run_prints_banner_and_port(
     from lhm.modules import ssh
 
     monkeypatch.setattr(ssh, "SSHD_DROPIN", tmp_path / "99-lhm.conf")
+    monkeypatch.setattr(ssh_runtime, "SSHD_DROPIN", ssh.SSHD_DROPIN)
     uid = tmp_path.stat().st_uid or 1
     account = ssh.userkeys.Account("ops", uid, tmp_path.stat().st_gid or 1, tmp_path)
-    monkeypatch.setattr(ssh, "_permission_account", lambda *args, **kwargs: account)
+    monkeypatch.setattr(ssh_accounts, "permission_account", lambda *args, **kwargs: account)
     monkeypatch.setattr(cli, "Runner", _runner_factory(fake_exec))
     wait = Mock(side_effect=AssertionError("dry-run must not wait"))
     monkeypatch.setattr(ssh.ssh_watchdog, "wait_for_outcome", wait)
@@ -685,11 +690,11 @@ def test_ssh_watchdog_root_gate_and_dry_run(
     dispatch = Mock()
     monkeypatch.setattr(cli, "is_root", is_root)
     monkeypatch.setattr(cli, "confirm_once", confirm)
-    monkeypatch.setattr(cli.ssh_module, operation, dispatch)
+    monkeypatch.setattr(ssh, operation, dispatch)
     runner = Mock(wraps=Runner)
-    configure = Mock(wraps=cli.colors.configure)
+    configure = Mock(wraps=colors.configure)
     monkeypatch.setattr(cli, "Runner", runner)
-    monkeypatch.setattr(cli.colors, "configure", configure)
+    monkeypatch.setattr(colors, "configure", configure)
     args = [*SSH_HARDENING, action, "txid"]
     flags = ["--dry-run", "--verbose", "--color", "never", "--json"]
     if placement is None:
@@ -741,7 +746,7 @@ def test_ssh_watchdog_aborts_without_tty_or_confirmation_even_with_bypass(
     prompt = Mock(side_effect=answers)
     dispatch = Mock()
     monkeypatch.setattr("builtins.input", prompt)
-    monkeypatch.setattr(cli.ssh_module, operation, dispatch)
+    monkeypatch.setattr(ssh, operation, dispatch)
 
     assert cli.main([*SSH_HARDENING, action, "txid", "--json"]) == cli.EXIT_ABORT
     captured = capsys.readouterr()
@@ -767,7 +772,7 @@ def test_ssh_watchdog_preserves_interrupted_confirmation_result(
     prompt = Mock(side_effect=KeyboardInterrupt)
     dispatch = Mock()
     monkeypatch.setattr("builtins.input", prompt)
-    monkeypatch.setattr(cli.ssh_module, operation, dispatch)
+    monkeypatch.setattr(ssh, operation, dispatch)
 
     assert cli.main([*SSH_HARDENING, action, "txid", "--json"]) == exit_code
     captured = capsys.readouterr()
@@ -823,10 +828,10 @@ def test_ssh_watchdog_dispatches_after_one_confirmation_and_reports_result(
         assert not runner.dry_run
         calls.append(txid)
         if outcome == "exception":
-            raise cli.ssh_watchdog.WatchdogError("invalid watchdog state")
+            raise ssh_watchdog.WatchdogError("invalid watchdog state")
         return [StepResult(operation, Status(outcome), "result from watchdog")]
 
-    monkeypatch.setattr(cli.ssh_module, operation, dispatch)
+    monkeypatch.setattr(ssh, operation, dispatch)
     assert cli.main([*SSH_HARDENING, action, "txid", "--json"]) == exit_code
     captured = capsys.readouterr()
     (step,) = json.loads(captured.out)
@@ -847,7 +852,7 @@ def test_apply_ssh_user_dry_run_defers_key_import(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     monkeypatch.setattr(cli, "Runner", _runner_factory(fake_exec))
-    monkeypatch.setattr(cli.ssh_module, "geteuid", lambda: 0)
+    monkeypatch.setattr(ssh, "geteuid", lambda: 0)
     args = ["apply", "ssh-user", "robin", "--key", str(tmp_path / "missing.pub"), "--dry-run"]
     assert cli.main(args) == 0
     out = capsys.readouterr().out
@@ -905,11 +910,11 @@ def test_apply_fail2ban_forwards_caddy_topology_options(
     run_module.assert_called_once()
     assert run_module.call_args.args[0] == "fail2ban"
     assert run_module.call_args.kwargs == {
-        "bantime": cli.fail2ban_module.SSHD_BANTIME,
+        "bantime": fail2ban.SSHD_BANTIME,
         "findtime": "30m",
         "maxretry": "3",
         "caddy": False,
-        "caddy_maxretry": cli.fail2ban_module.CADDY_MAXRETRY,
+        "caddy_maxretry": fail2ban.CADDY_MAXRETRY,
         "caddy_direct": direct,
         "caddy_protected_paths": paths,
         "caddy_revoke_direct": revoke,
@@ -1036,10 +1041,10 @@ def test_query_all_json_emits_pure_json(
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    from lhm.modules import caddy
+    from lhm.core import caddy_files
 
-    monkeypatch.setattr(caddy, "CADDYFILE", tmp_path / "Caddyfile")
-    monkeypatch.setattr(caddy, "INSTALL_HOLD", tmp_path / "caddy-install-hold.conf")
+    monkeypatch.setattr(caddy_files, "CADDYFILE", tmp_path / "Caddyfile")
+    monkeypatch.setattr(caddy_files, "INSTALL_HOLD", tmp_path / "caddy-install-hold.conf")
     snapshot = {
         "cpu": {"model": "Example CPU", "logical_cpus": 4, "busy_pct": 20.0},
         "memory": dict.fromkeys(("total_bytes", "available_bytes", "used_bytes", "used_pct")),
@@ -1205,7 +1210,7 @@ def test_check_status_column_is_colored(
 
     monkeypatch.setattr(cli, "Runner", _runner_factory(fake_exec))
     monkeypatch.setattr(
-        cli,
+        checkers,
         "CHECKERS",
         {module.name: (lambda runner: (True, "fine")) for module in cli.MODULES}
         | {"ssh": lambda runner: (False, "weak")},
@@ -1356,7 +1361,8 @@ def test_check_ssh_accepts_custom_port_and_reports_unknown_when_unprobeable(
     dropin.write_text(ssh.desired_conf(2200, ["ops"]), encoding="utf-8")
     dropin.chmod(0o644)
     monkeypatch.setattr(ssh, "SSHD_DROPIN", dropin)
-    monkeypatch.setattr(ssh, "_SSHD_DROPIN_UID", dropin.stat().st_uid)
+    monkeypatch.setattr(ssh_runtime, "SSHD_DROPIN", dropin)
+    monkeypatch.setattr(ssh_runtime, "_SSHD_DROPIN_UID", dropin.stat().st_uid)
     monkeypatch.setattr(ssh, "geteuid", lambda: 0)
     monkeypatch.setattr(ssh, "users_with_keys", lambda _runner: ["ops"])
     fake_exec.responses.append(
@@ -1369,12 +1375,12 @@ def test_check_ssh_accepts_custom_port_and_reports_unknown_when_unprobeable(
             "",
         )
     )
-    ok, detail = cli._check_ssh(Runner(exec_fn=fake_exec))
+    ok, detail = checkers.check_ssh(Runner(exec_fn=fake_exec))
     assert ok is True
     assert detail == "key-only ssh on port 2200"
 
     # When sshd -T cannot be probed on an otherwise configured host, report UNKNOWN (None).
     unprobeable = FakeExec([("sshd -T", 1, "", "Permission denied")])
-    ok, detail = cli._check_ssh(Runner(exec_fn=unprobeable))
+    ok, detail = checkers.check_ssh(Runner(exec_fn=unprobeable))
     assert ok is None
     assert "effective port unavailable" in detail

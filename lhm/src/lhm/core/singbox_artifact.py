@@ -7,7 +7,6 @@ import json
 import os
 import stat
 import struct
-import subprocess
 import tarfile
 import zlib
 from collections.abc import Iterator
@@ -19,15 +18,17 @@ from types import MappingProxyType
 from typing import BinaryIO, Literal
 
 from lhm.core.mutations import mutations_allowed
+from lhm.core.runner import Runner
 from lhm.core.singbox_release import SingBoxArtifactError as SingBoxArtifactError
 from lhm.core.singbox_release import SingBoxRelease as SingBoxRelease
-from lhm.core.singbox_release import discover_latest_stable as discover_latest_stable
 from lhm.core.singbox_release import (
+    _run_bounded,
     linux_arch,
     trusted_curl,
     validate_discovered_release,
     verify_release_asset,
 )
+from lhm.core.singbox_release import discover_latest_stable as discover_latest_stable
 from lhm.core.singbox_release import version_key as version_key
 
 _STAGING_PARENT = Path("/var/lib")
@@ -94,7 +95,7 @@ def _staging_parent() -> Path:
     return _STAGING_PARENT
 
 
-def _download(release: SingBoxRelease, archive: BinaryIO) -> None:
+def _download(release: SingBoxRelease, archive: BinaryIO, *, runner: Runner | None = None) -> None:
     command = [
         str(trusted_curl()),
         "-q",
@@ -119,29 +120,27 @@ def _download(release: SingBoxRelease, archive: BinaryIO) -> None:
     command.extend(("--url", release.asset_url))
     digest = hashlib.sha256()
     size = 0
-    # No inherited proxy, TLS override, or curlrc; never log signed redirect URLs.
-    with subprocess.Popen(
-        command,
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.DEVNULL,
-        env={"LC_ALL": "C"},
-    ) as proc:
-        assert proc.stdout is not None
+
+    def write(chunk: bytes) -> None:
+        nonlocal size
+        size += len(chunk)
+        digest.update(chunk)
         try:
-            while chunk := proc.stdout.read(min(_CHUNK_SIZE, release.archive_size + 1 - size)):
-                size += len(chunk)
-                # curl < 8.4 does not enforce --max-filesize on unknown-length transfers.
-                if size > release.archive_size:
-                    raise SingBoxArtifactError("sing-box archive exceeds its pinned size")
-                digest.update(chunk)
-                archive.write(chunk)
-            status = proc.wait(timeout=5)
-            if status != 0:
-                raise SingBoxArtifactError(f"sing-box HTTPS download failed (curl status {status})")
-        finally:
-            if proc.poll() is None:
-                proc.kill()
+            written = archive.write(chunk)
+        except OSError as exc:
+            raise SingBoxArtifactError("could not write sing-box archive") from exc
+        if written != len(chunk):
+            raise SingBoxArtifactError("short write to sing-box archive")
+
+    _run_bounded(
+        command,
+        runner=runner,
+        purpose="sing-box HTTPS download",
+        timeout=95,
+        env={"LC_ALL": "C"},
+        sink=write,
+        limit=release.archive_size,
+    )
     if size != release.archive_size or digest.hexdigest() != release.archive_sha256:
         raise SingBoxArtifactError("sing-box archive does not match its pinned size and SHA-256")
     archive.seek(0)
@@ -264,9 +263,11 @@ def _extract(archive: BinaryIO, release: SingBoxRelease, target: Path) -> str:
 
 
 @contextmanager
-def acquire_singbox(release: SingBoxRelease | None = None) -> Iterator[SingBoxArtifact]:
+def acquire_singbox(
+    release: SingBoxRelease | None = None, *, runner: Runner | None = None
+) -> Iterator[SingBoxArtifact]:
     """Stage the bootstrap pin or attest an explicit release, without rediscovery."""
-    if not mutations_allowed():
+    if not mutations_allowed() or (runner is not None and runner.dry_run):
         raise SingBoxArtifactError("cannot acquire sing-box in dry-run mode")
     attest = release is not None
     if release is None:
@@ -282,14 +283,14 @@ def acquire_singbox(release: SingBoxRelease | None = None) -> Iterator[SingBoxAr
             binary = Path(directory) / "sing-box"
             archive_path = Path(directory) / release.asset_name
             with archive_path.open("x+b") if attest else TemporaryFile(dir=directory) as archive:
-                _download(release, archive)
+                _download(release, archive, runner=runner)
                 if attest:
                     archive.flush()
-                    verify_release_asset(release, archive_path)
+                    verify_release_asset(release, archive_path, runner=runner)
                 binary_sha256 = _extract(archive, release, binary)
             if attest:
                 archive_path.unlink()
-        except (OSError, EOFError, tarfile.TarError, zlib.error, subprocess.TimeoutExpired) as exc:
+        except (OSError, EOFError, tarfile.TarError, zlib.error) as exc:
             raise SingBoxArtifactError(f"could not stage sing-box: {exc}") from exc
         yield SingBoxArtifact(
             binary,

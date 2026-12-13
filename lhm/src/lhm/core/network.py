@@ -114,7 +114,8 @@ def _ip_json(runner: Runner, *args: str) -> list[object] | None:
     return None
 
 
-def _interfaces(runner: Runner) -> list[Interface] | None:
+def read_interfaces(runner: Runner) -> list[Interface] | None:
+    """Return local interfaces, or None if the probe fails or records are malformed."""
     records = _ip_json(runner, "address", "show")
     if records is None:
         return None
@@ -248,7 +249,7 @@ def _public_ip(runner: Runner, family: Family) -> str | None:
 def inspect(runner: Runner, *, public_ip: bool = False) -> NetworkState:
     """Collect local state and, only on request, probe each HTTPS address family."""
     ipv6, current_ipv6 = _read_ipv6_state()
-    interfaces = _interfaces(runner)
+    interfaces = read_interfaces(runner)
     ipv4_routes, ipv4_incomplete = _default_routes(runner, 4)
     ipv6_routes, ipv6_incomplete = _default_routes(runner, 6)
     state: NetworkState = {

@@ -3,6 +3,7 @@ import json
 import pytest
 
 from lhm import cli
+from lhm.modules import updates
 
 WINDOW = "Sun 03:00-04:00"
 CONFIGURE = ["--maintenance-window", WINDOW, "--timezone", "UTC"]
@@ -95,7 +96,7 @@ def test_query_updates_shows_window_and_report_only_mode(
 def test_query_updates_preserves_unknown_policy_access(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    policy = {"status": "unknown", "error": "permission denied"}
+    policy: dict[str, object] = {"status": "unknown", "error": "permission denied"}
     _stub_inspect(monkeypatch, policy)
 
     assert cli.main(["query", "updates", "--dry-run"]) == cli.EXIT_OK
@@ -110,7 +111,7 @@ def test_query_updates_preserves_unknown_policy_access(
 
 def _stub_inspect(monkeypatch: pytest.MonkeyPatch, policy: dict[str, object]) -> None:
     monkeypatch.setattr(
-        cli.updates_module,
+        updates,
         "inspect",
         lambda _runner: {
             "installed": True,

@@ -1,5 +1,6 @@
 """Opt-in, offline acceptance for a pinned Caddy/CrowdSec lab stack."""
 
+import errno
 import fcntl
 import hashlib
 import http.client
@@ -18,6 +19,7 @@ from collections.abc import Callable
 from contextlib import ExitStack
 from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, HTTPServer
+from io import BufferedReader
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from time import monotonic, sleep
@@ -42,12 +44,11 @@ STRICT_SEAM = Path(__file__).resolve().parent / "waf-strict/trial/Caddyfile"
 STRICT_ARTIFACTS = STRICT_SEAM.parents[1] / "artifact-sha256.json"
 # Independently reviewed header-guard build (linux/amd64; GOAMD64=v1).
 STRICT_ARTIFACTS_SHA256 = "7f84eeb9c2331bf8920a64ff7c0dbc95d1721a8ba2fe7174ac5c52ff418a3780"
-MODULES = {
-    b"crowdsec",
-    b"http.handlers.crowdsec",
-    b"http.handlers.appsec",
-    b"http.handlers.rate_limit",
-}
+# The separately pinned credential trial cannot import LHM. Tests bind this
+# standalone inventory to the stock manifest used by candidate_config.
+MODULES = frozenset(
+    {b"crowdsec", b"http.handlers.crowdsec", b"http.handlers.appsec", b"http.handlers.rate_limit"}
+)
 
 
 class TrialCaddy(Protocol):
@@ -108,6 +109,33 @@ def attested_guest(*, isolated: bool = False) -> None:
             raise Skip("a detectable VM, not a container, is required")
 
 
+def regular_input(path: Path) -> BufferedReader:
+    require(path.is_absolute() and ".." not in path.parts, "invalid asset path")
+    flags = os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
+    try:
+        with ExitStack() as stack:
+            parent = None
+            for part in path.parent.parts:
+                parent = os.open(part, flags | os.O_PATH | os.O_DIRECTORY, dir_fd=parent)
+                stack.callback(os.close, parent)
+            fd = os.open(path.name, flags | os.O_RDONLY, dir_fd=parent)
+            try:
+                require(stat.S_ISREG(os.fstat(fd).st_mode), "assets must be regular files")
+                return open(fd, "rb")
+            except BaseException:
+                os.close(fd)
+                raise
+    except FileNotFoundError:
+        raise
+    except OSError:
+        raise Failed("cannot open regular asset without following links") from None
+
+
+def input_bytes(path: Path) -> bytes:
+    with regular_input(path) as source:
+        return source.read()
+
+
 def pins(
     assets: Path, *, strict_pin: str | None = None, verified: dict[str, str] | None = None
 ) -> dict[str, Path]:
@@ -117,7 +145,7 @@ def pins(
         return values
 
     try:
-        data = (assets / "sha256.json").read_bytes()
+        data = input_bytes(assets / "sha256.json")
         if strict_pin is not None:
             require(hashlib.sha256(data).hexdigest() == strict_pin, "strict manifest pin mismatch")
         manifest = json.loads(data, object_pairs_hook=unique)
@@ -130,7 +158,7 @@ def pins(
     if not required <= manifest.keys():
         raise Skip("manifest lacks required binary or fixture pins")
     if strict_pin is not None:
-        reviewed = STRICT_ARTIFACTS.read_bytes()
+        reviewed = input_bytes(STRICT_ARTIFACTS)
         require(
             hashlib.sha256(reviewed).hexdigest() == STRICT_ARTIFACTS_SHA256,
             "strict artifact manifest differs from the independently reviewed pin",
@@ -140,6 +168,7 @@ def pins(
     result: dict[str, Path] = {}
     for name, sha256 in sorted(manifest.items()):
         relative = Path(name)
+        require(relative.as_posix() == name, "invalid pinned asset name")
         fixture = (
             re.fullmatch(r"fixtures/(?:[a-zA-Z0-9._-]+/)*[a-zA-Z0-9._-]+", name)
             and ".." not in relative.parts
@@ -152,26 +181,38 @@ def pins(
             "invalid SHA-256 pin",
         )
         path = assets / relative
-        if not path.exists():
-            raise Skip("a pinned binary or fixture is missing")
-        require(path.resolve() == path and path.is_file(), "assets must be regular files")
-        with path.open("rb") as source:
+        try:
+            source = regular_input(path)
+        except FileNotFoundError:
+            raise Skip("a pinned binary or fixture is missing") from None
+        with source:
             require(
                 hashlib.file_digest(source, "sha256").hexdigest() == sha256,
                 f"SHA-256 mismatch: {name}",
             )
-        if name in BINARIES:
-            require(os.access(path, os.X_OK), f"pinned binary is not executable: {name}")
+            if name in BINARIES:
+                require(
+                    os.access(f"/proc/self/fd/{source.fileno()}", os.X_OK),
+                    f"pinned binary is not executable: {name}",
+                )
         result[name] = path
         if verified is not None:
             verified[name] = sha256
     return result
 
 
-def run(stage: str, args: list[str | Path], work: Path, env: dict[str, str]) -> bytes:
+def run(
+    stage: str,
+    args: list[str | Path],
+    work: Path,
+    env: dict[str, str],
+    *,
+    pass_fds: tuple[int, ...] = (),
+) -> bytes:
     try:
         return subprocess.run(
             args,
+            pass_fds=pass_fds,
             cwd=work,
             env=env,
             stdin=subprocess.DEVNULL,
@@ -203,9 +244,11 @@ def start(
     env: dict[str, str],
     *,
     config_input: BinaryIO | None = None,
+    pass_fds: tuple[int, ...] = (),
 ) -> subprocess.Popen[bytes]:
     proc = subprocess.Popen(
         args,
+        pass_fds=pass_fds,
         cwd=work,
         env=env,
         stdin=config_input if config_input is not None else subprocess.DEVNULL,
@@ -344,8 +387,9 @@ def digest_file(path: Path) -> str:
 def candidate_config(work: Path, binary: Path, upstream: int) -> LabConfig:
     # -I intentionally excludes PYTHONPATH; use the reviewed checkout, not an installed LHM.
     sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+    from lhm.core import caddy_files
     from lhm.core.waf_policy import WafPolicy
-    from lhm.modules import caddy, waf
+    from lhm.modules import waf
 
     digest = digest_file(binary)
     policy = WafPolicy(
@@ -357,20 +401,20 @@ def candidate_config(work: Path, binary: Path, upstream: int) -> LabConfig:
         window_seconds=60,
         body_max_bytes=1024,
         artifact_sha256=digest,
-        expected_modules=tuple(module.decode("ascii") for module in MODULES),
+        expected_modules=waf.STOCK_MODULE_IDS,
     )
-    caddy.ADMIN_SOCKET = work / "admin.sock"
-    caddy.ACCESS_LOG = work / "candidate-access.log"
-    baseline = caddy.desired_conf(site=SITE, upstream=f"127.0.0.1:{upstream}")
+    caddy_files.ADMIN_SOCKET = work / "admin.sock"
+    caddy_files.ACCESS_LOG = work / "candidate-access.log"
+    baseline = caddy_files.desired_conf(site=SITE, upstream=f"127.0.0.1:{upstream}")
     candidate = waf.render_candidate(current=baseline, policy=policy, opted_in=True)
     waf.check_candidate(candidate, binary=binary)
     text = candidate.caddyfile
     # Change only the lab transport and state paths, not the generated route or WAF app.
     global_part, catchall, rest = text.partition("\nhttp:// {\n")
     _, site, route = rest.partition(f"\n{SITE} {{\n")
-    admin = f"admin unix/{caddy.ADMIN_SOCKET}"
+    admin = f"admin unix/{caddy_files.ADMIN_SOCKET}|0600"
     require(
-        bool(catchall and site and admin in global_part and str(caddy.ACCESS_LOG) in route),
+        bool(catchall and site and admin in global_part and str(caddy_files.ACCESS_LOG) in route),
         "cannot bind the rendered candidate safely inside the lab",
     )
     global_part = global_part.replace(admin, f"{admin}\n\tpersist_config off")
@@ -479,12 +523,15 @@ def qualify_candidate(
 ) -> None:
     backend = Counter(stack)
     lab = candidate_config(work, binary, backend.port)
-    from lhm.modules import caddy
+    from lhm.core import caddy_files, caddy_runtime
+    from lhm.core.caddy_config import CaddyError
 
     config = work / "Caddyfile"
     config.write_text(lab.text)
     adapt_args = [binary, "adapt", "--config", config, "--adapter", "caddyfile"]
-    expected = caddy._fingerprint(run("adapt local candidate", adapt_args, work, env).decode())
+    expected = caddy_runtime.config_fingerprint(
+        run("adapt local candidate", adapt_args, work, env).decode()
+    )
 
     def verify(edge: subprocess.Popen[bytes]) -> None:
         require(edge.poll() is None, "rendered Caddy candidate has exited")
@@ -495,15 +542,16 @@ def qualify_candidate(
         deadline = monotonic() + 5
         while edge.poll() is None and monotonic() < deadline:
             try:
-                if caddy._fingerprint(caddy._runtime_json(edge.pid)) == expected:
+                if caddy_runtime.caller_runtime_fingerprint(edge.pid) == expected:
                     return
-            except (OSError, caddy.CaddyError):
+            except (OSError, CaddyError):
                 pass
             sleep(0.05)
         raise Failed("active handlers/config differ from the adapted local candidate")
 
     def launch() -> subprocess.Popen[bytes]:
-        caddy.ADMIN_SOCKET.unlink(missing_ok=True)  # Our private socket; a fatal exit can leave it.
+        # Our private socket; a fatal exit can leave it.
+        caddy_files.ADMIN_SOCKET.unlink(missing_ok=True)
         edge = start(
             stack,
             "rendered Caddy candidate",
@@ -607,23 +655,63 @@ def strict_anomaly(backend: Counter, stub: Counter, status: int) -> None:
     )
 
 
+def seal(fd: int) -> None:
+    # Linux UAPI values for Python builds without the sealing constants.
+    fcntl.fcntl(
+        fd,
+        getattr(fcntl, "F_ADD_SEALS", 1033),
+        getattr(fcntl, "F_SEAL_WRITE", 8)
+        | getattr(fcntl, "F_SEAL_GROW", 4)
+        | getattr(fcntl, "F_SEAL_SHRINK", 2)
+        | getattr(fcntl, "F_SEAL_SEAL", 1),
+    )
+
+
+def executable_memfd() -> int:
+    name = "lhm-waf-strict-caddy"
+    flags = os.MFD_ALLOW_SEALING | os.MFD_CLOEXEC
+    try:
+        return os.memfd_create(name, flags | getattr(os, "MFD_EXEC", 0x0010))
+    except OSError as exc:
+        if exc.errno != errno.EINVAL:
+            raise
+        # Older kernels reject the unknown MFD_EXEC flag.
+        return os.memfd_create(name, flags)
+
+
+def sealed_caddy(stack: ExitStack, path: Path, expected: str) -> int:
+    fd = executable_memfd()
+    binary = stack.enter_context(os.fdopen(fd, "w+b"))
+    with regular_input(path) as source:
+        shutil.copyfileobj(source, binary)
+    binary.flush()
+    seal(fd)
+    binary.seek(0)
+    require(
+        hashlib.file_digest(binary, "sha256").hexdigest() == expected,
+        "strict trial requires the pinned Caddy binary",
+    )
+    return fd
+
+
 def strict_trial(
     stack: ExitStack,
     work: Path,
     assets: dict[str, Path],
+    caddy_fd: int,
     verified: dict[str, str],
     env: dict[str, str],
     key: bytes,
     start_lapi: Callable[[], subprocess.Popen[bytes]],
     start_appsec: Callable[[], subprocess.Popen[bytes]],
 ) -> None:
-    secret_free = assets[STRICT_CONFIG].read_bytes()
+    secret_free = input_bytes(assets[STRICT_CONFIG])
     require(
         hashlib.sha256(secret_free).hexdigest() == verified[STRICT_CONFIG]
-        and secret_free == STRICT_SEAM.read_bytes(),
+        and secret_free == input_bytes(STRICT_SEAM),
         "trial config does not match the pinned fixed HTTP/1 seam",
     )
-    binary = assets["caddy"]
+    binary = Path(f"/proc/self/fd/{caddy_fd}")
     conf = work / STRICT_CONFIG
     conf.write_bytes(secret_free)
     adapted = run(
@@ -631,6 +719,7 @@ def strict_trial(
         [binary, "adapt", "--config", conf, "--adapter", "caddyfile"],
         work,
         env,
+        pass_fds=(caddy_fd,),
     )
     # Run from these exact bytes, not an editable config path. The fixed seam
     # intentionally has no admin endpoint, so this is a launch check.
@@ -638,11 +727,7 @@ def strict_trial(
     with os.fdopen(fd, "w+b") as config:
         config.write(adapted)
         config.flush()
-        fcntl.fcntl(
-            fd,
-            fcntl.F_ADD_SEALS,
-            fcntl.F_SEAL_WRITE | fcntl.F_SEAL_GROW | fcntl.F_SEAL_SHRINK | fcntl.F_SEAL_SEAL,
-        )
+        seal(fd)
         config.seek(0)
         lapi = start_lapi()
         appsec = start_appsec()
@@ -655,6 +740,7 @@ def strict_trial(
             work,
             {**env, "LHM_TRIAL_APPSEC_KEY": key.decode("ascii")},
             config_input=config,
+            pass_fds=(caddy_fd,),
         )
 
     def verify(proc: subprocess.Popen[bytes], name: str) -> None:
@@ -685,6 +771,20 @@ def strict_trial(
     )
 
 
+def check_modules(modules: set[bytes] | frozenset[bytes], *, strict: bool) -> None:
+    handler = STRICT_HANDLER.encode()
+    if strict:
+        require(
+            {b"crowdsec", handler} <= modules and b"http.handlers.appsec" not in modules,
+            "strict trial requires the patched handler, not stock AppSec",
+        )
+    else:
+        require(
+            MODULES <= modules and handler not in modules,
+            "pinned Caddy requires stock WAF modules without the strict handler",
+        )
+
+
 def accept(
     work: Path,
     assets: dict[str, Path],
@@ -702,6 +802,31 @@ def accept(
         strict_verified is None or trial_caddy_start is None,
         "strict and credential trial flavors cannot be combined",
     )
+    with ExitStack() as stack:
+        caddy_fds: tuple[int, ...] = ()
+        if strict_verified is not None:
+            fd = sealed_caddy(stack, assets["caddy"], strict_verified["caddy"])
+            caddy_fds = (fd,)
+        _accept(
+            work,
+            assets,
+            backend_port,
+            trial_caddy_start,
+            trial_credential_guard,
+            strict_verified,
+            caddy_fds,
+        )
+
+
+def _accept(
+    work: Path,
+    assets: dict[str, Path],
+    backend_port: int,
+    trial_caddy_start: TrialCaddyStart | None,
+    trial_credential_guard: Callable[[], None] | None,
+    strict_verified: dict[str, str] | None,
+    caddy_fds: tuple[int, ...],
+) -> None:
     env: dict[str, str] = dict.fromkeys(
         ("HOME", "TMPDIR", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_RUNTIME_DIR"),
         str(work),
@@ -711,7 +836,7 @@ def accept(
         if name.startswith("fixtures/"):
             dest = work / name
             dest.parent.mkdir(parents=True, exist_ok=True)
-            data = source.read_bytes()
+            data = input_bytes(source)
             if strict_verified is not None:
                 require(
                     hashlib.sha256(data).hexdigest() == strict_verified[name],
@@ -728,21 +853,18 @@ def accept(
     config = work / "fixtures/config.yaml"
     crowdsec = [assets["crowdsec"], "-c", config]
     cscli = [assets["cscli"], "-c", config]
-    caddy = assets["caddy"]
-    modules = run("Caddy module inventory", [caddy, "list-modules"], work, env).splitlines()
-    if strict_verified is None:
-        require(MODULES <= set(modules), "pinned Caddy lacks required stock WAF modules")
-    else:
-        require(
-            digest_file(caddy) == strict_verified["caddy"]
-            and {b"crowdsec", STRICT_HANDLER.encode()} <= set(modules)
-            and b"http.handlers.appsec" not in modules,
-            "strict trial requires the patched handler, not stock AppSec",
-        )
+    caddy = Path(f"/proc/self/fd/{caddy_fds[0]}") if caddy_fds else assets["caddy"]
+    modules = run(
+        "Caddy module inventory", [caddy, "list-modules"], work, env, pass_fds=caddy_fds
+    ).splitlines()
+    check_modules(set(modules), strict=strict_verified is not None)
+    if strict_verified is not None:
         for name in ("crowdsec", "cscli"):
             flag = "-version" if name == "crowdsec" else "version"
+            with regular_input(assets[name]) as source:
+                digest = hashlib.file_digest(source, "sha256").hexdigest()
             require(
-                digest_file(assets[name]) == strict_verified[name]
+                digest == strict_verified[name]
                 and strict_release(run(f"{name} version", [assets[name], flag], work, env)),
                 f"strict trial requires pinned {name} v1.8.1",
             )
@@ -789,7 +911,17 @@ def accept(
             return start(stack, "AppSec", [*crowdsec, "-no-api"], port, work, env)
 
         if strict_verified is not None:
-            strict_trial(stack, work, assets, strict_verified, env, key, start_lapi, start_appsec)
+            strict_trial(
+                stack,
+                work,
+                assets,
+                caddy_fds[0],
+                strict_verified,
+                env,
+                key,
+                start_lapi,
+                start_appsec,
+            )
             return
         if trial_caddy_start is None:
             qualify_candidate(stack, work, caddy, env, key, cscli, start_lapi, start_appsec)
@@ -870,10 +1002,12 @@ def accept(
 
 def main(args: list[str]) -> int:
     try:
-        stock = len(args) == 2 and args[0] == "--disposable-guest"
-        strict = len(args) == 4 and args[:2] == ["--disposable-guest", "--strict-trial"]
-        if stock or strict:
-            attested_guest()
+        stock = len(args) == 2
+        strict = len(args) == 4 and args[1] == "--strict-trial"
+        if (stock or strict) and args[0] in {"--disposable-guest", "--check-assets"}:
+            check_only = args[0] == "--check-assets"
+            if not check_only:
+                attested_guest()
             assets = Path(args[2] if strict else args[1])
             extra = args[3:] if strict else []
             if strict:
@@ -883,9 +1017,14 @@ def main(args: list[str]) -> int:
                 )
             if not assets.is_absolute():
                 raise Skip("asset directory must be absolute")
-            assets = assets.resolve()
-            if not (assets / "sha256.json").is_file():
-                raise Skip("missing asset manifest sha256.json")
+            if check_only:
+                pins(assets, strict_pin=extra[0] if strict else None)
+                print("Asset pins verified only; no WAF acceptance or activation.")
+                return 0
+            try:
+                regular_input(assets / "sha256.json").close()
+            except FileNotFoundError:
+                raise Skip("missing asset manifest sha256.json") from None
             unshare = tool("unshare")
             os.execve(
                 unshare,

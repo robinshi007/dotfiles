@@ -7,12 +7,25 @@ import os
 import re
 import stat
 import sys
+from contextlib import ExitStack
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Literal, NoReturn, TypedDict, TypeGuard
+from typing import Literal, NoReturn, TypedDict, TypeGuard, cast, get_args
+
+from lhm.core.fs_trust import open_dir
+from lhm.modules.exposure import (
+    Binding,
+    Container,
+    Docker,
+    DockerPort,
+    FirewallBackend,
+    Inventory,
+    Status,
+    normalize_binding,
+)
 
 _MAX_POLICY_BYTES = 65_536
-_MAX_INVENTORY_BYTES = 262_144
+_MAX_EXPOSURE_BYTES = 1_048_576
 _MAX_RULES = 64
 _MAX_SOURCES = 32
 _IFACE = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,14}")
@@ -137,9 +150,15 @@ def _sources(value: object, ip: _IP) -> tuple[str, ...]:
         if network.version != ip.version or network.prefixlen == 0:
             raise PolicyError("source CIDRs must restrict sources in the endpoint address family")
         networks.append(network)
-    if len(set(networks)) != len(networks) or any(
-        network.prefixlen == 0 for network in ipaddress.collapse_addresses(networks)
-    ):
+    if len(set(networks)) != len(networks):
+        raise PolicyError("source CIDRs must be distinct and must not allow all sources")
+    # Every network passed the endpoint family check above.
+    collapsed = (
+        ipaddress.collapse_addresses(cast(list[ipaddress.IPv4Network], networks))
+        if ip.version == 4
+        else ipaddress.collapse_addresses(cast(list[ipaddress.IPv6Network], networks))
+    )
+    if any(network.prefixlen == 0 for network in collapsed):
         raise PolicyError("source CIDRs must be distinct and must not allow all sources")
     return tuple(map(str, networks))
 
@@ -172,6 +191,7 @@ def parse_policy(data: bytes) -> Policy:
             raise PolicyError("expected a concrete non-loopback, non-link-local unicast IP")
         if not _port(port) or (proto != "tcp" and proto != "udp"):
             raise PolicyError("expected an integer published port and tcp or udp")
+        proto = cast(Literal["tcp", "udp"], proto)
         selector = (iface, ip, port, proto)
         if selector in selectors:
             raise PolicyError("duplicate ingress rule selector")
@@ -182,6 +202,11 @@ def parse_policy(data: bytes) -> Policy:
 
 def _trusted(info: os.stat_result) -> bool:
     return info.st_uid in (0, os.geteuid()) and not info.st_mode & 0o022
+
+
+def _check_directory(_depth: int, info: os.stat_result) -> None:
+    if not _trusted(info):
+        raise PolicyError("untrusted JSON input directory")
 
 
 def _filesystem_type(fd: int) -> int:
@@ -256,16 +281,12 @@ def _read_input(path: Path | str, limit: int) -> bytes:
     path_flags = path_flag | _PATH_FLAGS
     dir_flags = path_flags | os.O_DIRECTORY
     try:
-        parent = os.open("/", dir_flags)
-        try:
-            for component in path.parts[1:-1]:
-                if not _trusted(os.fstat(parent)):
-                    raise PolicyError("untrusted JSON input directory")
-                child = os.open(component, dir_flags, dir_fd=parent)
-                os.close(parent)
-                parent = child
-            if not _trusted(os.fstat(parent)):
-                raise PolicyError("untrusted JSON input directory")
+        with ExitStack() as stack:
+            root = os.open("/", dir_flags)
+            stack.callback(os.close, root)
+            parent, _ = stack.enter_context(
+                open_dir(root, path.parts[1:-1], check=_check_directory, path_only=True)
+            )
             pinned = os.open(path.name, path_flags, dir_fd=parent)
             try:
                 before = os.fstat(pinned)
@@ -293,8 +314,6 @@ def _read_input(path: Path | str, limit: int) -> bytes:
                     os.close(fd)
             finally:
                 os.close(pinned)
-        finally:
-            os.close(parent)
     except PolicyError:
         raise
     except (OSError, ValueError) as exc:
@@ -306,25 +325,147 @@ def load_policy(path: Path | str) -> Policy:
     return parse_policy(_read_input(path, _MAX_POLICY_BYTES))
 
 
-def load_inventory(path: Path | str) -> dict[str, object]:
-    """Read a supplied structured snapshot with the same file trust checks as the policy."""
-    data = _decode(_read_input(path, _MAX_INVENTORY_BYTES), _MAX_INVENTORY_BYTES)
-    if not isinstance(data, dict):
-        raise PolicyError("expected an inventory JSON object")
-    return data
+def _offline_port(value: object) -> tuple[DockerPort, _Endpoint | None]:
+    record = _object(value)
+    port, proto = record.get("container_port"), record.get("proto")
+    kind, host = record.get("kind"), record.get("host")
+    if (
+        record.keys() != DockerPort.__required_keys__
+        or not _port(port)
+        or not isinstance(proto, str)
+        or (proto != "tcp" and proto != "udp")
+        or not isinstance(kind, str)
+    ):
+        raise PolicyError("invalid Docker port")
+    if (kind == "exposed_only" or kind == "routing_unknown") and host is None:
+        return DockerPort(container_port=port, proto=proto, kind=kind, host=None), None
+    if kind == "published" and isinstance(host, dict):
+        address = host.get("address")
+        normalized = normalize_binding(address, host.get("port"), proto, host.get("family"))
+        if normalized and normalized[0] == host and "%" not in normalized[0]["address"]:
+            binding, ip = normalized
+            return (
+                DockerPort(container_port=port, proto=proto, kind=kind, host=binding),
+                (ip, binding["port"], proto),
+            )
+    raise PolicyError("invalid Docker publication")
+
+
+def _offline_ports(ports: list[object]) -> list[DockerPort]:
+    records: list[DockerPort] = []
+    published: set[_Endpoint] = set()
+    kinds: dict[tuple[int, str], set[str]] = {}
+    for value in ports:
+        record, endpoint = _offline_port(value)
+        seen = kinds.setdefault((record["container_port"], record["proto"]), set())
+        kind = record["kind"]
+        if seen and (kind == "exposed_only" or "exposed_only" in seen):
+            raise PolicyError("conflicting Docker port records")
+        if endpoint is not None:
+            if endpoint in published:
+                raise PolicyError("duplicate Docker publication")
+            published.add(endpoint)
+        elif kind == "routing_unknown" and kind in seen:
+            # Empty HostPort drops the address, making dual-stack records identical.
+            continue
+        seen.add(kind)
+        records.append(record)
+    return records
+
+
+def load_exposure(path: Path | str) -> Inventory:
+    """Project query JSON onto bindings only; never import proof of prerequisites."""
+    report = _object(_decode(_read_input(path, _MAX_EXPOSURE_BYTES), _MAX_EXPOSURE_BYTES))
+    docker = _object(report.get("docker"))
+    containers = docker.get("containers")
+    if (
+        not Inventory.__required_keys__
+        <= report.keys()
+        <= Inventory.__required_keys__ | {"ufw", "local_interfaces"}
+        or report.get("internet_reachability") != "unknown"
+        or report.get("listeners_status") not in get_args(Status)
+        or not isinstance(report.get("listeners"), list)
+        or any(
+            not isinstance(report.get(k, {}), dict)
+            for k in ("firewall", "caddy", "ufw", "local_interfaces")
+        )
+        or docker.keys() != Docker.__required_keys__
+        or docker.get("status") not in get_args(Status)
+        or docker.get("firewall_backend") not in get_args(FirewallBackend)
+        or docker.get("routing") not in ("unknown", "nat_only", "routed", "mixed")
+        or not isinstance(containers, list)
+        or len(containers) > 32
+        or (docker.get("status") in ("absent", "missing") and containers)
+    ):
+        raise PolicyError("invalid or unsupported exposure report")
+
+    projected: list[Container] = []
+    names: set[str] = set()
+    for item in containers:
+        container = _object(item)
+        name, ports = container.get("name"), container.get("ports")
+        mode = container.get("networking")
+        if (
+            container.keys() != Container.__required_keys__
+            or mode not in ("host", "other", "unknown", "bridge")
+            or (docker["status"] == "observed" and mode == "unknown")
+            or not isinstance(ports, list)
+            or len(ports) > 256
+        ):
+            raise PolicyError("invalid Docker container")
+        if name is not None:
+            if not isinstance(name, str) or not 1 <= len(name) <= 128 or name in names:
+                raise PolicyError("invalid or duplicate Docker container name")
+            names.add(name)
+        projected.append(
+            {
+                "name": None,
+                "networking": "host" if mode == "host" else "unknown",
+                "ports": _offline_ports(ports),
+            }
+        )
+    return {
+        "listeners_status": "unknown",
+        "listeners": [],
+        "caddy": {},
+        "firewall": {},
+        "internet_reachability": "unknown",
+        "docker": {
+            "status": "unknown",
+            "firewall_backend": "unknown",
+            "routing": "unknown",
+            "containers": projected,
+        },
+    }
+
+
+def _published_host(record: DockerPort) -> Binding | None:
+    host = record.get("host")
+    if (
+        record.get("kind") != "published"
+        or not isinstance(host, dict)
+        or not _port(host.get("port"))
+        or host.get("proto") not in ("tcp", "udp")
+        or host.get("proto") != record.get("proto")
+    ):
+        return None
+    return host
 
 
 def _publications(
-    docker: dict[str, object], blockers: set[str]
-) -> tuple[dict[_Endpoint, list[bool]], set[tuple[str, int, str]]]:
+    docker: Docker | None, blockers: set[str]
+) -> tuple[dict[_Endpoint, list[bool]], set[tuple[str, int, str]], set[tuple[int, str]]]:
     published: dict[_Endpoint, list[bool]] = {}
     wildcard: set[tuple[str, int, str]] = set()
-    containers = docker.get("containers")
+    mapped: set[tuple[int, str]] = set()
+    containers = docker.get("containers") if isinstance(docker, dict) else None
     if not isinstance(containers, list) or len(containers) > 128:
         blockers.add("docker_inventory_unverified")
-        return published, wildcard
-    for item in containers:
-        container = _object(item)
+        return published, wildcard, mapped
+    for container in containers:
+        if not isinstance(container, dict):
+            blockers.add("docker_inventory_unverified")
+            continue
         mode = container.get("networking")
         if mode == "host":
             blockers.add("host_network_observed")
@@ -334,65 +475,67 @@ def _publications(
         if not isinstance(ports, list) or len(ports) > 256:
             blockers.add("docker_inventory_unverified")
             continue
-        for item in ports:
-            record = _object(item)
+        for record in ports:
+            if not isinstance(record, dict):
+                blockers.add("docker_inventory_unverified")
+                continue
             kind = record.get("kind")
             if kind in ("routing_unknown", "routed"):
                 blockers.add("routed_or_unknown_publication")
                 continue
-            if kind == "exposed_only" and record.get("host") is None:
-                continue
-            host = _object(record.get("host"))
-            port, proto = host.get("port"), host.get("proto")
-            if (
-                kind != "published"
-                or not _port(port)
-                or (proto != "tcp" and proto != "udp")
-                or proto != record.get("proto")
-            ):
+            if not _port(record.get("container_port")) or record.get("proto") not in ("tcp", "udp"):
                 blockers.add("docker_inventory_unverified")
                 continue
+            if kind == "exposed_only" and "host" in record and record["host"] is None:
+                continue
+            host = _published_host(record)
+            if host is None:
+                blockers.add("docker_inventory_unverified")
+                continue
+            port, proto = host["port"], host["proto"]
             address = host.get("address")
-            ip = _host_ip(address)
             family = host.get("family")
             scope = host.get("scope")
+            if isinstance(address, str) and "%" in address:
+                blockers.add("docker_inventory_unverified")
+                continue
+            # TypedDict evidence may come from JSON; verify reported family and scope
+            # against the numeric address rather than trusting the supplied labels.
+            normalized = normalize_binding(address, port, proto, family if address == "*" else None)
+            binding, ip = normalized if normalized else (None, None)
+            if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+                # Even mapped zero cannot prove which family accepts this publication.
+                mapped.add((port, proto))
+                continue
+            consistent = (
+                binding is not None and family == binding["family"] and scope == binding["scope"]
+            )
             wildcard_address = address == "*" or (ip is not None and ip.is_unspecified)
             if scope == "wildcard" or wildcard_address:
-                families = _FAMILIES
-                if (
-                    scope == "wildcard"
-                    and wildcard_address
-                    and family in _FAMILIES
-                    and (ip is None or family == _family(ip))
-                ):
-                    families = (family,)
+                families = (binding["family"],) if binding and consistent else _FAMILIES
                 wildcard.update((f, port, proto) for f in families)
                 continue
-            if ip is None or family != _family(ip) or scope != _host_scope(ip):
+            if ip is None or not consistent:
                 blockers.add("docker_inventory_unverified")
                 continue
             published.setdefault((ip, port, proto), []).append(mode == "bridge")
-    return published, wildcard
+    return published, wildcard, mapped
 
 
-def _host_ip(address: object) -> _IP | None:
-    if isinstance(address, str) and address.startswith("[") and address.endswith("]"):
-        ip = _ip(address[1:-1])
-        return ip if isinstance(ip, ipaddress.IPv6Address) else None
-    return _ip(address)
+def _interface_ips(addresses: object) -> set[_IP]:
+    if not isinstance(addresses, list) or len(addresses) > 256:
+        return set()
+    ips: set[_IP] = set()
+    for address in addresses:
+        ip = _ip(address)
+        if ip is None:
+            return set()
+        ips.add(ip)
+    return ips
 
 
 def _family(ip: _IP) -> Literal["ipv4", "ipv6"]:
     return "ipv4" if ip.version == 4 else "ipv6"
-
-
-def _host_scope(ip: _IP) -> Literal["loopback", "link_local", "non_loopback"]:
-    scoped = (ip.ipv4_mapped or ip) if isinstance(ip, ipaddress.IPv6Address) else ip
-    if scoped.is_loopback:
-        return "loopback"
-    if scoped.is_link_local:
-        return "link_local"
-    return "non_loopback"
 
 
 def _backend_blockers(firewall: dict[str, object], backend: object, family: str) -> set[str]:
@@ -416,7 +559,7 @@ def _backend_blockers(firewall: dict[str, object], backend: object, family: str)
     return blockers
 
 
-def plan(policy: Policy, inventory: object = None) -> Plan:
+def plan(policy: Policy, inventory: Inventory | None = None) -> Plan:
     """Summarize parsed policy and a supplied local snapshot; never assert enforcement.
 
     Supplemental evidence fields are assertions from the caller, not inferred:
@@ -428,39 +571,45 @@ def plan(policy: Policy, inventory: object = None) -> Plan:
     original published destination available. Chain/table existence alone is
     insufficient. No evidence is collected and no snapshot proves the restriction works.
     """
-    snapshot = _object(inventory)
-    docker = _object(snapshot.get("docker"))
-    firewall = _object(snapshot.get("firewall"))
-    local = _object(snapshot.get("local_interfaces"))
+    snapshot = inventory if isinstance(inventory, dict) else None
+    docker = snapshot.get("docker") if snapshot else None
+    firewall = _object(snapshot.get("firewall")) if snapshot else {}
+    local = _object(snapshot.get("local_interfaces")) if snapshot else {}
     interfaces = _object(local.get("addresses"))
     baseline: set[str] = set()
-    if docker.get("status") != "observed":
+    if not isinstance(docker, dict):
+        docker = None
+    if not docker or docker.get("status") != "observed":
         baseline.add("docker_inventory_unverified")
-    routing = docker.get("routing")
+    routing = docker.get("routing") if docker else None
     if routing in ("routed", "mixed"):
         baseline.add("non_nat_routing")
     elif routing != "nat_only":
         baseline.add("nat_only_routing_unverified")
-    publications, wildcard = _publications(docker, baseline)
+    publications, wildcard, mapped = _publications(docker, baseline)
+    backend = docker.get("firewall_backend") if docker else None
+    by_family = {f: baseline | _backend_blockers(firewall, backend, f) for f in _FAMILIES}
+    # JSON-compatible policy and interface addresses are strings. Convert each
+    # distinct policy IP and each requested interface once for numeric comparisons.
+    targets = {ip: ipaddress.ip_address(ip) for ip in {r.published_ip for r in policy}}
+    local_ips = {
+        iface: _interface_ips(interfaces.get(iface))
+        for iface in {r.ingress_iface for r in policy}
+        if local.get("status") == "observed"
+    }
     rules: list[RuleReport] = []
     for rule in policy:
-        ip = ipaddress.ip_address(rule.published_ip)
+        ip = targets[rule.published_ip]
         family = _family(ip)
-        blockers = baseline | _backend_blockers(firewall, docker.get("firewall_backend"), family)
-        addresses = interfaces.get(rule.ingress_iface)
-        if (
-            local.get("status") != "observed"
-            or not isinstance(addresses, list)
-            or len(addresses) > 256
-            or ip not in [_ip(address) for address in addresses]
-        ):
+        blockers = by_family[family].copy()
+        if ip not in local_ips.get(rule.ingress_iface, ()):
             blockers.add("local_interface_ip_unverified")
         matches = publications.get((ip, rule.published_port, rule.proto), [])
         if (family, rule.published_port, rule.proto) in wildcard:
             blockers.add("wildcard_publication")
         if not matches:
             blockers.add("no_exact_publication")
-        elif len(matches) != 1:
+        if len(matches) > 1 or (rule.published_port, rule.proto) in mapped:
             blockers.add("ambiguous_publication")
         if matches and not all(matches):
             blockers.add("bridge_publication_unverified")

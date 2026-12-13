@@ -13,6 +13,8 @@ from collections.abc import Mapping
 from pathlib import Path, PurePosixPath
 from typing import Literal, TextIO
 
+from lhm.core.runner_process import StreamError, StreamRequest, run_bounded
+
 VERSION = "0.36.2-9"
 # Debian trixie main/binary-all/Packages. This pins the reviewed config, preinst,
 # postinst, triggers, unit, and default ENABLED=no together, not just the version.
@@ -164,7 +166,15 @@ def override(root: Path) -> str:
 def _query(
     *args: str, env: Mapping[str, str], data: str | None = None
 ) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(args, env=env, input=data, capture_output=True, text=True, timeout=10)
+    timeout = 30 if args == ("/usr/bin/dpkg", "--audit") else 10
+    stdin = data.encode() if data is not None else None
+    request = StreamRequest(list(args), env=env, stdin=stdin, timeout=timeout)
+    result = run_bounded(request, embedded=True)
+    if result.returncode is None:
+        raise AdmissionError("missing package query status")
+    return subprocess.CompletedProcess(
+        args, result.returncode, result.stdout.decode(), result.stderr.decode()
+    )
 
 
 def _require_no_preseed(environ: Mapping[str, str], root: Path) -> None:
@@ -216,10 +226,10 @@ def _exact_archive(stream: TextIO, root: Path) -> Path:
 
 
 def _archive_tar(path: Path, option: str, environ: Mapping[str, str]) -> tarfile.TarFile:
-    result = subprocess.run(
-        ["/usr/bin/dpkg-deb", option, str(path)], env=environ, capture_output=True, timeout=10
-    )
-    if result.returncode or result.stderr:
+    cmd = ["/usr/bin/dpkg-deb", option, str(path)]
+    request = StreamRequest(cmd, env=environ, timeout=10, max_stdout=8 << 20)
+    result = run_bounded(request, embedded=True)
+    if not result.ok or result.stderr:
         raise AdmissionError("cannot read the reviewed UFW archive's trigger inputs")
     return tarfile.open(fileobj=io.BytesIO(result.stdout), mode="r:")
 
@@ -390,7 +400,7 @@ if __name__ == "__main__":
         AdmissionError,
         OSError,
         ValueError,
-        subprocess.SubprocessError,
+        StreamError,
         tarfile.TarError,
     ) as exc:
         sys.exit(f"lhm: UFW installation refused: {exc}")

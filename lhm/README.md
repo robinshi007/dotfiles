@@ -42,11 +42,11 @@ imply deployment or real-environment acceptance.
 
 | Task | Implemented in the repository | Deployment / real-environment acceptance |
 | --- | --- | --- |
-| APT maintenance | Single-node weekly UTC window; restart reporting only. | Offline coverage only for the window; no real timer run in a VM. |
-| Docker exposure | Read-only inventory and dry-run policy preview only. | No enforcement is installed and no packet filtering or external reachability is verified. |
-| SSH Fail2Ban / site WAF | The SSH jail exists. WAF is preview-only; the strict AppSec trial supports bodyless HTTP/1 GET only and has synthetic coverage. | Real trial binaries and disposable guests are ready, but formal WAF scenarios have not run. Production WAF activation remains blocked. |
-| Application service | Fresh enrollment only via explicit `--enroll`; ordinary apply verifies existing LHM-managed services. The fix gives systemd `Reload` 30 seconds and stops without retrying or submitting a start if its reply is uncertain. | The operator reported **3/3** enrollment acceptance scenarios passed on separate real disposable guests: `success` (`appaccept-b2c14dd38eee.service`, script exit 0), `conflict` (`appaccept-77cb53232f6d.service`, `PASS`), and `health-failure` (`appaccept-9c355d724531.service`, script exit 0 on the expected HTTP body mismatch). The health-failure snapshot showed the unit active and was not proof of stop; the retained enrollment lock blocked re-enrollment and the pending marker blocked ordinary verification, preventing re-adoption. The script checked that fingerprints of the pending marker, receipt, unit, and drop-in were unchanged after both refusals. The first `success` attempt timed out at the old 3-second `Reload` deadline; isolated `Reload` checks then passed 4/4. A later attempt on the original guest failed on an ambiguous mount table: a controlled test confirmed that stacked binds can share an inode but have distinct mount IDs, but the root cause on that guest remains unproven. Full runtime checks passed (`CURRENT`, negative and positive cases). No host deployment. |
-| Journald server profile | Opt-in persistent journal with tighter storage and retention limits. | Checked offline only; not validated on a host. |
+| APT maintenance | Single-node weekly UTC window; restart reporting only. | Debian 13 KVM: installed v2 and upgraded to v3. Both timers were enabled and active. A manual in-window start of the `--windowed` service completed successfully (report-only, 0 eligible security upgrades). On 2026-12-13 the timer fired automatically at 08:31:00 UTC and the service completed at 08:31:11 UTC (exit 0, report-only, 0 eligible upgrades). No package versions changed. |
+| Docker exposure | Read-only inventory and offline policy preview. | Separate experimental commands offer a temporary restriction or a manually recovered policy, not continuous enforcement or an external reachability check. |
+| SSH Fail2Ban / site WAF | The SSH jail exists. WAF is preview-only; the strict AppSec trial supports bodyless HTTP/1 GET only and has synthetic coverage. | The current strict Caddy build does not match the approved digest. The offline bundle still lacks an independently reviewed manifest digest and complete fixtures. Formal WAF scenarios have not run. Production WAF activation remains blocked. |
+| Application service | Fresh enrollment only via explicit `--enroll`; ordinary apply verifies existing LHM-managed services. The fix gives systemd `Reload` 30 seconds and stops without retrying or submitting a start if its reply is uncertain. | The operator reported **3/3** enrollment acceptance scenarios passed on separate real disposable guests: `success` (`appaccept-b2c14dd38eee.service`, script exit 0), `conflict` (`appaccept-77cb53232f6d.service`, `PASS`), and `health-failure` (`appaccept-9c355d724531.service`, script exit 0 on the expected HTTP body mismatch). The health-failure snapshot showed the unit active and was not proof of stop; the retained enrollment lock blocked re-enrollment and the pending marker blocked ordinary verification, preventing re-adoption. The script checked that fingerprints of the pending marker, receipt, unit, and drop-in were unchanged after both refusals. The first `success` attempt timed out at the old 3-second `Reload` deadline; isolated `Reload` checks then passed 4/4. A later attempt on the original guest failed on an ambiguous mount table: a controlled test confirmed that stacked binds can share an inode but have distinct mount IDs, but the root cause on that guest remains unproven. Full runtime checks passed (`CURRENT`, negative and positive cases). On 2026-12-13, after fixing parsing of Debian `procps` entries with `newconffile` and `remove-on-upgrade`, interactive CLI enrollment deployed `myapp` on a fresh isolated Debian 13 QEMU TCG guest with files-only NSS (not production). The service was active with static UID/GID `999/990`. Its private mount namespace showed a read-only root, writable state directory and an inode matching the trusted marker. `/healthz` returned HTTP 200 with the exact expected body. A second, ordinary apply made no changes and left the service running with the same PID. The original mount ambiguity did not recur. The main `lhm-test` guest's `files systemd` NSS configuration remains unsupported. |
+| Journald server profile | Opt-in persistent journal with tighter storage and retention limits. | Verified apply, persistent reads and repeat apply on Debian 13 KVM (systemd 257). Limits under load, expiry and persistence across reboot were not tested. |
 
 ## Install
 
@@ -202,10 +202,12 @@ Use this checkout environment unprivileged; it does not provision workers.
 
 Before running live `apply updates` (including through `apply all`), use a
 trusted checkout at a reviewed, committed `HEAD` containing the installer,
-`scripts/_install_common.sh`, worker sources and templates. The installer
-verifies both itself and `scripts/_install_common.sh` against `HEAD` and
-bundles that commit, not working-tree edits. Use the same release for the
-worker and CLI. From `lhm/`, as an unprivileged user:
+`scripts/_install_common.sh`, `scripts/_apt_upgrade.py` and worker inputs.
+The installer checks all three scripts against `HEAD`. Protocol v3 bundles
+only the Python sources and `apt-security.sources.tmpl` listed in
+`core/apt_runtime.py`'s `WORKER_FILES`, plus the entry point and private
+interpreter. Pair the CLI and worker from the same reviewed commit.
+For a **first install**, from `lhm/` as an unprivileged user:
 
 ```sh
 uv sync --locked --managed-python --python 3.13
@@ -224,8 +226,49 @@ active, enabled `apt-daily-upgrade.timer` that triggers
 `apt-daily-upgrade.service`. Apply configures the upgrade service to run
 the worker and the `apt-daily` service to refresh indexes only. It
 refuses conflicting local commands or managed drop-ins rather than overwriting
-them. To retire an installed worker, stop automatic upgrades first; the
-installer is not an upgrade command.
+them. The systemd `51-lhm.conf` drop-ins are distinct from the legacy
+`/etc/apt/apt.conf.d/51-lhm`; LHM no longer renders an unattended-upgrades
+configuration.
+
+**Upgrade an existing worker.** Use the same checkout and Python preparation.
+Set `OLD` to the hexadecimal SHA of the reviewed commit that built the
+installed worker, not a branch name. Both commits must be available locally.
+Use the identical reviewed managed CPython image: the complete installed
+Python tree, modes and file contents must match the staged image. A matching
+version alone is insufficient. There is no bypass; if the image differs,
+stop and recover the original reviewed image. Preview from `lhm/` with:
+
+```sh
+./scripts/install-apt-security.sh --dry-run --upgrade --from "$OLD"
+```
+
+Dry-run shows the plan without sudo; it does not verify the installed tree.
+Before replacing either component, pause LHM automation, both `apt-daily`
+and `apt-daily-upgrade` timers and any other automatic APT jobs. Prevent
+reactivation across reboot and let running LHM, APT and dpkg work finish.
+Keep automation paused throughout verification and any recovery.
+
+After review, omit `--dry-run` to upgrade. The installer checks the existing
+launcher and private tree against the old release without executing the old
+worker. Never run even a probe on an unverified tree. Under the APT control
+lock the installer rechecks the installation, probes the staged replacement,
+switches only the launcher and probes it again. If the lock is busy, wait
+for the holder to finish; never remove the lock. On success, keep the old
+runtime and independent launcher backup. Record their paths. Before resuming, verify
+the installed CLI and require both `--probe` and `--probe --windowed` on
+the verified launcher to return exactly the CLI's expected protocol and
+fingerprint. Neither probe runs an upgrade.
+
+If post-switch verification fails, the installer attempts to restore the
+previous launcher only if it can verify the backup and safely replace the
+current launcher. If the outcome is uncertain, it retains both runtimes.
+After any failure, interruption or power loss, keep automation paused and
+treat the active release as unknown. Preserve all remaining trees and any
+backup. Inspect the launcher,
+runtime and CLI against trusted release inputs offline. If necessary,
+restore the verified old launcher and runtime **and** the matching CLI;
+repeat both identity checks before resuming. Do not rely on automatic
+rollback or retry against an unknown installation.
 
 ### Provision the SSH watchdog
 
@@ -319,7 +362,11 @@ lhm apply ssh-hardening [--port 22345] [--ssh-user NAME] [--allow-user NAME]...
 lhm apply ssh-hardening confirm ID  # from a new SSH key login on the target port
 lhm apply ssh-hardening recover ID  # resolve a failed SSH transaction; use the console
 lhm apply firewall [--allow PORT/PROTO]...
-lhm --dry-run apply firewall --docker-policy FILE
+lhm --dry-run apply firewall --docker-policy FILE [--docker-exposure FILE]
+lhm docker-policy install FILE --confirm-persistent
+lhm docker-policy status
+lhm docker-policy recover --confirm-persistent
+lhm docker-policy remove --confirm-persistent
 lhm apply fail2ban [--bantime 8h] [--findtime 30m] [--maxretry 3] [--caddy-maxretry 5]
                   [--caddy | --caddy-direct --caddy-protected-path PATH ... | --caddy-revoke-direct]
 lhm apply caddy --site example.com --upstream 127.0.0.1:8080
@@ -427,6 +474,16 @@ change credentials. Unresolved identity expansions, collisions and drift fail
 closed. A fragmentless execution unit is refused unless PID 1 proves it is an
 active kernel mount from `/proc/self/mountinfo` with no identity overrides and
 all drop-ins verified on disk. A dry run does not load units or verify this proof.
+
+PID 1 may still be running a deleted systemd executable after an upgrade.
+This does not prove an upgrade occurred. LHM remains blocked and takes no
+automatic action. First verify that the `dpkg` transaction has completed.
+Never run `systemctl daemon-reexec` while packages are being unpacked.
+Do not bypass trust checks. Independently verify package
+integrity, upgrade history and operational readiness. Investigate any
+unexplained mismatch. For a confirmed upgrade, schedule an approved
+`systemctl daemon-reexec` or reboot under your maintenance policy, then
+retry LHM once maintenance is complete.
 
 Before consent, the read-only PID 1 inventory has a 30-second deadline.
 After consent, each full proof has up to 70 seconds. Individual serial
@@ -539,6 +596,22 @@ amd64 and arm64) and verifies the archive against its pinned SHA-256. The pin
 does not indicate which upstream release is latest or establish live validation.
 An ordinary `lhm update sing-box` discovers the latest official stable release
 once and verifies the selected artifact before replacing the binary.
+Initial installation and updates run download and verification tools as the
+existing Debian/Ubuntu `_apt` system account (UID 1–999, `nologin` shell)
+without supplementary groups. Its primary group must be `nogroup` (GID 65534)
+or a dedicated `_apt` group (GID 100–999) with no other primary or supplementary
+members. Missing or conflicting identities stop acquisition; LHM never retries as root.
+Anonymous verification requires a GitHub CLI that supports
+`gh release verify-asset --format json`. Debian 13's `gh` 2.46 lacks this
+support; anonymous verification was tested successfully with `gh` 2.107.0.
+The CLI inherits neither `GH_TOKEN` nor `GITHUB_TOKEN` nor any login state.
+Only `XDG_CACHE_HOME` is writable in the verification workspace. Each call
+gets a fresh temporary directory owned by `_apt` (mode `0700`), never reused.
+`HOME` and configuration directories remain read-only. This assumes `_apt`
+is not compromised: another process with the same UID can modify the cache.
+If the command is unsupported or authentication is required, the update fails.
+LHM never skips verification or falls back to the pinned bootstrap used for
+initial installation.
 `lhm update sing-box --rollback` restores the previous verified local generation
 without network access. Client and service can coexist: use `--type`
 on update, rollback or uninstall if both are managed;
@@ -756,11 +829,11 @@ managed Caddy auto-ingress eligibility. An unavailable Docker probe is not
 evidence of no publications. The exposure view is opt-in; the default query
 schemas are unchanged. Neither exposure report tests external reachability or
 changes firewall state. Docker-published traffic may bypass ordinary UFW
-input rules; LHM does not enforce Docker firewall policy.
+input rules; neither exposure report restricts that traffic.
 
 ### Preview a Docker firewall policy
 
-Docker policy is an explicit, dry-run-only preview. Start by running
+`--docker-policy` is an explicit, dry-run-only preview. Start by running
 `lhm query firewall --view exposure --json` on the **target host** without
 `--dry-run`, with enough access to observe Docker and its firewall. Review the
 actual published bindings, ingress interfaces, and network paths before
@@ -793,10 +866,19 @@ their parent directories must be owned by root or the preview user and not
 writable by group or others.
 
 Run `lhm --dry-run apply firewall --docker-policy FILE` to review the proposal.
-Do not combine it with `--allow`; there is no live mode. The command reads
-the policy and prints a report (optionally `--json`); it does not load the
-inventory, inspect the target, or install, persist, or reload rules. A valid
-nonempty policy reports `blocked` because host evidence was not collected.
+Do not combine it with `--allow`; there is no live mode. Optionally supply
+saved `lhm query firewall --view exposure --json` or `lhm query ports --view exposure --json`
+output to compare published bindings offline:
+
+```sh
+lhm --dry-run apply firewall --docker-policy policy.json --docker-exposure exposure.json --json
+```
+
+`host_evidence=offline_snapshot` identifies offline match counts and diagnostics.
+The snapshot is limited to 1 MiB, 32 containers and 256 ports per container.
+Invalid inputs fail without falling back to ordinary firewall apply.
+The preview never inspects the target or installs, persists, or reloads rules.
+With or without a snapshot, every valid nonempty policy reports `blocked`.
 Exit **0** means a preview was produced, not that prerequisites passed.
 Neither ordinary `apply firewall` nor `apply all` opts into Docker policy.
 
@@ -804,14 +886,130 @@ A rule proposes restricting only **new** ingress at the exact listed
 interface, published IP, port, and protocol; unlisted endpoints are unaffected
 by the proposal. It needs evidence of an exact bridge publication, a local
 interface/IP match, NAT-only routing, and the iptables forwarding hook for
-that address family. The current exposure report is a starting point, not
-proof of those prerequisites.
+that address family. The CLI does not trust a file to prove these prerequisites
+or inventory completeness, even when a publication matches exactly.
 
 `DOCKER-USER` does not cover host-local paths such as host-network listeners
 or traffic terminated by a host proxy. Docker's native nftables backend and
 IPv6 direct routing are different paths; do not infer coverage from an
 iptables chain or a list of published host ports. A preview is not proof of
 packet filtering or external reachability.
+
+**Isolated test (2026-12-13):** The [standalone guest test](integration/docker-policy/README.md)
+(`integration/docker-policy/run.py`) ran only inside an offline Debian 13 QEMU
+guest with Docker 26.1.5 and iptables-nft. On one IPv4 TCP bridge NAT
+publication, new connections from the allowed source succeeded and those
+from the denied source timed out (DROP 1→2, RETURN 1). The established
+connection and control port remained usable. After cleanup, normalized
+filter and NAT hashes matched baseline and no LHM rules or chains remained.
+This does not establish internet reachability or test the command below.
+
+### Temporary Docker restriction (test candidate)
+
+**Not accepted for production pending the remaining tests.** This opt-in
+command in the normal installation writes live rules. `--docker-policy` remains an offline dry-run
+preview; neither `apply firewall` nor `apply all` activates this restriction.
+
+UFW bootstrap, UFW updates and `docker-restrict` share the LHM writer lock
+`/run/.lhm-firewall.lhm.lock` even when `/etc/ufw` is absent. Before switching
+versions, stop launching older versions and let all their active and pending
+firewall writers finish: they use a different lock. Never delete or replace
+the lock file while in use. Schedule external firewall writers separately;
+the lock cannot coordinate them.
+
+```sh
+/opt/lhm/bin/lhm docker-restrict FILE --confirm-temporary
+```
+
+Use the trusted active installation as real and effective root at the host
+recovery console, not over SSH or in a container. Keep all three standard
+streams on that console. Supply the flag exactly once and confirm interactively;
+there is no bypass, dry-run, JSON or verbose mode. Use a trusted root-owned
+version 1 policy with one IPv4 TCP rule and one source CIDR.
+
+The candidate targets Debian 13, Docker 26.1.5 and stock Docker iptables-nft
+rules, without competing firewall managers, userland proxy or direct routing.
+Only one running container on the default `docker0` NAT bridge is supported.
+All publications must use the same explicit ingress IPv4 and TCP target port.
+Only new forwarded connections to the selected publication are restricted,
+not established sessions, other ports, host-local paths or direct access to
+the container. This is not container isolation.
+
+Stay at the console during the 60-second monitoring window and through
+rollback. Detected drift, loss of the caller or a timeout triggers early
+cleanup. If interrupted or rollback is not verified, rules may remain.
+Manually compare live filter and NAT rules, `DOCKER-USER`, any `LHM-` chains
+and Docker bindings with the original state. Recover only verified changes;
+do not flush tables or retry automatically.
+
+**Installed CLI test (2026-12-13):** Separate from the guest-only fixture,
+the official installer and recovery-console TTY were used in a full offline
+Debian 13 QEMU VM (Docker 26.1.5+dfsg1, iptables-nft, no UFW). Shared-lock
+contention caused no rule writes. The normal run verified rollback in
+60.369 seconds. The allowed source received HTTP 200; denied new connections
+timed out. Existing connections and the control port remained usable.
+Jump/RETURN/DROP counters were 12/4/8. Normalized filter and NAT hashes
+returned to baseline with no LHM rules or chains left. This was not a
+real-host deployment or proof of internet reachability or persistence.
+
+**Installed CLI fault tests:** Two isolated Debian 13 guests without NICs
+or UFW ran the final installed CLI (wheel `45d38651cf7c`, firewall
+`e4e3042f2caf`). Each verified filtering (jump/RETURN/DROP 3/1/2) before
+`SIGKILL` targeted one process. Killing only the caller (return code -9)
+left the rules in place for 0.322 seconds. Killing only the supervisor
+triggered a caller warning and exit 1; rules were removed in 0.314 seconds.
+Both runs restored nft, filter and NAT state exactly. All four HTTP probes
+returned 200 after cleanup, with no lock held or related processes or rules
+left. Simultaneous failure was not tested. The configuration trust check
+for hosts with UFW installed has only been tested offline.
+
+### Manual Docker policy (experimental)
+
+**Offline disposable VM only, not for production.** The [installed lifecycle checklist](integration/docker-policy/README.md#installed-docker-policy-checklist-not-run)
+has not been run. Unlike `docker-restrict`, `docker-policy install` leaves
+live rules in place without a timer. Only the journal persists by design.
+Neither `apply`, boot nor Docker restart activates or repairs this policy.
+
+Use `/opt/lhm/bin/lhm` from the trusted active installation for all four
+commands above, including `status`. Use real and effective root on the local
+host recovery console with all three streams on that TTY, no `SSH_` or
+`DOCKER_` environment variables and no container. Each change requires
+`--confirm-persistent` exactly once and interactive confirmation. No bypass,
+dry-run, JSON or verbose mode. The same trusted policy file, platform and
+network limits as `docker-restrict` apply: one IPv4 TCP publication and one
+source CIDR, new forwarded connections only.
+
+- `install` requires no saved state or existing LHM rules. It records
+  `pending` before writing rules and `active` only after verification.
+- `status` takes no confirmation or writer lock. Success means either no
+  saved state (no live check) or `active` with exact rules at observation
+  time. Read the message, not just the exit code.
+- `recover` requires `active` and the same verified publication, container
+  ID, IP and target port. It leaves exact rules alone or reinstalls absent
+  rules via `pending`. It does not repair partial rules or adopt a new target.
+- `remove` lifts the restriction only for exact owned rules. It records
+  `removing` before the write and clears the journal after verified removal.
+  If rules are absent, `remove` refuses `active`. For `pending` or `removing`
+  only, confirmed `remove` can clear the interrupted journal without writing
+  rules after verifying a clean baseline on the same target.
+
+**Exposure gap:** a restart or reload can lose the rules. Isolate ingress
+independently before maintenance and keep it isolated until live rules and
+traffic are verified. Connections made before manual recovery may survive it.
+Refusing an unsafe write does not block traffic. A failed write may have
+committed. The CLI never replays the write or retries a failed live check.
+A final sync error other than `EINTR` fails the operation even if the new
+state is visible. The CLI attempts to restore the interrupted journal.
+If unverified, inspect `docker-policy status`, `/var/lib/lhm/docker-policy/state.json`,
+Docker bindings, `DOCKER-USER`, filter and NAT rules at the console before
+confirming cleanup. Never delete state by hand to unblock a writer,
+flush tables or retry blindly. Discard an uncertain guest.
+
+Changes share the firewall lock above. Present or untrusted state blocks
+LHM UFW bootstrap, UFW updates and `docker-restrict`. Before upgrading or
+downgrading, isolate ingress, drain active and queued writers and verify
+removal with the owning version. Older versions may ignore the journal or
+use another lock. Do not switch versions with unresolved state.
 
 ### Preview a site-specific WAF policy
 
@@ -829,12 +1027,29 @@ HTTP `method`, positive integers `limit`, `window_seconds` and
 distinct `expected_modules`. These artifact and module values describe the
 intended Caddy build; they are not evidence of what is running.
 
+The offline renderer scopes protection to the policy method and Caddy's
+native `path` matcher. It matches the exact decoded path case-insensitively,
+with or without a trailing slash, after cleaning dot segments and repeated
+slashes. It ignores the query. Other requests keep baseline forwarding.
+Operators must still verify that upstream routing agrees with Caddy.
+
+The secret-free Caddy baseline accepts `run --config /etc/caddy/Caddyfile`
+with or without `--environ` immediately after `run`. Unit environment overrides
+are rejected. LHM's environment does not establish the service's environment.
+Before deploying any credentials, a future activation check must reject
+`--environ` in the effective unit because it logs the process environment.
+The renderer references the key without reading it. Production activation
+remains blocked pending secure key delivery and a qualified fail-closed build.
+
 CrowdSec's Local API (LAPI) supplies IP decisions; its separate AppSec
 listener inspects HTTP requests. LAPI availability does not prove AppSec
 availability or enforcement. The proposed default uses the direct peer's
 address rather than trusting client-supplied forwarding headers. The only
 supported `peer_mode` is `direct`; a CDN or other reverse proxy changes which
 peer Caddy sees. Stock Caddy does not include the third-party CrowdSec module.
+The stock CrowdSec integration is the only WAF preview contract. The strict
+AppSec handler is a separate lab trial, not a preview option. Its results
+cannot qualify the stock integration for production.
 
 An offline preview validates the policy and reports intent. No current Caddy
 configuration is supplied to the renderer, so no candidate is produced or
@@ -1159,6 +1374,40 @@ sudo journalctl -b -u systemd-journald.service
    checks the local HTTP-to-HTTPS redirect and backend. It does not change UFW.
    Resolve any reported failure before exposing the site; a failed backend
    check can leave Caddy active.
+
+   LHM uses mode `0644` for ordinary Caddyfiles. For Caddyfiles containing
+   secrets, it sets `root:caddy` ownership and mode `0640`, clears extended
+   ACLs, and protects new backups.
+
+   **Warning:** Existing `Caddyfile.bak*` backups may expose secrets. LHM
+   does not change them retroactively. Privately audit their permissions and
+   ACLs and rotate affected credentials if needed.
+
+   Before publishing a site or sing-box routes and releasing any installation
+   hold, LHM checks `/usr/bin/caddy version` as `caddy` without starting a
+   server. It requires a recognized stable Caddy 2.x release at least 2.7.3.
+   Debian Caddy 2.6.2 treats `|0600` as part of the socket name, and
+   2.7.0–2.7.2 still use that literal suffix on reload. If the check
+   fails, keep any hold in place, install a compatible build from a trusted
+   signed source and retry. The version floor alone does not prove support:
+   LHM still verifies the live directory and socket permissions, peer PID
+   and running configuration fingerprint.
+   LHM does not add APT sources or relax socket permissions.
+
+   Before applying WAF changes on a legacy installation, run `lhm apply caddy`
+   with both flags above. Live migration accepts a `0200` admin socket only
+   when the Caddyfile exactly matches the old LHM template and the running
+   configuration matches that file. `/var/lib/caddy/lhm-admin.sock` and its
+   trusted parent must both be owned by `caddy:caddy`; the parent must be
+   `0755` or `0700`. After reload, LHM requires `0700` on the directory and
+   `0600` on the socket. If reload cannot migrate the socket, stop
+   `caddy.service` during a maintenance window and rerun `lhm apply caddy`.
+   If the old `0200` socket remains, LHM refuses to start and never removes it.
+   Confirm `caddy.service` is stopped, check `ss -xlpn` for any listener at
+   `/var/lib/caddy/lhm-admin.sock`, and use `stat` to verify the path is a
+   `caddy:caddy` socket, not a symlink. Only if no listener exists and the
+   socket is confirmed stale, manually remove that socket alone and retry
+   `lhm apply caddy` with both flags. If uncertain, leave it untouched.
 2. Review and confirm a separate firewall run after Caddy is up and any SSH
    hardening transaction is confirmed:
 
@@ -1189,9 +1438,18 @@ sudo /opt/lhm/bin/lhm apply fail2ban --caddy-direct \
   --caddy-protected-path /admin/login --caddy-protected-path /api/private
 ```
 
-Repeat `--caddy-protected-path` for each exact path, with no wildcards or
+Repeat `--caddy-protected-path` for each literal path, with no wildcards or
 query string. The jail reads `/var/log/caddy/access.log` and counts only
 actual `401` responses on those paths (ignoring the request's query string).
+The filter accepts ASCII case variants, single percent-encoding, an optional
+trailing slash and repeated slashes with `.` segments (at most 32 slashes
+per separator). It does not resolve `..` or double encoding and is not
+equivalent to Caddy or upstream path normalization.
+
+On upgrade, an ordinary `apply fail2ban` revokes an earlier literal-only
+approval rather than broadening it. To authorize these variants, review
+the paths and repeat `--caddy-direct` with the full protected path list.
+
 It uses the socket peer IP, not forwarded headers. `--caddy-maxretry` defaults
 to 5 for both Caddy modes and must be at least 2 for the file jail. Check the
 apply result and verify the jail and ban behavior before relying on it.
@@ -1485,6 +1743,9 @@ NO_COLOR=1 /opt/lhm/bin/lhm check            # plain text
 ```sh
 uv run --locked pytest -q  # unit tests; host-management commands are faked
 uv run --locked ruff check
+# Optional local binaries: disposable Caddy loopback and synthetic logs (no Fail2Ban daemon)
+LHM_TEST_CADDY=/absolute/path/to/caddy uv run --locked pytest -q tests/test_caddy_loopback.py
+LHM_TEST_FAIL2BAN_REGEX=/usr/bin/fail2ban-regex uv run --locked pytest -q tests/test_fail2ban.py -k with_fail2ban_regex
 cd integration && sudo ./run.sh   # docker-based integration suite (9 scenarios)
 ```
 
@@ -1507,7 +1768,10 @@ test a fresh key login. Unit tests do not exercise real timer expiry.
 ## Layout
 
 ```
-src/lhm/cli.py            argparse assembly, exit codes
+src/lhm/cli.py            command dispatch, exit codes
+src/lhm/cli_parser.py     argparse assembly
+src/lhm/cli_query.py      query dispatch
+src/lhm/cli_rollback.py   rollback handling
 src/lhm/checkers.py       read-only policy evaluators used by `lhm check`
 src/lhm/core/             runner / confirm / backup / files / distro / checks / report
 src/lhm/modules/          system, updates, ssh (+ ssh_keys, ssh_config, ssh_auth,

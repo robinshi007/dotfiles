@@ -1,12 +1,33 @@
 """Shared fakes: no test invokes a real system command."""
 
+import os
 import subprocess
 from collections.abc import Iterable
+from pathlib import Path
 
 import pytest
 
 from lhm.core import colors
 from lhm.core.runner import Runner
+
+
+@pytest.fixture
+def trusted_ufw_config(
+    tmp_path_factory: pytest.TempPathFactory, monkeypatch: pytest.MonkeyPatch
+) -> Path:
+    from lhm.core import unit_paths
+    from lhm.modules import docker_persistent, firewall
+
+    root = tmp_path_factory.mktemp("ufw-root")
+    monkeypatch.setattr(docker_persistent, "_ROOT", root)
+    monkeypatch.setattr(docker_persistent, "_OWNER", os.geteuid())
+    config = root / "etc/ufw/ufw.conf"
+    config.parent.parent.mkdir(mode=0o755)
+    config.parent.mkdir(mode=0o755)
+    config.touch(mode=0o644)
+    monkeypatch.setattr(firewall, "_UFW_ROOT", root)
+    monkeypatch.setattr(unit_paths, "ROOT_UID", os.geteuid())
+    return config
 
 
 class FakeExec:

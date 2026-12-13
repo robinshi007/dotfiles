@@ -1,7 +1,9 @@
 """WAF candidate tests do not run a Caddy binary, service or network probe."""
 
 import hashlib
+import importlib.util
 import json
+import logging
 import subprocess
 from copy import deepcopy
 from dataclasses import replace
@@ -10,9 +12,11 @@ from typing import Any
 
 import pytest
 
-from lhm.core import waf_policy
+from lhm.core import caddy_files, waf_policy
 from lhm.core.mutations import mutation_mode
-from lhm.modules import caddy, waf
+from lhm.core.runner import Runner
+from lhm.core.runner_process import StreamRequest
+from lhm.modules import waf
 
 SITE = "app.example.test"
 UPSTREAM = "127.0.0.1:19000"
@@ -24,7 +28,7 @@ ADAPT_ARGS = ["adapt", "--adapter", "caddyfile", "--config", "-"]
 
 
 def _baseline(*, site: str = SITE, upstream: str = UPSTREAM) -> str:
-    return caddy.desired_conf(site=site, upstream=upstream)
+    return caddy_files.desired_conf(site=site, upstream=upstream)
 
 
 def _policy(site: str = SITE) -> waf_policy.WafPolicy:
@@ -37,12 +41,27 @@ def _policy(site: str = SITE) -> waf_policy.WafPolicy:
         window_seconds=45,
         body_max_bytes=65536,
         artifact_sha256=hashlib.sha256(ARTIFACT).hexdigest(),
-        expected_modules=tuple(waf._MODULES),
+        expected_modules=waf.STOCK_MODULE_IDS,
     )
 
 
 def _candidate() -> waf.Candidate:
     return waf.render_candidate(current=_baseline(), policy=_policy(), opted_in=True)
+
+
+def test_preview_has_no_live_mutators() -> None:
+    assert importlib.util.find_spec("lhm.modules.waf_activation") is None
+    assert not {"activate", "apply", "disable", "rollback"} & vars(waf).keys()
+    with pytest.raises(waf.WafError, match="activation unavailable"):
+        waf.require_activation(_candidate())
+
+
+def test_preview_rejects_mixed_policy() -> None:
+    policy = replace(
+        _policy(), expected_modules=(*waf.STOCK_MODULE_IDS, "http.handlers.lhm_appsec_strict")
+    )
+    with pytest.raises(waf.WafError, match="strict"):
+        waf.render_candidate(current=_baseline(), policy=policy, opted_in=True)
 
 
 @pytest.mark.parametrize(
@@ -63,13 +82,21 @@ def test_refuses_non_opted_in_unowned_or_conflicting_sites(
         waf.render_candidate(current=current, policy=_policy(site), opted_in=opted_in)
 
 
+def test_preview_requires_admin_migration() -> None:
+    with pytest.raises(waf.WafError, match="lhm apply caddy"):
+        waf.render_candidate(
+            current=_baseline().replace("|0600", ""), policy=_policy(), opted_in=True
+        )
+
+
 def test_render_is_single_site_ordered_and_secret_free(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("LHM_CROWDSEC_API_KEY", PRIVATE_OUTPUT)
     candidate = _candidate()
     text = candidate.caddyfile
+    assert f"\tadmin unix/{caddy_files.ADMIN_SOCKET}|0600\n" in text
     assert candidate.site == SITE
     assert candidate.upstream == UPSTREAM
-    assert caddy._managed_settings(text) is None
+    assert caddy_files.managed_settings(text) is None
     assert "\t\tapi_key {env.LHM_CROWDSEC_API_KEY}\n" in text
     assert "\t\tappsec_timeout 2s\n" in text
     assert "appsec_fail_open" not in text
@@ -78,9 +105,8 @@ def test_render_is_single_site_ordered_and_secret_free(monkeypatch: pytest.Monke
     assert "api_url http://127.0.0.1:8081/" in text
     assert "appsec_url http://127.0.0.1:7422/" in text
     assert "\t\tmethod POST\n" in text
-    assert (
-        '{http.request.uri} == "/api/login" || {http.request.uri}.startsWith("/api/login?")' in text
-    )
+    assert "\t\tpath /api/login /api/login/\n" in text
+    assert "expression `" not in text
     guarded = text.split("\t\troute @lhm_waf {\n")[1].split("\n\t\t}\n")[0]
     assert guarded.index("rate_limit {") < guarded.index("crowdsec\n")
     assert guarded.index("crowdsec\n") < guarded.index("appsec")
@@ -92,10 +118,12 @@ def test_render_is_single_site_ordered_and_secret_free(monkeypatch: pytest.Monke
     assert '\t\trespond "{err.status_text}" {err.status_code}\n' in text
 
 
-def test_preview_discloses_literal_scope_upstream_uncertainty_and_process_impact() -> None:
+def test_preview_discloses_normalized_scope_upstream_uncertainty_and_process_impact() -> None:
     candidate = _candidate()
     scope, parity, availability = candidate.limitations
-    assert "literal frontend path and method" in scope
+    assert "case-insensitive" in scope
+    assert "decoded" in scope and "dot segments" in scope and "repeated slashes" in scope
+    assert "trailing slash" in scope and "query" in scope
     assert "nonmatching requests retain the baseline forwarding behavior" in scope
     assert "Upstream routing parity is unverified" in parity
     assert "operator-backed evidence" in parity
@@ -117,6 +145,7 @@ class OfflineCaddy:
         )
         fixture_path = Path(__file__).parent / "fixtures" / "caddy-2.6-loopback.json"
         self.base = json.loads(fixture_path.read_text())["config"]
+        self.base["admin"]["listen"] = f"unix/{caddy_files.ADMIN_SOCKET}|0600"
         self._https(self.base)["listen"] = [":443"]
         self.virtual_host(self.base)["match"] = [{"host": [SITE]}]
         self.site_routes(self.base)[2]["handle"][0]["upstreams"] = [{"dial": UPSTREAM}]
@@ -142,13 +171,7 @@ class OfflineCaddy:
             "match": [
                 {
                     "method": ["POST"],
-                    "expression": {
-                        "expr": (
-                            '{http.request.uri} == "/api/login" || '
-                            '{http.request.uri}.startsWith("/api/login?")'
-                        ),
-                        "name": "lhm_waf",
-                    },
+                    "path": ["/api/login", "/api/login/"],
                 }
             ],
             "handle": [{"handler": "subroute", "routes": [{"handle": self.guarded}]}],
@@ -181,34 +204,30 @@ class OfflineCaddy:
     def site_routes(self, config: dict[str, Any]) -> list[dict[str, Any]]:
         return self.virtual_host(config)["handle"][0]["routes"]
 
-    def __call__(
-        self,
-        argv: list[str],
-        *,
-        input: str,
-        env: dict[str, str],
-        pass_fds: tuple[int, ...],
-        **kwargs: object,
-    ) -> subprocess.CompletedProcess[str]:
+    def __call__(self, request: StreamRequest) -> subprocess.CompletedProcess[bytes]:
+        argv = request.cmd
+        pass_fds = request.pass_fds
         self.calls.append(argv)
         assert len(pass_fds) == 1
         assert argv[0] == f"/proc/self/fd/{pass_fds[0]}"
         assert Path(argv[0]).samefile(self.binary)
-        assert env == {"LC_ALL": "C"}
-        assert kwargs["capture_output"] is True
-        assert kwargs["timeout"] == 5
+        assert request.env == {"LC_ALL": "C"}
+        assert request.timeout == 5
         args = argv[1:]
+        if args != ADAPT_ARGS:
+            assert request.stdin == b""
         if self.fail:
-            return subprocess.CompletedProcess(argv, 1, PRIVATE_OUTPUT, PRIVATE_OUTPUT)
+            private = PRIVATE_OUTPUT.encode()
+            return subprocess.CompletedProcess(argv, 1, private, private)
         if args == BUILD_ARGS:
             output = self.build
         elif args == LIST_ARGS:
             output = self.inventory
         else:
             assert args == ADAPT_ARGS
-            assert input in {_baseline(), _candidate().caddyfile}
-            output = json.dumps(self.base if input == _baseline() else self.actual)
-        return subprocess.CompletedProcess(argv, 0, output, PRIVATE_OUTPUT)
+            assert request.stdin in {_baseline().encode(), _candidate().caddyfile.encode()}
+            output = json.dumps(self.base if request.stdin == _baseline().encode() else self.actual)
+        return subprocess.CompletedProcess(argv, 0, output.encode(), PRIVATE_OUTPUT.encode())
 
 
 @pytest.fixture
@@ -216,8 +235,20 @@ def offline(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> OfflineCaddy:
     binary = tmp_path / "caddy"
     binary.write_bytes(ARTIFACT)
     fake = OfflineCaddy(binary)
-    monkeypatch.setattr(waf.subprocess, "run", fake)
+    monkeypatch.setattr(waf, "Runner", lambda: Runner(stream_fn=fake))
     return fake
+
+
+@pytest.mark.parametrize(
+    ("route", "paths"), [("/", ["/"]), ("/api/login/", ["/api/login", "/api/login/"])]
+)
+def test_exact_paths(offline: OfflineCaddy, route: str, paths: list[str]) -> None:
+    candidate = waf.render_candidate(
+        current=_baseline(), policy=replace(_policy(), route=route), opted_in=True
+    )
+    assert f"\t\tmethod POST\n\t\tpath {' '.join(paths)}\n\t}}\n" in candidate.caddyfile
+    offline.guarded_route["match"] = [{"method": ["POST"], "path": paths}]
+    waf._check_adaptation(candidate, json.dumps(offline.base), json.dumps(offline.actual))
 
 
 def test_only_adapts_and_does_not_authorize_activation(offline: OfflineCaddy) -> None:
@@ -228,12 +259,29 @@ def test_only_adapts_and_does_not_authorize_activation(offline: OfflineCaddy) ->
         waf.require_activation(candidate)
 
 
-@pytest.mark.parametrize("fault", ["module", "version", "sum", "replacement"])
+@pytest.mark.parametrize(
+    "matcher",
+    [
+        {"method": ["POST"], "path": ["/api/login"]},
+        {"method": ["POST"], "path": ["/api/login*"]},
+        {"path": ["/api/login", "/api/login/"]},
+        {"method": ["POST"], "expression": {"expr": '{http.request.uri} == "/api/login"'}},
+    ],
+)
+def test_rejects_matcher_drift(offline: OfflineCaddy, matcher: dict[str, object]) -> None:
+    offline.guarded_route["match"] = [matcher]
+    with pytest.raises(waf.WafError, match="does not match the scoped WAF route"):
+        waf.check_candidate(_candidate(), binary=offline.binary)
+
+
+@pytest.mark.parametrize("fault", ["module", "mixed", "version", "sum", "replacement"])
 def test_unverified_inventory_is_rejected_before_adapting(
     offline: OfflineCaddy, fault: str
 ) -> None:
     if fault == "module":
         offline.inventory = offline.inventory.replace("http.handlers.appsec", "other.appsec")
+    elif fault == "mixed":
+        offline.inventory += "\nhttp.handlers.lhm_appsec_strict v0.15.0 trial"
     elif fault == "version":
         offline.build = offline.build.replace("v0.15.0", "v0.16.0")
     elif fault == "sum":
@@ -271,19 +319,36 @@ def test_adapter_cannot_silently_change_the_route(offline: OfflineCaddy, fault: 
 
 
 def test_failures_and_dry_run_do_not_echo_config(
-    offline: OfflineCaddy, capsys: pytest.CaptureFixture[str]
+    offline: OfflineCaddy, capsys: pytest.CaptureFixture[str], caplog: pytest.LogCaptureFixture
 ) -> None:
+    caplog.set_level(logging.INFO, logger="lhm.runner")
     candidate = _candidate()
     with pytest.raises(waf.WafError, match="canonical"):
         waf.check_candidate(replace(candidate, caddyfile=PRIVATE_OUTPUT), binary=offline.binary)
     with mutation_mode(dry_run=True), pytest.raises(waf.WafError, match="dry-run"):
         waf.check_candidate(candidate, binary=offline.binary)
+    runner = Runner(dry_run=True, stream_fn=offline)
+    with pytest.raises(waf.WafError, match="dry-run"):
+        waf.check_candidate(candidate, binary=offline.binary, runner=runner)
     assert offline.calls == []
     offline.fail = True
+    runner = Runner(stream_fn=offline)
     with pytest.raises(waf.WafError, match="offline Caddy check failed") as exc:
-        waf.check_candidate(candidate, binary=offline.binary)
+        waf.check_candidate(candidate, binary=offline.binary, runner=runner)
     assert PRIVATE_OUTPUT not in str(exc.value)
+    assert PRIVATE_OUTPUT not in caplog.text + repr(runner.history)
     assert capsys.readouterr() == ("", "")
+
+
+@pytest.mark.parametrize("output", [b"\xff", b"x" * (2**20 + 1)], ids=["utf8", "limit"])
+def test_invalid_or_oversized_stream_fails_closed(offline: OfflineCaddy, output: bytes) -> None:
+    def execute(req: StreamRequest) -> subprocess.CompletedProcess[bytes]:
+        return subprocess.CompletedProcess(req.cmd, 0, output, PRIVATE_OUTPUT.encode())
+
+    runner = Runner(stream_fn=execute)
+    with pytest.raises(waf.WafError, match="offline Caddy check could not run") as exc:
+        waf.check_candidate(_candidate(), binary=offline.binary, runner=runner)
+    assert PRIVATE_OUTPUT not in str(exc.value)
 
 
 def test_mismatched_artifact_is_never_executed(offline: OfflineCaddy) -> None:

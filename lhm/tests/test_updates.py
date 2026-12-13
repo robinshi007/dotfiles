@@ -8,11 +8,11 @@ from datetime import UTC, datetime, timedelta
 from email.utils import format_datetime
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from typing import Any
+from typing import Any, TypedDict
 
 import pytest
 
-from lhm import cli
+from lhm import cli_query
 from lhm.core import apt_security, apt_view
 from lhm.core.distro import DistroError
 from lhm.core.maintenance import MaintenancePolicy, PolicyError, parse_policy
@@ -39,6 +39,11 @@ OPEN = datetime(2026, 11, 29, 3, 0, tzinfo=UTC)
 CLOSED = OPEN + timedelta(hours=1)
 
 
+class WindowOptions(TypedDict):
+    maintenance_window: str
+    timezone: str
+
+
 def signed_release(
     meta: str = DEBIAN_RELEASE,
     *,
@@ -61,7 +66,7 @@ class AptFixture:
         self.root = root
         self.exec = fake_exec
         self.downloads: list[bytes] = []
-        self.private_policy_override = ""
+        self.private_config_override: str | None = None
         self.private_error = ""
         self.bootstrap_actions: str | None = None
         self.views: dict[Path, str] = {}
@@ -215,9 +220,9 @@ class AptFixture:
                 meta = f"Origin: Ubuntu\nLabel: Ubuntu\nCodename: noble\nSuite: {suite}\n"
             artifact = FIXTURES / "security.payload"
             checksums = []
+            prefix = root / "lists" / f"{number}_dists_{suite}_"
             for component in source["components"].split():
                 key = f"{component}/binary-{arch}/Packages"
-                prefix = root / "lists" / f"{number}_dists_{suite}_"
                 filename = Path(f"{prefix}{key.replace('/', '_')}")
                 data = (
                     INDEX_DATA.rstrip()
@@ -249,7 +254,10 @@ class AptFixture:
             root = Path(config).parent
             self.views[root] = (root / "lhm.sources").read_text(encoding="utf-8")
             if "/usr/bin/apt-config" in cmd:
-                out = Path(config).read_text(encoding="utf-8") + self.private_policy_override
+                out = Path(config).read_text(encoding="utf-8")
+                assert "Unattended-Upgrade::" not in out
+                if self.private_config_override is not None:
+                    out = self.private_config_override
                 return subprocess.CompletedProcess(cmd, 0, out, "")
             if "update" in cmd and self.private_error:
                 return subprocess.CompletedProcess(cmd, 1, "", self.private_error)
@@ -325,7 +333,7 @@ def test_configure_only_commits_policy_and_timer_then_refuses_bypasses(
     monkeypatch.setattr(updates, "Runner", apt.runner)
     monkeypatch.setattr(updates, "configure_maintenance_timer", bind)
     module = updates.UpdatesModule()
-    options = {"maintenance_window": WINDOW, "timezone": "UTC"}
+    options: WindowOptions = {"maintenance_window": WINDOW, "timezone": "UTC"}
     planned = module.apply(Runner(dry_run=True), **options)
     assert [step.status for step in planned] == [Status.PLANNED]
     assert apt.exec.calls == [] and apt.policy_file is None
@@ -394,7 +402,7 @@ def test_pending_timer_survives_crash_and_blocks_all_entrypoints(
     monkeypatch: pytest.MonkeyPatch,
     crash_on: str,
 ) -> None:
-    options = {"maintenance_window": WINDOW, "timezone": "UTC"}
+    options: WindowOptions = {"maintenance_window": WINDOW, "timezone": "UTC"}
     module = updates.UpdatesModule()
 
     def crash(*args: object) -> str:
@@ -603,19 +611,23 @@ def test_windowed_security_upgrade_runs_before_optional_needrestart_bootstrap(
     assert updates.automatic_main(windowed=True) == 0
     assert steps == ["upgrade admitted"]
     state = updates.inspect(apt.runner(), probe_package=False)
-    assert state["last_outcome"]["status"] == "completed"
+    outcome = state["last_outcome"]
+    assert isinstance(outcome, dict)
+    assert outcome["status"] == "completed"
 
 
 def test_windowed_view_refuses_unexpected_post_invoke_hook(apt: AptFixture) -> None:
-    apt.private_policy_override = 'DPkg::Post-Invoke:: "/unsafe-needrestart";\n'
     security = apt_security.AptSecurity(apt.runner())
     with apt_view.isolated_view(security, security.sources(), window=(OPEN, CLOSED)) as view:
+        apt.private_config_override = (
+            view.config_dump() + 'DPkg::Post-Invoke:: "/unsafe-needrestart";\n'
+        )
         with pytest.raises(DistroError, match="unexpected effective APT hooks"):
             view.verify_config()
 
 
 def test_normal_upgrade_remains_full_and_missing_tools_are_bootstrapped(apt: AptFixture) -> None:
-    apt.conf.write_text(updates.desired_conf((POLICY,)), encoding="utf-8")
+    apt.conf.write_text(apt.policy(), encoding="utf-8")
     for pkg in ("curl", "tmux", updates.PACKAGE, updates.HTTPS_PACKAGE):
         apt.respond(f"dpkg-query -W -f=${{db:Status-Status}} {pkg}", rc=1)
     results = apt.apply()
@@ -624,7 +636,7 @@ def test_normal_upgrade_remains_full_and_missing_tools_are_bootstrapped(apt: Apt
     assert results["apt upgrade"] is Status.CHANGED
     assert results["install missing packages"] is Status.CHANGED
     assert results["verify"] is Status.OK
-    assert apt.conf.read_text(encoding="utf-8") == updates.desired_conf((POLICY,))
+    assert apt.conf.read_text(encoding="utf-8") == apt.policy()
     assert not (apt.parts / apt_security.MANAGED_SOURCE).exists()
     executed = "\n".join(apt.commands())
     assert executed.index("apt-get update") < executed.index("gpgv --keyring")
@@ -647,7 +659,7 @@ def test_security_only_bootstraps_in_separate_view_but_leaves_local_policy(apt: 
     apt.respond("apt-config dump", old)
     results = apt.apply(security_only=True)
     assert results["security upgrade"] is Status.CHANGED
-    assert results["verify"] is Status.FAIL
+    assert results["verify"] is Status.OK
     configs = [
         next(arg for arg in cmd if arg.startswith("APT_CONFIG="))
         for cmd in apt.exec.calls
@@ -671,21 +683,22 @@ def test_security_only_bootstraps_in_separate_view_but_leaves_local_policy(apt: 
         'Unattended-Upgrade::Origins-Pattern::override "o=Debian";\n',
     ],
 )
-def test_normal_apply_and_query_refuse_missing_or_broadened_effective_policy(
-    apt: AptFixture, effective: str
-) -> None:
-    desired = updates.desired_conf((POLICY,))
+def test_normal_apply_and_query_ignore_legacy_origins(apt: AptFixture, effective: str) -> None:
+    desired = apt.policy()
     apt.conf.write_text(desired, encoding="utf-8")
     local = apt.conf.with_name("99-local")
     local.write_text(effective, encoding="utf-8")
     apt.respond("apt-config dump", apt.policy() + effective if effective else "")
     result = apt.apply()
     assert result["apt upgrade"] is Status.CHANGED
-    assert result["verify"] is Status.FAIL
+    assert result["verify"] is Status.OK
     view = updates.inspect(apt.runner())
-    assert view["apt_conf_current"] is False
-    assert view["apt_policy_security_only"] is False
-    assert "apt_policy_error" in view
+    assert view["apt_conf_current"] is True
+    assert view["apt_policy_security_only"] is True
+    assert view["apt_downloads_isolated"] is True
+    assert view["apt_legacy_conf_current"] is None
+    assert view["apt_legacy_policy_security_only"] is None
+    assert "apt_policy_error" not in view
     assert apt.conf.read_text(encoding="utf-8") == desired
     assert local.read_text(encoding="utf-8") == effective
     assert not any("noninteractive unattended-upgrade" in cmd for cmd in apt.commands())
@@ -693,7 +706,7 @@ def test_normal_apply_and_query_refuse_missing_or_broadened_effective_policy(
 
 
 def test_second_run_does_not_rewrite_current_config_or_install(apt: AptFixture) -> None:
-    apt.conf.write_text(updates.desired_conf((POLICY,)), encoding="utf-8")
+    apt.conf.write_text(apt.policy(), encoding="utf-8")
     results = apt.apply()
     assert results["verify"] is Status.OK
     assert not list(apt.conf.parent.glob("51-lhm.bak*"))
@@ -745,8 +758,12 @@ def test_query_reports_private_runtime_as_unknown(
     assert state["apt_policy_security_only"] is None
     assert state["apt_downloads_isolated"] is None
     assert "unverified" in str(state["apt_policy_error"])
-    _, rows, _, _ = cli._query_updates(apt.runner())
+    _, rows, payload, colors = cli_query._query_updates(apt.runner())
     assert ["effective security policy verified", "unknown"] in rows
+    assert all("51-lhm" not in cell for row in rows for cell in row)
+    assert len(colors) == len(rows)
+    assert isinstance(payload, dict)
+    assert payload["apt_conf"] == str(apt.conf)
 
 
 @pytest.mark.parametrize(
@@ -823,7 +840,6 @@ def test_contested_version_downloads_only_authenticated_security_payload(
         data=INDEX_DATA.rstrip() + b"\nFilename: third-party.payload\n",
     )
     apt.respond(TARGET_CMD, apt.index() + "\n" + third_party)
-    apt.conf.write_text(updates.desired_conf((POLICY,)), encoding="utf-8")
     assert updates.inspect(apt.runner())["apt_policy_security_only"] is True
     apt.exec.calls.clear()
     result = apt.apply(security_only=True)
@@ -949,12 +965,12 @@ def test_real_apt_prints_only_the_security_uri_and_hash_for_a_contested_version(
         assert "third-party" not in scoped_result
 
 
-@pytest.mark.parametrize("failure", ["refresh", "policy"])
+@pytest.mark.parametrize("failure", ["refresh", "isolation"])
 def test_private_view_failure_never_falls_back(apt: AptFixture, failure: str) -> None:
     if failure == "refresh":
         apt.private_error = "signed security refresh failed"
     else:
-        apt.private_policy_override = 'Unattended-Upgrade::Allowed-Origins:: "Debian:bookworm";'
+        apt.private_config_override = ""
     result = apt.apply(security_only=True)
     assert result["updates"] is Status.FAIL
     assert not any("apt-get upgrade" in cmd for cmd in apt.commands())
@@ -1375,7 +1391,6 @@ def test_default_port_accepts_exact_scoped_uri_without_broadening_site(
     uri = f"{scheme}://security.debian.org:{port}/debian-security/"
     apt.respond(CONFIGURED_CMD, apt.target(uri))
     apt.respond(TARGET_CMD, apt.index(apt.target(uri.replace(f":{port}/", "/"))))
-    apt.conf.write_text(updates.desired_conf((POLICY,)), encoding="utf-8")
     assert apt.apply()["verify"] is Status.OK
 
 

@@ -112,13 +112,13 @@ def _key_blob_ok(key_type: str, blob: str) -> bool:
         return False
 
 
-def _strip_key_line(line: str) -> str:
+def strip_key_line(line: str) -> str:
     return line.removesuffix("\r").strip(_KEY_WHITESPACE)
 
 
 def is_pubkey_line(line: str) -> bool:
     """Validate an OpenSSH ``type base64 [comment]`` record and its key blob."""
-    stripped = _strip_key_line(line)
+    stripped = strip_key_line(line)
     if not stripped or stripped.startswith("#"):
         return False
     if any((ord(char) < 32 and char != "\t") or ord(char) == 127 for char in stripped):
@@ -131,7 +131,7 @@ def is_pubkey_line(line: str) -> bool:
 
 def parse_pubkey(text: str, *, error_cls: type[ValueError] = ValueError) -> str:
     for line in text.split("\n"):
-        stripped = _strip_key_line(line)
+        stripped = strip_key_line(line)
         if not stripped or stripped.startswith("#"):
             continue
         if not is_pubkey_line(line):

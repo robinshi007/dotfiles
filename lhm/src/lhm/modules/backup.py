@@ -48,8 +48,7 @@ def validate_target(value: str) -> Path:
     if not SAFE_TARGET.fullmatch(str(target)):
         # A space splits systemd's ReadWritePaths=, % is a specifier expansion.
         raise TargetError(
-            f"refusing backup target {value!r}: only [A-Za-z0-9/_.-] are allowed "
-            "(no spaces or '%')"
+            f"refusing backup target {value!r}: only [A-Za-z0-9/_.-] are allowed (no spaces or '%')"
         )
     # Resolve '//etc' and symlinked parents before the guards: Path('//') != Path('/').
     resolved = target.resolve(strict=False)
@@ -108,6 +107,7 @@ def newest_archive(target: Path) -> Path | None:
         return None
     return max(archives, key=lambda path: path.stat().st_mtime)
 
+
 def verify_archive(target: Path) -> StepResult:
     """FAIL-gating: the test run must leave an archive plus its sha256 manifest."""
     archive = newest_archive(target)
@@ -121,9 +121,7 @@ def verify_archive(target: Path) -> StepResult:
     return StepResult("verify", Status.OK, f"{archive.name} + {manifest.name} present")
 
 
-def apply_backup(
-    runner: Runner, *, target: str = "", keep: int = DEFAULT_KEEP
-) -> list[StepResult]:
+def apply_backup(runner: Runner, *, target: str = "", keep: int = DEFAULT_KEEP) -> list[StepResult]:
     try:
         target_dir = validate_target(target)
     except TargetError as exc:

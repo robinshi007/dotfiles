@@ -12,7 +12,7 @@ from tempfile import TemporaryDirectory
 from urllib.parse import urlsplit
 
 from lhm.core.distro import APT_TIMEOUT, DistroError
-from lhm.core.runner import Runner
+from lhm.core.runner import Runner, StreamError
 
 OS_RELEASE = Path("/etc/os-release")
 KEYRINGS = Path("/usr/share/keyrings")
@@ -24,28 +24,7 @@ DEFAULT_PORTS = {"http": "80", "https": "443"}
 DNS_NAME = r"[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)*"
 COMPRESSIONS = (".lz4", ".zst", ".xz", ".gz", ".bz2", ".lzma")
 MAX_AGE_WITHOUT_VALID_UNTIL = timedelta(days=7)
-_HASH_COMPRESSED = """\
-import hashlib
-import subprocess
-import sys
-
 MAX_DECOMPRESSED_BYTES = 512 << 20
-digest = hashlib.sha256()
-size = 0
-with subprocess.Popen(
-    ["/usr/lib/apt/apt-helper", "cat-file", sys.argv[1]], stdout=subprocess.PIPE
-) as apt:
-    for chunk in iter(lambda: apt.stdout.read(1 << 20), b""):
-        size += len(chunk)
-        if size > MAX_DECOMPRESSED_BYTES:
-            apt.kill()
-            apt.wait()
-            sys.exit("compressed APT index exceeds size limit")
-        digest.update(chunk)
-    if apt.wait() != 0:
-        sys.exit(1)
-print(digest.hexdigest(), size)
-"""
 
 
 def _deb822(text: str) -> list[dict[str, str]]:
@@ -462,22 +441,31 @@ class AptSecurity:
         return components, checksums, architectures, packages_all_opted_out
 
     def _measure_index(self, filename: Path, compression: str) -> tuple[str, int]:
+        digest = hashlib.sha256()
+        size = 0
+
+        def consume(chunk: bytes) -> None:
+            nonlocal size
+            digest.update(chunk)
+            size += len(chunk)
+
         if compression:
-            text = self.runner.capture(
-                ["/usr/bin/python3", "-I", "-c", _HASH_COMPRESSED, str(filename)],
-                timeout=APT_TIMEOUT,
-            )
-            match = re.fullmatch(r"([0-9a-f]{64}) ([0-9]{1,20})\n?", text)
-            if match is None:
+            try:
+                result = self.runner.stream(
+                    ["/usr/lib/apt/apt-helper", "cat-file", str(filename)],
+                    timeout=APT_TIMEOUT,
+                    max_stdout=MAX_DECOMPRESSED_BYTES,
+                    sink=consume,
+                )
+            except StreamError as exc:
+                raise DistroError("could not measure APT security Packages index") from exc
+            if not result.ok:
                 raise DistroError("could not measure APT security Packages index")
-            return match[1], int(match[2])
-        with filename.open("rb") as data:
-            digest = hashlib.sha256()
-            size = 0
-            for chunk in iter(lambda: data.read(1 << 20), b""):
-                digest.update(chunk)
-                size += len(chunk)
-            return digest.hexdigest(), size
+        else:
+            with filename.open("rb") as data:
+                for chunk in iter(lambda: data.read(1 << 20), b""):
+                    consume(chunk)
+        return digest.hexdigest(), size
 
     def verify(
         self,

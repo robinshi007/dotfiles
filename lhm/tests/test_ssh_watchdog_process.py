@@ -12,10 +12,14 @@ from tempfile import TemporaryDirectory
 
 import pytest
 
-from lhm.core import colors
+from lhm.core import colors, files
 from lhm.core.report import Status
 from lhm.core.runner import Runner
-from lhm.modules import ssh
+from lhm.modules import (
+    ssh,
+    ssh_recovery,
+    ssh_runtime,
+)
 from lhm.modules import ssh_watchdog as watchdog
 
 TXID = "3c" * 16
@@ -38,8 +42,9 @@ def workdir(tmp_path: Path) -> Iterator[Path]:
 def _configure_paths(patch: pytest.MonkeyPatch, directory: Path) -> Path:
     target = directory / ssh.SSHD_DROPIN.name
     patch.setattr(ssh, "SSHD_DROPIN", target)
-    patch.setattr(ssh, "_SSHD_DROPIN_UID", os.geteuid())
-    patch.setattr(ssh, "PRIVSEP_DIR", directory / "run" / "sshd")
+    patch.setattr(ssh_runtime, "SSHD_DROPIN", ssh.SSHD_DROPIN)
+    patch.setattr(ssh_runtime, "_SSHD_DROPIN_UID", os.geteuid())
+    patch.setattr(ssh_runtime, "PRIVSEP_DIR", directory / "run" / "sshd")
     patch.setattr(watchdog, "_STATE_DIR", directory / "state")
     patch.setattr(watchdog, "_ROOT_UID", os.geteuid())
     trusted = watchdog._trusted
@@ -58,7 +63,7 @@ def _child(directory: Path) -> None:
     with pytest.MonkeyPatch.context() as patch:
         target = _configure_paths(patch, directory)
         colors.configure(quiet=True)  # Reserve stdout for the readiness byte.
-        with ssh.locked_target(target):
+        with files.locked_target(target):
             # Seed the post-arm checkpoint; timer scheduling is covered separately.
             pending = watchdog.Pending(
                 TXID,
@@ -87,7 +92,7 @@ def _child(directory: Path) -> None:
             def record_backup(path: Path) -> None:
                 watchdog.update(pending, write_attempted=True, backup=path.name)
 
-            assert ssh.write_dropin(target, CANDIDATE, on_backup=record_backup) == "written"
+            assert files.write_dropin(target, CANDIDATE, on_backup=record_backup) == "written"
             os.write(sys.stdout.fileno(), b"R")
             sys.stdin.buffer.read(1)  # Stay inside the lock until killed (or parent exits).
 
@@ -124,7 +129,7 @@ def test_expiry_restores_dropin_after_lock_holder_is_sigkilled(
         ("ss", "-tlnp"): 'LISTEN 0 128 0.0.0.0:22 0.0.0.0:* users:(("sshd",pid=1,fd=3))\n',
     }
 
-    def execute(cmd: list[str], timeout: float) -> subprocess.CompletedProcess[str]:
+    def execute(cmd: list[str], timeout: float | None) -> subprocess.CompletedProcess[str]:
         nonlocal stopped
         assert marker.exists() and target.read_bytes() == ORIGINAL
         if cmd == stop:
@@ -140,12 +145,12 @@ def test_expiry_restores_dropin_after_lock_holder_is_sigkilled(
             return subprocess.CompletedProcess(cmd, 0, report, "")
         assert tuple(cmd) in replies
         if cmd in (["sshd", "-t"], reload):
-            assert ssh.PRIVSEP_DIR.is_dir()
+            assert ssh_runtime.PRIVSEP_DIR.is_dir()
         return subprocess.CompletedProcess(cmd, 0, replies[tuple(cmd)], "")
 
     runner = Runner(exec_fn=execute)
-    monkeypatch.setattr(ssh, "Runner", lambda: runner)
-    monkeypatch.setattr(ssh, "monotonic", lambda: DEADLINE)
+    monkeypatch.setattr(ssh_recovery, "Runner", lambda: runner)
+    monkeypatch.setattr(ssh_recovery, "monotonic", lambda: DEADLINE)
     script = Path(__file__).resolve()
     child = subprocess.Popen(
         [sys.executable, "-B", str(script), str(workdir)],
@@ -160,7 +165,7 @@ def test_expiry_restores_dropin_after_lock_holder_is_sigkilled(
             readable, _, _ = select.select([child.stdout], [], [], TIMEOUT)
             assert readable, "SSH watchdog child did not signal readiness"
             assert os.read(child.stdout.fileno(), 1) == b"R", "SSH watchdog child exited early"
-            assert ssh.expire_watchdog(TXID) == ssh._RETRY
+            assert ssh.expire_watchdog(TXID) == ssh_runtime.RETRY
             assert not runner.history
         finally:
             child.kill()
@@ -183,7 +188,7 @@ def test_expiry_restores_dropin_after_lock_holder_is_sigkilled(
 
     with monkeypatch.context() as patch:
         patch.setattr(os, "open", fail_marker_read)
-        assert ssh.expire_watchdog(TXID) == ssh._RETRY
+        assert ssh.expire_watchdog(TXID) == ssh_runtime.RETRY
     assert marker.exists() and target.read_bytes() == CANDIDATE.encode() and not runner.history
 
     ticket = watchdog.WaitTicket(TXID, watchdog._boot_id(), pending.deadline)

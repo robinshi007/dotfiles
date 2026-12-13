@@ -17,7 +17,7 @@ import pytest
 from test_app_enroll_unit import OWNER as PRESTART_OWNER
 from test_app_enroll_unit import EnrollmentHost, fresh, installed  # noqa: F401 - pytest fixtures
 
-from lhm.core import app_health, app_identity, app_start, app_unit, confirm
+from lhm.core import app_health, app_identity, app_manager, app_start, app_unit, confirm
 from lhm.core.mutations import mutation_mode
 from lhm.core.report import Status, StepResult
 from lhm.core.runner import Runner
@@ -75,7 +75,7 @@ class StartBus:
                 assert result == b"o"
                 if self.merge_queued_job and self.host.events.count("GetUnit") == 2:
                     self.events.append(app_start._Event(JOB_BYTES, None))
-                return app_unit._unit_object(UNIT).encode("ascii")
+                return app_manager.unit_object(UNIT).encode("ascii")
             assert result == b""
             return None
         assert (method, result, signature, args) == (
@@ -214,7 +214,7 @@ class Host:
         self.events.append("verify-prestart")
         assert manager_call("RefUnit", "", "s", unit) is None
         for _ in range(2):
-            assert manager_call("GetUnit", "o", "s", unit) == app_unit._unit_object(unit)
+            assert manager_call("GetUnit", "o", "s", unit) == app_manager.unit_object(unit)
         return app_unit.AppUnit(
             STEM,
             UNIT,

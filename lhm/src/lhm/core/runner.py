@@ -2,29 +2,32 @@
 
 import locale
 import logging
-import os
 import shlex
 import signal
 import subprocess
 import sys
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
+from pathlib import Path
 from threading import current_thread, main_thread
 from time import perf_counter
 from types import FrameType
 
 from lhm.core import colors
 from lhm.core.mutations import mutations_allowed
+from lhm.core.runner_process import (
+    StreamError,
+    StreamFn,
+    StreamRequest,
+    StreamResult,
+    _kill_tree,
+    run_bounded,
+)
 
 logger = logging.getLogger("lhm.runner")
 
 DEFAULT_TIMEOUT = 30.0
-
-# Bounded wait used when reaping a killed process and draining its pipes. A
-# descendant that left the session can hold the inherited pipe write ends open
-# forever, so no wait here may be unbounded.
-_REAP_GRACE = 0.5
 
 ExecFn = Callable[[list[str], float | None], subprocess.CompletedProcess[str]]
 
@@ -55,31 +58,6 @@ class CommandError(RuntimeError):
         if result.stderr.strip():
             message += f"\n{result.stderr.strip()}"
         super().__init__(message)
-
-
-def _kill_tree(proc: subprocess.Popen[bytes]) -> None:
-    """Kill the initial process group and reap its leader without hanging."""
-    try:
-        # Descendants that create their own group or session are not covered.
-        os.killpg(proc.pid, signal.SIGKILL)
-    except ProcessLookupError:
-        pass  # Already exited: the exit race, nothing left to signal.
-    except PermissionError:  # pragma: no cover - hostile environment
-        proc.kill()
-
-    try:
-        proc.wait(timeout=_REAP_GRACE)
-    except subprocess.TimeoutExpired:  # pragma: no cover - unkillable leader
-        logger.warning("pid=%d survived SIGKILL; not waiting further", proc.pid)
-
-    # A descendant that escaped via setsid/daemonisation can still hold the pipe
-    # write ends. Closing our read ends is bounded; communicate() would not be.
-    for stream in (proc.stdout, proc.stderr):
-        if stream is not None:
-            try:
-                stream.close()
-            except OSError:  # pragma: no cover - close rarely fails
-                pass
 
 
 @contextmanager
@@ -147,7 +125,8 @@ def _execute(cmd: list[str], timeout: float | None) -> subprocess.CompletedProce
 class Runner:
     """Wraps and logs commands, with a timeout unless explicitly disabled.
 
-    In dry-run mode commands are recorded in ``planned`` and never executed; a
+    In dry-run mode only the fixed offline swap inventory probe can execute. Other
+    commands are recorded in ``planned`` and never executed; a
     placeholder result with ``returncode=None`` and ``was_dry_run=True`` is
     returned. Such a result is not ``ok``: nothing was observed to succeed.
     """
@@ -157,6 +136,88 @@ class Runner:
     exec_fn: ExecFn = _default_exec
     planned: list[list[str]] = field(default_factory=list)
     history: list[CommandResult] = field(default_factory=list)
+    stream_fn: StreamFn | None = None
+
+    def stream(
+        self,
+        cmd: Sequence[str],
+        *,
+        timeout: float = DEFAULT_TIMEOUT,
+        max_stdout: int = 1 << 20,
+        max_stderr: int = 1 << 20,
+        max_output: int | None = None,
+        stdin: bytes | None = None,
+        sink: Callable[[bytes], None] | None = None,
+        env: Mapping[str, str] | None = None,
+        pass_fds: tuple[int, ...] = (),
+        cwd: Path | None = None,
+        uid: int | None = None,
+        gid: int | None = None,
+        groups: tuple[int, ...] | None = None,
+        umask: int = -1,
+        check: bool = True,
+    ) -> StreamResult:
+        """Run with an exact (default empty) environment and no captured data in audits."""
+        if self.dry_run or not mutations_allowed():
+            self.planned.append(["<stream>"])
+            logger.info("dry-run planned stream")
+            return StreamResult(None)
+        request = StreamRequest(
+            list(cmd),
+            timeout=timeout,
+            max_stdout=max_stdout,
+            max_stderr=max_stderr,
+            max_output=max_output,
+            stdin=stdin,
+            env={} if env is None else env,
+            pass_fds=pass_fds,
+            cwd=cwd,
+            uid=uid,
+            gid=gid,
+            groups=groups,
+            umask=umask,
+        )
+        return self._stream(request, "<stream>", sink, check)
+
+    def probe_swap_inventory(self, root: Path) -> StreamResult:
+        """Fixed local unit-file inventory; never contact the running system manager."""
+        if not root.is_absolute():
+            raise StreamError("invalid swap inventory root")
+        request = StreamRequest(
+            [
+                "/usr/bin/systemctl",
+                f"--root={root}",
+                "--no-pager",
+                "--no-legend",
+                "--full",
+                "list-unit-files",
+            ],
+            timeout=20.0,
+            env={"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL": "C"},
+        )
+        return self._stream(request, "<swap-inventory>", None, False)
+
+    def _stream(
+        self,
+        request: StreamRequest,
+        label: str,
+        sink: Callable[[bytes], None] | None,
+        check: bool,
+    ) -> StreamResult:
+        if self.stream_fn is None and self.exec_fn is not _default_exec:
+            raise StreamError("custom exec_fn requires an explicit stream_fn")
+        start = perf_counter()
+        try:
+            result = run_bounded(request, sink=sink, executor=self.stream_fn)
+        except StreamError:
+            logger.info("cmd=%s failed duration=%.3fs", label, perf_counter() - start)
+            raise
+        duration = perf_counter() - start
+        self.history.append(CommandResult([label], result.returncode, "", "", duration))
+        logger.info("cmd=%s rc=%d duration=%.3fs", label, result.returncode, duration)
+        if check and not result.ok:
+            raise StreamError(f"stream failed (rc={result.returncode})")
+        return result
 
     def run(
         self,

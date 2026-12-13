@@ -5,12 +5,12 @@ import hashlib
 import os
 import re
 import stat
-import subprocess
 from dataclasses import dataclass, field
 from ipaddress import IPv4Address
-from select import select
-from time import monotonic
 from typing import TypeGuard
+
+from lhm.core.runner import Runner
+from lhm.core.runner_process import StreamError
 
 REALITY_PORT = 8443
 HANDSHAKE_PORT = 443
@@ -87,37 +87,21 @@ class RealityKeypair:
             raise ValueError("invalid REALITY keypair")
 
 
-def _capture_keypair(binary_fd: int) -> bytes | None:
-    with subprocess.Popen(
+def _capture_keypair(binary_fd: int, *, runner: Runner | None = None) -> bytes | None:
+    result = (runner or Runner()).stream(
         [f"/proc/self/fd/{binary_fd}", "generate", "reality-keypair"],
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.DEVNULL,
+        timeout=_KEYPAIR_TIMEOUT,
+        max_stdout=_KEYPAIR_LIMIT,
+        max_stderr=_KEYPAIR_LIMIT,
         env={},
         pass_fds=(binary_fd,),
-    ) as proc:
-        try:
-            if proc.stdout is None:
-                return None
-            fd = proc.stdout.fileno()
-            deadline = monotonic() + _KEYPAIR_TIMEOUT
-            output = bytearray()
-            while len(output) <= _KEYPAIR_LIMIT:
-                remaining = deadline - monotonic()
-                if remaining <= 0 or not select([fd], [], [], remaining)[0]:
-                    return None
-                chunk = os.read(fd, _KEYPAIR_LIMIT + 1 - len(output))
-                if not chunk:
-                    status = proc.wait(timeout=max(0.0, deadline - monotonic()))
-                    return bytes(output) if status == 0 else None
-                output.extend(chunk)
-            return None
-        finally:
-            if proc.poll() is None:
-                proc.kill()
+    )
+    return result.stdout if result.ok else None
 
 
-def generate_keypair(binary_fd: int, expected_digest: str) -> RealityKeypair:
+def generate_keypair(
+    binary_fd: int, expected_digest: str, *, runner: Runner | None = None
+) -> RealityKeypair:
     """Hash and execute the same caller-held, protected read-only executable."""
     try:
         info = os.fstat(binary_fd)
@@ -132,8 +116,8 @@ def generate_keypair(binary_fd: int, expected_digest: str) -> RealityKeypair:
         with os.fdopen(binary_fd, "rb", closefd=False) as stream:
             stream.seek(0)
             digest = hashlib.file_digest(stream, "sha256").hexdigest()
-        output = _capture_keypair(binary_fd) if digest == expected_digest else None
-    except (OSError, subprocess.SubprocessError, ValueError):
+        output = _capture_keypair(binary_fd, runner=runner) if digest == expected_digest else None
+    except (OSError, StreamError, ValueError):
         output = None
     if output is not None:
         match = _KEYPAIR_OUTPUT.fullmatch(output.decode("ascii", errors="replace"))

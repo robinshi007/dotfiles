@@ -15,9 +15,11 @@ from time import monotonic
 
 import pytest
 
+from lhm.core import singbox_authorization as auth
 from lhm.core import singbox_display as display
 from lhm.core import singbox_service as service
-from lhm.core.app_identity import _Proof
+from lhm.core import singbox_service_host as paths
+from lhm.core.app_identity import Proof
 from lhm.core.confirm import BYPASS_ENV
 from lhm.core.singbox_profile import add_reality, extract_reality, generate_config
 from lhm.core.singbox_reality import RealityKeypair, RealitySettings
@@ -60,9 +62,9 @@ class Profile:
 @pytest.fixture
 def profile(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Profile:
     monkeypatch.delenv(BYPASS_ENV, raising=False)
-    monkeypatch.setattr(service, "_ROOT_UID", os.geteuid())
-    proof = _Proof(os.geteuid(), os.getegid(), "1" * 32, stage="account")
-    monkeypatch.setattr(service, "_identity", lambda _etc, _receipts: proof)
+    monkeypatch.setattr(paths, "ROOT_UID", os.geteuid())
+    proof = Proof(os.geteuid(), os.getegid(), "1" * 32, stage="account")
+    monkeypatch.setattr(auth, "identity", lambda _etc, _receipts: proof)
     payload = json.loads(generate_config())
     vless, trojan = payload["inbounds"]
     vless["users"] = [{"uuid": _UUID}]
@@ -241,7 +243,7 @@ def test_decline_does_not_read_config(
     def fail(_root: Path) -> None:
         pytest.fail("config read without explicit consent")
 
-    monkeypatch.setattr(display, "_config", fail)
+    monkeypatch.setattr(display, "display_config", fail)
     shown, tty, redirected = _pty_offer(profile, answer)
     assert not shown and not redirected
     assert _PROMPT in tty
@@ -258,6 +260,13 @@ def test_no_output_with_unattended_confirmation_bypass(
 ) -> None:
     monkeypatch.setenv(BYPASS_ENV, "1")
     assert _pty_offer(profile) == (False, b"", b"")
+
+
+@pytest.mark.parametrize("directory", [True, False])
+def test_display_requires_installed_modes(profile: Profile, directory: bool) -> None:
+    path = profile.path.parent if directory else profile.path
+    path.chmod(0o755 if directory else 0o644)
+    assert display.display_config(profile.root) is None
 
 
 def test_config_changed_while_waiting_for_consent_is_not_displayed(profile: Profile) -> None:

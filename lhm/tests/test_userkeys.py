@@ -27,8 +27,8 @@ PREFIX = "LHM_USERKEYS_V1 "
 def stub_runner(rc: int, stdout: str = "", stderr: str = "") -> tuple[Runner, list[list[str]]]:
     calls: list[list[str]] = []
 
-    def execute(argv: list[str], timeout: float) -> subprocess.CompletedProcess[str]:
-        assert timeout > 0
+    def execute(argv: list[str], timeout: float | None) -> subprocess.CompletedProcess[str]:
+        assert timeout is not None and timeout > 0
         calls.append(argv)
         return subprocess.CompletedProcess(argv, rc, stdout, stderr)
 
@@ -166,7 +166,7 @@ def local_home(tmp_path: Path) -> Account:
 
 def local_runner() -> Runner:
     # Use the exact helper and clean environment without any privilege/account operations.
-    def execute(argv: list[str], timeout: float) -> subprocess.CompletedProcess[str]:
+    def execute(argv: list[str], timeout: float | None) -> subprocess.CompletedProcess[str]:
         assert argv[0] == "/usr/bin/setpriv"
         return subprocess.run(
             argv[8:],

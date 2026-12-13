@@ -27,7 +27,7 @@ def paths(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict[str, Path]:
 
 
 def _runner(calls: list[list[str]], on_script: Any = None) -> Runner:
-    def exec_fn(cmd: list[str], timeout: float) -> subprocess.CompletedProcess[str]:
+    def exec_fn(cmd: list[str], timeout: float | None) -> subprocess.CompletedProcess[str]:
         calls.append(list(cmd))
         if on_script is not None and cmd[:1] == [str(on_script[0])]:
             on_script[1]()
@@ -57,9 +57,7 @@ def test_relative_or_unsafe_target_refused(
     assert not paths["script"].exists()
 
 
-def test_target_inside_home_or_etc_names_the_reason(
-    fake_exec: Any, paths: dict[str, Path]
-) -> None:
+def test_target_inside_home_or_etc_names_the_reason(fake_exec: Any, paths: dict[str, Path]) -> None:
     results = backup.apply_backup(Runner(exec_fn=fake_exec), target="/etc/backups", keep=7)
     assert results[0].status is Status.FAIL
     assert "inside /etc" in results[0].detail
@@ -81,13 +79,11 @@ def test_backup_dir_is_0700_and_script_umasks_077(
     assert paths["target"].stat().st_mode & 0o777 == 0o700
     script = paths["script"].read_text(encoding="utf-8")
     assert "umask 077" in script
-    assert "chmod 700 \"$TARGET_DIR\"" in script
+    assert 'chmod 700 "$TARGET_DIR"' in script
 
 
 def test_keep_must_be_positive(fake_exec: Any, paths: dict[str, Path]) -> None:
-    results = backup.apply_backup(
-        Runner(exec_fn=fake_exec), target=str(paths["target"]), keep=0
-    )
+    results = backup.apply_backup(Runner(exec_fn=fake_exec), target=str(paths["target"]), keep=0)
     assert results[0].status is Status.FAIL
     assert fake_exec.calls == []
 
@@ -115,9 +111,10 @@ def test_apply_runs_script_once_and_checks_archive(
     assert names["write " + str(paths["timer"])] is Status.CHANGED
     assert names["test run"] is Status.OK
     assert names["verify"] is Status.OK
-    assert "lhm-backup-20261122T020000Z.tar.gz" in next(
-        r for r in results if r.name == "verify"
-    ).detail
+    assert (
+        "lhm-backup-20261122T020000Z.tar.gz"
+        in next(r for r in results if r.name == "verify").detail
+    )
     assert calls.count([str(paths["script"])]) == 1
     assert paths["script"].stat().st_mode & 0o777 == 0o755
     script = paths["script"].read_text(encoding="utf-8")

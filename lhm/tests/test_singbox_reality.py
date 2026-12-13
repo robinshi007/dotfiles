@@ -1,13 +1,17 @@
 """Test the REALITY input boundary and the private native subprocess path."""
 
 import hashlib
+import logging
 import os
+import subprocess
 import sys
 from pathlib import Path
 
 import pytest
 
 from lhm.core import singbox_reality as reality
+from lhm.core.runner import Runner
+from lhm.core.runner_process import StreamRequest
 
 _PRIVATE = "B" * 42 + "A"
 _PUBLIC = "C" * 42 + "A"
@@ -78,6 +82,26 @@ def _generate(binary: Path, expected_digest: str) -> reality.RealityKeypair:
         os.close(fd)
 
 
+def test_keypair_stream_is_pinned_bounded_and_private(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    binary, digest = _fake_binary(tmp_path, "sys.exit(1)")
+    caplog.set_level(logging.INFO, logger="lhm.runner")
+
+    def stream(request: StreamRequest) -> subprocess.CompletedProcess[bytes]:
+        assert request.cmd == [f"/proc/self/fd/{fd}", "generate", "reality-keypair"]
+        assert request.pass_fds == (fd,) and request.env == {} and request.stdin is None
+        assert request.timeout == 5 and request.max_stdout == request.max_stderr == 256
+        return subprocess.CompletedProcess(request.cmd, 0, _KEYPAIR_OUTPUT.encode(), b"hidden")
+
+    runner = Runner(stream_fn=stream)
+    with binary.open("rb") as file:
+        fd = file.fileno()
+        assert reality.generate_keypair(fd, digest, runner=runner).public_key == _PUBLIC
+    audit = caplog.text + repr(runner.history)
+    assert _PRIVATE not in audit and _PUBLIC not in audit and "hidden" not in audit
+
+
 def test_verified_candidate_generates_keys_without_publishing_output(
     tmp_path: Path, capfd: pytest.CaptureFixture[str]
 ) -> None:
@@ -137,10 +161,10 @@ def test_native_keygen_executes_the_verified_inode_after_its_name_is_replaced(
     marker = tmp_path / "wrong executable ran"
     capture = reality._capture_keypair
 
-    def swap_after_digest(fd: int) -> bytes | None:
+    def swap_after_digest(fd: int, *, runner: Runner | None) -> bytes | None:
         trusted.rename(parked)
         _fake_binary(tmp_path, f"open({str(marker)!r}, 'w').close()")
-        return capture(fd)
+        return capture(fd, runner=runner)
 
     monkeypatch.setattr(reality, "_capture_keypair", swap_after_digest)
     result = _generate(trusted, digest)

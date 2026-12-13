@@ -6,12 +6,13 @@ import os
 import re
 import stat
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from uuid import uuid4
 
+from lhm.core import fs_trust
 from lhm.core.files import WriteOutcome
 from lhm.core.mutations import mutations_allowed
 
@@ -155,10 +156,6 @@ class MaintenancePolicy:
             return start + timedelta(days=7), end + timedelta(days=7)
         return start, end
 
-    def allows_restart(self, service: str, *, clock: Callable[[], datetime] = _utc_now) -> bool:
-        """Policy permission only; the caller must verify the host unit identity."""
-        return service in self.restart_services and self.in_window(clock=clock)
-
 
 def parse_policy(
     window: str, timezone: str, restart_services: tuple[str, ...] = ()
@@ -180,36 +177,26 @@ def _open_root() -> int:
 def _trusted_parent(path: Path, *, create: bool = False) -> Iterator[int | None]:
     if path.anchor != "/" or ".." in path.parts or not path.name:
         raise PolicyError(f"invalid policy path: {path}")
-    fd = _open_root()
-    try:
-        parents = path.parts[1:-1]
-        for index in range(len(parents) + 1):
-            info = os.fstat(fd)
-            if info.st_uid != _ROOT_UID or info.st_mode & 0o022:
-                raise PolicyError(f"untrusted policy directory: {Path(*path.parts[: index + 1])}")
-            if index == len(parents):
-                yield fd
-                return
-            component = parents[index]
-            try:
-                child = os.open(component, _DIR_FLAGS, dir_fd=fd)
-            except FileNotFoundError:
-                if not create:
-                    yield None
-                    return
-                if index != len(parents) - 1:
-                    raise
-                try:
-                    os.mkdir(component, 0o755, dir_fd=fd)
-                except FileExistsError:
-                    pass
-                else:
-                    os.fsync(fd)
-                child = os.open(component, _DIR_FLAGS, dir_fd=fd)
-            os.close(fd)
-            fd = child
-    finally:
-        os.close(fd)
+    parents = path.parts[1:-1]
+
+    def check(depth: int, info: os.stat_result) -> None:
+        if info.st_uid != _ROOT_UID or info.st_mode & 0o022:
+            raise PolicyError(f"untrusted policy directory: {Path(*path.parts[: depth + 1])}")
+
+    def mkdir(depth: int) -> int | None:
+        return 0o755 if create and depth == len(parents) else None
+
+    with ExitStack() as stack:
+        root = _open_root()
+        stack.callback(os.close, root)
+        try:
+            fd, _ = stack.enter_context(fs_trust.open_dir(root, parents, check=check, mkdir=mkdir))
+        except FileNotFoundError:
+            if create:
+                raise
+            yield None
+            return
+        yield fd
 
 
 def _unique_fields(pairs: list[tuple[str, object]]) -> dict[str, object]:
@@ -263,17 +250,21 @@ def _read_policy(
         named = os.stat(path.name, dir_fd=parent, follow_symlinks=False)
     except FileNotFoundError:
         return None
-    if not _trusted_file(named):
-        raise PolicyError(f"untrusted policy file: {path}")
-    flags = os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK
-    fd = os.open(path.name, flags, dir_fd=parent)
-    with os.fdopen(fd, "rb") as handle:
-        before = os.fstat(fd)
-        if not _trusted_file(before):
+
+    def check(info: os.stat_result) -> None:
+        if not _trusted_file(info):
             raise PolicyError(f"untrusted policy file: {path}")
+
+    check(named)
+    with ExitStack() as stack:
+        try:
+            fd, before = stack.enter_context(fs_trust.open_regular(parent, path.name, check=check))
+        except fs_trust.UnsafeEntryError as exc:
+            raise PolicyError(f"policy changed during open: {path}") from exc
         if not os.path.samestat(named, before):
             raise PolicyError(f"policy changed during open: {path}")
-        data = handle.read(_MAX_POLICY_BYTES + 1)
+        with os.fdopen(fd, "rb", closefd=False) as handle:
+            data = handle.read(_MAX_POLICY_BYTES + 1)
         if os.fstat(fd).st_ctime_ns != before.st_ctime_ns:
             raise PolicyError(f"policy changed during read: {path}")
         policy = _decode(data)

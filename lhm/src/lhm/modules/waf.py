@@ -4,7 +4,6 @@ import hashlib
 import json
 import os
 import stat
-import subprocess
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -12,8 +11,10 @@ from io import BufferedReader
 from pathlib import Path
 from typing import NoReturn
 
-from lhm.core import waf_policy
+from lhm.core import caddy_files, waf_policy
 from lhm.core.mutations import mutations_allowed
+from lhm.core.runner import Runner
+from lhm.core.runner_process import StreamError
 from lhm.modules import caddy
 
 # Audited syntax, not an activation allowlist:
@@ -28,6 +29,8 @@ _MODULES = {
     "http.handlers.appsec": (_BOUNCER, "v0.15.0"),
     "http.handlers.rate_limit": (_RATE_LIMIT, "v0.1.0"),
 }
+STOCK_MODULE_IDS = tuple(sorted(_MODULES))
+STRICT_HANDLER = "http.handlers.lhm_appsec_strict"
 # Source module sums from sum.golang.org, not hashes of an executable artifact.
 _SOURCE_MODULES = {
     _CADDY_MODULE: ("v2.11.7", "h1:yj0Y4fYZGPkSvibBJ1sTWE33xC0fxztVyXEW5iIdUT4="),
@@ -41,9 +44,11 @@ _RATE_KEY = "{http.request.remote.host}"
 _TIMEOUT_SECONDS = 2
 _NS = 10**9
 _LIMITATIONS = (
-    "Candidate matches only the literal frontend path and method; "
+    "Caddy matches the policy method and exact decoded frontend path (case-insensitive, "
+    "dot segments and repeated slashes cleaned, with or without a trailing slash, query ignored); "
     "nonmatching requests retain the baseline forwarding behavior.",
-    "Upstream routing parity is unverified; activation requires operator-backed "
+    "Upstream routing parity is unverified; upstream normalization may differ. "
+    "Activation requires operator-backed "
     "evidence of actual frontend and upstream routing parity.",
     "Global CrowdSec startup hard-fail can affect availability of the entire Caddy "
     "process, including unrelated requests.",
@@ -70,10 +75,9 @@ class Candidate:
         return _LIMITATIONS
 
 
-def _path_expression(policy: waf_policy.WafPolicy) -> str:
-    # URL.RequestURI keeps the raw escaped path and drops any authority.
-    uri = "{http.request.uri}"
-    return f'{uri} == "{policy.route}" || {uri}.startsWith("{policy.route}?")'
+def _paths(policy: waf_policy.WafPolicy) -> list[str]:
+    path = policy.route.removesuffix("/")
+    return [path, f"{path}/"] if path else ["/"]
 
 
 def render_candidate(
@@ -82,9 +86,11 @@ def render_candidate(
     """Render only against the exact LHM-owned single-site baseline, without reading a key."""
     if opted_in is not True:
         raise WafError("WAF candidate requires explicit opt-in")
+    if STRICT_HANDLER in policy.expected_modules:
+        raise WafError("the strict trial handler is not a stock WAF module")
     if current is None:
         raise WafError("No current managed Caddy configuration supplied")
-    settings = caddy._managed_settings(current)
+    settings = caddy.managed_settings(current)
     if settings is None or settings[0] != policy.site:
         raise WafError("WAF candidate requires the exact LHM-managed configuration for the site")
     _, upstream = settings
@@ -105,7 +111,7 @@ def render_candidate(
         "\trequest_header -X-Forwarded-*\n"
         "\t@lhm_waf {\n"
         f"\t\tmethod {policy.method}\n"
-        f"\t\texpression `{_path_expression(policy)}`\n"
+        f"\t\tpath {' '.join(_paths(policy))}\n"
         "\t}\n"
         "\troute {\n"
         "\t\trespond @connect 405\n"
@@ -139,7 +145,9 @@ def render_candidate(
         f"\t\tappsec_timeout {_TIMEOUT_SECONDS}s\n"
         "\t}\n"
     )
-    admin = f"\tadmin unix/{caddy.ADMIN_SOCKET}\n"
+    admin = f"\tadmin unix/{caddy_files.ADMIN_SOCKET}|0600\n"
+    if caddy.legacy_admin(current):
+        raise WafError("Migrate the admin socket with lhm apply caddy before WAF preview")
     if current.count(admin) != 1 or current.count(proxy) != 1:
         raise WafError("LHM Caddy baseline changed; WAF rendering not verified")
     text = current.replace(admin, admin + options).replace(proxy, route)
@@ -149,23 +157,21 @@ def render_candidate(
     return Candidate(policy, upstream, f"{comments}\n{text}")
 
 
-def _offline(binary_fd: int, args: list[str], *, text: str = "") -> str:
+def _offline(runner: Runner, binary_fd: int, args: list[str], *, text: str = "") -> str:
     try:
-        result = subprocess.run(
+        result = runner.stream(
             [f"/proc/self/fd/{binary_fd}", *args],
-            input=text,
-            capture_output=True,
-            encoding="utf-8",
+            stdin=text.encode("utf-8"),
             timeout=5,
             env={"LC_ALL": "C"},
             pass_fds=(binary_fd,),
             check=False,
         )
-    except (OSError, UnicodeError, subprocess.SubprocessError):
+        if not result.ok:
+            raise WafError("offline Caddy check failed")
+        return result.stdout.decode("utf-8")
+    except (StreamError, UnicodeError):
         raise WafError("offline Caddy check could not run") from None
-    if result.returncode != 0:
-        raise WafError("offline Caddy check failed")
-    return result.stdout
 
 
 def _check_inventory(inventory: str, build: str, policy: waf_policy.WafPolicy) -> None:
@@ -187,7 +193,8 @@ def _check_inventory(inventory: str, build: str, policy: waf_policy.WafPolicy) -
         raise WafError("Caddy or WAF module version metadata is missing or unsupported")
     lines = [line.split() for line in inventory.splitlines() if line.strip()]
     declared = set(policy.expected_modules)
-    if not _MODULES.keys() <= declared <= {line[0] for line in lines}:
+    installed = {line[0] for line in lines}
+    if STRICT_HANDLER in installed or not set(STOCK_MODULE_IDS) <= declared <= installed:
         raise WafError("WAF policy module IDs do not match the offline inventory")
     for module, (path, version) in _MODULES.items():
         if [line for line in lines if line[0] == module] != [[module, version, path]]:
@@ -218,12 +225,7 @@ def _guarded_route(policy: waf_policy.WafPolicy) -> dict[str, object]:
         {"handler": "appsec"},
     ]
     return {
-        "match": [
-            {
-                "method": [policy.method],
-                "expression": {"expr": _path_expression(policy), "name": "lhm_waf"},
-            }
-        ],
+        "match": [{"method": [policy.method], "path": _paths(policy)}],
         "handle": [{"handler": "subroute", "routes": [{"handle": handlers}]}],
     }
 
@@ -307,14 +309,20 @@ def _pinned_artifact(binary: Path, policy: waf_policy.WafPolicy) -> Iterator[int
         raise WafError("cannot read offline Caddy artifact") from None
 
 
-def check_candidate(candidate: Candidate, *, binary: Path = caddy.CADDY_BINARY) -> None:
+def check_candidate(
+    candidate: Candidate, *, binary: Path | None = None, runner: Runner | None = None
+) -> None:
     """Check an offline candidate with a caller-trusted binary, never provisioning apps.
 
     The policy identifies the inspected artifact, not a running process. Build
     and module reports do not establish runtime behavior or authorize activation.
     """
-    if not mutations_allowed():
+    if runner is None:
+        runner = Runner()
+    if runner.dry_run or not mutations_allowed():
         raise WafError("offline Caddy checks are disabled in dry-run mode")
+    if binary is None:
+        binary = caddy_files.CADDY_BINARY
     if not binary.is_absolute():
         raise WafError("offline Caddy check requires an absolute trusted binary path")
     baseline = caddy.desired_conf(site=candidate.site, upstream=candidate.upstream)
@@ -322,13 +330,13 @@ def check_candidate(candidate: Candidate, *, binary: Path = caddy.CADDY_BINARY) 
         raise WafError("offline Caddy check requires a canonical WAF candidate")
     args = ["adapt", "--adapter", "caddyfile", "--config", "-"]
     with _pinned_artifact(binary, candidate.policy) as binary_fd:
-        build = _offline(binary_fd, ["build-info"])
-        inventory = _offline(binary_fd, ["list-modules", "--packages", "--versions"])
+        build = _offline(runner, binary_fd, ["build-info"])
+        inventory = _offline(runner, binary_fd, ["list-modules", "--packages", "--versions"])
         _check_inventory(inventory, build, candidate.policy)
         _check_adaptation(
             candidate,
-            _offline(binary_fd, args, text=baseline),
-            _offline(binary_fd, args, text=candidate.caddyfile),
+            _offline(runner, binary_fd, args, text=baseline),
+            _offline(runner, binary_fd, args, text=candidate.caddyfile),
         )
 
 
@@ -336,8 +344,9 @@ def require_activation(candidate: Candidate) -> NoReturn:
     """Reject activation until a pinned build and secured deployment can qualify."""
     # v0.15.0 internal/core/appsec.go permits 404/unknown statuses, follows HTTP
     # redirects and skips certain streaming bodies. enable_hard_fails with the
-    # streaming bouncer is not a guarantee of runtime LAPI freshness. Also,
-    # the current managed unit uses --environ and cannot safely receive this key.
+    # streaming bouncer is not a guarantee of runtime LAPI freshness.
+    # The secret-free baseline allows --environ. Future activation must reject
+    # it in the effective Caddy unit before delivering any credentials.
     raise WafError(
         "WAF activation unavailable: no qualified fail-closed build and key integration; "
         "operator-backed evidence of actual frontend and upstream routing parity is required"

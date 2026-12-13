@@ -7,10 +7,11 @@ import re
 import socket
 import stat
 import struct
-import subprocess
 import sys
 from pathlib import Path
 from time import monotonic
+
+from lhm.core.runner_process import StreamError, StreamRequest, run_bounded
 
 
 def trusted_log(path: Path, caddy_uid: int) -> bool:
@@ -47,19 +48,17 @@ def trusted_log(path: Path, caddy_uid: int) -> bool:
 
 
 def service() -> tuple[int, str]:
-    response = subprocess.run(
-        [
-            "/usr/bin/systemctl",
-            "show",
-            "--property=ActiveState,LoadState,MainPID,InvocationID",
-            "caddy.service",
-        ],
-        check=True,
-        capture_output=True,
-        encoding="ascii",
-        timeout=2,
-    )
-    data = dict(line.split("=", 1) for line in response.stdout.splitlines() if "=" in line)
+    cmd = [
+        "/usr/bin/systemctl",
+        "show",
+        "--property=ActiveState,LoadState,MainPID,InvocationID",
+        "caddy.service",
+    ]
+    response = run_bounded(StreamRequest(cmd, env=os.environ, timeout=2), embedded=True)
+    if not response.ok or not response.stderr.isascii():
+        raise ValueError("cannot query Caddy service identity")
+    lines = response.stdout.decode("ascii").splitlines()
+    data = dict(line.split("=", 1) for line in lines if "=" in line)
     pid = int(data.get("MainPID", "0"))
     invocation = data.get("InvocationID", "")
     if (
@@ -108,7 +107,7 @@ def permits(digest: str, admin: str, log: Path) -> bool:
             and runtime_digest(admin, before[0]) == digest
             and service() == before
         )
-    except (OSError, ValueError, KeyError, subprocess.SubprocessError):
+    except (OSError, ValueError, KeyError, StreamError):
         return False
 
 

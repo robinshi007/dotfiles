@@ -57,9 +57,7 @@ def render_table(
             else None
         )
         if row_color is None:
-            lines.append(
-                "  ".join(str(row[i]).ljust(widths[i]) for i in range(columns)).rstrip()
-            )
+            lines.append("  ".join(str(row[i]).ljust(widths[i]) for i in range(columns)).rstrip())
             continue
         # The last cell is printed unpadded; the others keep their width so the
         # (invisible) padding inside an escape sequence cannot break alignment.

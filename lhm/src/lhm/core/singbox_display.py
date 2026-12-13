@@ -15,9 +15,9 @@ from select import select
 from uuid import UUID
 
 from lhm.core import singbox_profile
-from lhm.core import singbox_service as service
 from lhm.core.confirm import bypass_requested
 from lhm.core.singbox_reality import RealitySettings, is_reality_key
+from lhm.core.singbox_service_config import display_config
 
 # Linux: obtain the real terminal device number even through /dev/tty.
 _TIOCGDEV = 0x80045432
@@ -48,24 +48,6 @@ def _interactive(tty: int) -> bool:
         and _device(stream.fileno()) == device
         for stream in (sys.stdin, sys.stdout, sys.stderr)
     )
-
-
-def _config(root: Path) -> bytes | None:
-    with service._identity_host(root) as (etc, receipts):
-        proof = service._identity(etc, receipts)
-        if proof is None or proof.stage != "account":
-            return None
-        path = service.CONFIG
-        with service._dir(root, path.parent) as parent, service._file(parent, path.name) as opened:
-            if parent is None or opened is None:
-                return None
-            directory = os.fstat(parent)
-            fd, info = opened
-            if (directory.st_gid, stat.S_IMODE(directory.st_mode)) != (proof.gid, 0o750):
-                return None
-            if (info.st_gid, stat.S_IMODE(info.st_mode)) != (proof.gid, 0o640):
-                return None
-            return service._read(parent, path.name, fd, info, service._MAX_CONFIG)
 
 
 def _credentials(data: bytes) -> tuple[str, str] | None:
@@ -117,7 +99,7 @@ def _offer(
                 return False
             if os.read(tty, 4096) != b"y\n":
                 return False
-            data = _config(root)
+            data = display_config(root)
             if data is None or hashlib.sha256(data).hexdigest() != config_digest:
                 return False
             text = render(data)

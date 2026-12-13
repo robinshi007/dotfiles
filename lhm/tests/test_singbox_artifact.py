@@ -1,22 +1,27 @@
 """Offline verification and extraction tests for sing-box acquisition."""
 
+import grp
 import gzip
 import hashlib
 import json
 import os
+import pwd
 import stat
 import struct
+import subprocess
 import tarfile
+from collections.abc import Buffer
 from dataclasses import replace
 from io import BytesIO
 from pathlib import Path
-from types import TracebackType
 
 import pytest
 
 from lhm.core import singbox_artifact as artifacts
 from lhm.core import singbox_release as releases
 from lhm.core.mutations import mutation_mode
+from lhm.core.runner import Runner
+from lhm.core.runner_process import StreamRequest
 from lhm.core.singbox_artifact import SingBoxArtifactError, SingBoxRelease
 
 RELEASE = SingBoxRelease("1.2.3", "amd64", 0, "")
@@ -52,36 +57,24 @@ class Curl:
     """A fake curl subprocess that feeds bytes without network access."""
 
     def __init__(self, monkeypatch: pytest.MonkeyPatch, payload: bytes, *, status: int = 0) -> None:
-        self.stdout = BytesIO(payload)
+        self.payload = payload
         self.status = status
-        self.returncode: int | None = None
         self.command: list[str] = []
-        self.kwargs: dict[str, object] = {}
-        monkeypatch.setattr(artifacts.subprocess, "Popen", self.start)
+        self.runner = Runner(stream_fn=self.start)
+        monkeypatch.setattr(os, "geteuid", lambda: 0)
+        user = pwd.struct_passwd(("_apt", "", 901, 902, "", "/nonexistent", "/usr/sbin/nologin"))
+        group = grp.struct_group(("_apt", "", 902, []))
+        monkeypatch.setattr(pwd, "getpwnam", lambda name: {"_apt": user}[name])
+        monkeypatch.setattr(pwd, "getpwuid", lambda uid: {901: user}[uid])
+        monkeypatch.setattr(pwd, "getpwall", lambda: [user])
+        monkeypatch.setattr(grp, "getgrgid", lambda gid: {902: group}[gid])
+        monkeypatch.setattr(grp, "getgrnam", lambda name: {"_apt": group}[name])
+        monkeypatch.setattr(grp, "getgrall", lambda: [group])
 
-    def start(self, command: list[str], **kwargs: object) -> "Curl":
-        self.command = command
-        self.kwargs = kwargs
-        return self
-
-    def __enter__(self) -> "Curl":
-        return self
-
-    def __exit__(
-        self, typ: type[BaseException] | None, value: BaseException | None, tb: TracebackType | None
-    ) -> None:
-        self.stdout.close()
-
-    def poll(self) -> int | None:
-        return self.returncode
-
-    def wait(self, *, timeout: int) -> int:
-        assert 0 < timeout <= 5
-        self.returncode = self.status
-        return self.status
-
-    def kill(self) -> None:
-        self.returncode = -9
+    def start(self, request: StreamRequest) -> subprocess.CompletedProcess[bytes]:
+        self.command = request.cmd
+        self.request = request
+        return subprocess.CompletedProcess(request.cmd, self.status, self.payload, b"")
 
 
 def _pin(payload: bytes) -> SingBoxRelease:
@@ -129,7 +122,7 @@ def test_acquire_stages_only_verified_binary_and_provenance(
     monkeypatch.setattr(artifacts, "stable_release", lambda: release)
     monkeypatch.setattr(artifacts, "_staging_parent", lambda: tmp_path)
 
-    with artifacts.acquire_singbox() as artifact:
+    with artifacts.acquire_singbox(runner=curl.runner) as artifact:
         path = artifact.binary_path
         assert path.read_bytes() == binary
         assert stat.S_IMODE(path.stat().st_mode) == 0o500
@@ -158,7 +151,28 @@ def test_acquire_stages_only_verified_binary_and_provenance(
         ("--max-time", "90"),
     ):
         assert curl.command[curl.command.index(flag) + 1] == value
-    assert curl.kwargs["env"] == {"LC_ALL": "C"}
+    request = curl.request
+    assert request.env == {"LC_ALL": "C"}
+    assert request.uid == 901 and request.gid == 902
+    assert request.groups == () and request.umask == 0o077
+    assert request.stdin is None and request.cwd == Path("/")
+    assert request.timeout == 95 and request.max_stdout == len(payload)
+
+
+@pytest.mark.parametrize("short", [True, False])
+def test_download_sink_failure_is_not_launch_failure(
+    monkeypatch: pytest.MonkeyPatch, short: bool
+) -> None:
+    curl = Curl(monkeypatch, b"abc")
+
+    class FullDisk(BytesIO):
+        def write(self, data: Buffer, /) -> int:
+            if short:
+                return 1
+            raise OSError("disk full")
+
+    with pytest.raises(SingBoxArtifactError, match="write.*archive"):
+        artifacts._download(_pin(b"abc"), FullDisk(), runner=curl.runner)
 
 
 @pytest.mark.parametrize("proof_ok", [True, False])
@@ -176,7 +190,8 @@ def test_explicit_release_must_prove_archive_before_extraction(
         artifacts, "discover_latest_stable", lambda: pytest.fail("rediscovered the release")
     )
 
-    def verify(candidate: SingBoxRelease, archive: Path) -> None:
+    def verify(candidate: SingBoxRelease, archive: Path, *, runner: Runner) -> None:
+        assert runner is curl.runner
         assert candidate is release
         assert archive.name == release.asset_name
         assert archive.read_bytes() == payload
@@ -186,7 +201,7 @@ def test_explicit_release_must_prove_archive_before_extraction(
 
     monkeypatch.setattr(artifacts, "verify_release_asset", verify)
     if proof_ok:
-        with artifacts.acquire_singbox(release) as artifact:
+        with artifacts.acquire_singbox(release, runner=curl.runner) as artifact:
             assert artifact.binary_path.read_bytes() == binary
             assert list(artifact.binary_path.parent.iterdir()) == [artifact.binary_path]
             assert artifact.manifest.release_id == 123
@@ -194,7 +209,7 @@ def test_explicit_release_must_prove_archive_before_extraction(
             assert artifact.manifest.verification == "github-immutable-release"
     else:
         with pytest.raises(SingBoxArtifactError, match="proof unavailable"):
-            with artifacts.acquire_singbox(release):
+            with artifacts.acquire_singbox(release, runner=curl.runner):
                 pytest.fail("exposed an archive without a proof")
     assert curl.command[-4:] == [
         "--header",
@@ -229,10 +244,11 @@ def test_download_fails_before_any_extraction(
     curl = Curl(monkeypatch, payload, status=status)
     monkeypatch.setattr(artifacts, "stable_release", lambda: _pin(b"abc"))
     monkeypatch.setattr(artifacts, "_staging_parent", lambda: tmp_path)
-    with pytest.raises(SingBoxArtifactError, match=message), artifacts.acquire_singbox():
+    with (
+        pytest.raises(SingBoxArtifactError, match=message),
+        artifacts.acquire_singbox(runner=curl.runner),
+    ):
         pytest.fail("exposed an unverified artifact")
-    if len(payload) > 3:
-        assert curl.returncode == -9
     assert list(tmp_path.iterdir()) == []
 
 
@@ -336,6 +352,37 @@ def test_rejects_script(tmp_path: Path) -> None:
     with pytest.raises(SingBoxArtifactError, match="not an executable ELF64"):
         artifacts._extract(archive, RELEASE, tmp_path / "sing-box")
     assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.parametrize("global_dry_run", [True, False])
+@pytest.mark.parametrize("operation", ["acquire", "verify"])
+def test_dry_run_blocks_staging_and_verification_before_mutation(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, global_dry_run: bool, operation: str
+) -> None:
+    def unexpected(*args: object, **kwargs: object) -> None:
+        pytest.fail("filesystem mutation in dry-run mode")
+
+    monkeypatch.setattr(artifacts, "_staging_parent", lambda: tmp_path)
+    monkeypatch.setattr(artifacts, "stable_release", lambda: RELEASE)
+    monkeypatch.setattr(releases, "_trusted_gh", lambda: Path("/usr/bin/gh"))
+    monkeypatch.setattr(releases, "_fetch_identity", lambda: (901, 902))
+    monkeypatch.setattr(os, "geteuid", lambda: 0)
+    monkeypatch.setattr(artifacts, "TemporaryDirectory", unexpected)
+    monkeypatch.setattr(releases, "TemporaryDirectory", unexpected)
+    monkeypatch.setattr(releases.shutil, "copyfile", unexpected)
+    monkeypatch.setattr(os, "chown", unexpected)
+    monkeypatch.setattr(Path, "mkdir", unexpected)
+    monkeypatch.setattr(Path, "chmod", unexpected)
+    runner = Runner(dry_run=not global_dry_run)
+    with (
+        mutation_mode(dry_run=global_dry_run),
+        pytest.raises(SingBoxArtifactError, match="dry-run"),
+    ):
+        if operation == "verify":
+            releases.verify_release_asset(RELEASE, tmp_path / "archive", runner=runner)
+        else:
+            with artifacts.acquire_singbox(runner=runner):
+                pytest.fail("acquisition ran in dry-run mode")
 
 
 def test_non_root_and_dry_run_refused(monkeypatch: pytest.MonkeyPatch) -> None:

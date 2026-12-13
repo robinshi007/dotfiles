@@ -10,10 +10,11 @@ from datetime import datetime
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from lhm.core.apt_security import AptSecurity, _canonical_uri, _site
+from lhm.core.apt_security import AptSecurity, _canonical_uri
 from lhm.core.distro import APT_TIMEOUT, DistroError
 from lhm.core.restart_policy import NEEDRESTART_APT_ENV
 from lhm.core.runner import CommandError
+from lhm.core.runner_embed import embed_runner
 
 RUN = Path("/run")
 DPKG_STATUS = "/var/lib/dpkg/status"
@@ -21,14 +22,20 @@ PYTHON = "/usr/bin/python3"
 DPKG_LOCK_TIMEOUT = "5"
 WINDOW_CLOSED = "maintenance window closed before dpkg admission"
 DENIED_MARKER = "window-denied"
-DPKG_AUDIT = """\
-import subprocess
+DPKG_AUDIT = embed_runner("""\
+import os
 import sys
 
-audit = subprocess.run(["/usr/bin/dpkg", "--audit"], capture_output=True, timeout=30)
-if audit.returncode or audit.stdout.strip() or audit.stderr.strip():
+from lhm.core.runner_process import StreamError, StreamRequest, run_bounded
+
+try:
+    request = StreamRequest(["/usr/bin/dpkg", "--audit"], env=os.environ, timeout=30)
+    audit = run_bounded(request, embedded=True)
+except StreamError:
+    sys.exit("cannot verify dpkg state")
+if not audit.ok or audit.stdout.strip() or audit.stderr.strip():
     sys.exit("incomplete dpkg state; repair it explicitly before running lhm")
-"""
+""")
 MISSING_ONLY_HOOK = (
     DPKG_AUDIT
     + """\
@@ -98,7 +105,6 @@ class AptView:
     uris: set[str]
     include_base: bool
     settings: dict[str, str]
-    patterns: tuple[str, ...]
     probe: bool
     missing_only: bool
     windowed: bool
@@ -313,7 +319,6 @@ def isolated_view(
         audit_path = root / "clean-dpkg.py"
         audit_path.write_text(DPKG_AUDIT, encoding="utf-8")
         settings["DPkg::Pre-Invoke::"] = f"{PYTHON} -I {audit_path}"
-        patterns = tuple(apt.release.pattern(site) for site in sorted({_site(uri) for uri in uris}))
         if missing_only or window is not None:
             hook_path = root / ("missing-only.py" if missing_only else "window-admission.py")
             # APT calls this after acquiring its frontend lock and preparing packages,
@@ -337,21 +342,9 @@ def isolated_view(
             settings[f"DPkg::Tools::Options::{PYTHON}::Version"] = "2"
         if window is not None:
             settings["DPkg::Lock::Timeout"] = DPKG_LOCK_TIMEOUT
-        if not include_base:
-            settings.update(
-                {
-                    "Unattended-Upgrade::Remove-Unused-Kernel-Packages": "false",
-                    "Unattended-Upgrade::Remove-New-Unused-Dependencies": "false",
-                    "Unattended-Upgrade::Remove-Unused-Dependencies": "false",
-                }
-            )
         config = "".join(f'{key} "{value}";\n' for key, value in settings.items())
         config += 'Acquire::http::Timeout "60";\nAcquire::https::Timeout "60";\n'
         config += 'APT::Architectures { "' + apt.release.arch + '"; };\n'
-        if not include_base:
-            config += "".join(
-                f'Unattended-Upgrade::Origins-Pattern:: "{pattern}";\n' for pattern in patterns
-            )
         config_path = root / "view.conf"
         config_path.touch(mode=0o600)
         config_path.write_text(config, encoding="utf-8")
@@ -361,7 +354,6 @@ def isolated_view(
             uris,
             include_base,
             settings,
-            patterns,
             probe,
             missing_only,
             windowed=window is not None,

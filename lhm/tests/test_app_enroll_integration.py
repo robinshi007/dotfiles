@@ -29,7 +29,7 @@ from test_app_enroll_unit import BASE, BUS, EXEC, MANAGER, OBJECT, EnrollmentHos
 from test_app_unit import DROPIN_PATH, INVOCATION, LOCAL, MANAGED, NAME, PID, STATE, UNIT, UNIT_PATH
 
 from lhm import cli
-from lhm.core import app_health, app_identity, app_start, app_unit
+from lhm.core import app_health, app_identity, app_process, app_start, app_unit, unit_paths
 from lhm.core.runner import Runner
 from lhm.modules import app_enroll, app_service
 
@@ -92,8 +92,14 @@ class Host(EnrollmentHost):
         self.write(EXEC, _elf(), 0o755)
         self.write(PROBE, '{"port":8080,"path":"/healthz","expected_body":"ok\\n"}')
         self.write(
-            DPKG_STATUS, "Package: systemd\nStatus: install ok installed\nArchitecture: amd64\n"
+            DPKG_STATUS,
+            "Package: systemd\nStatus: install ok installed\nArchitecture: amd64\n\n"
+            "Package: procps\nStatus: install ok installed\nArchitecture: amd64\n"
+            "Conffiles:\n /etc/sysctl.conf newconffile remove-on-upgrade\n"
+            " /etc/init.d/procps f9903aa0d9f2f10714269befb4cdba8f\n"
+            " /etc/sysctl.d/README.sysctl 93eda3f215e9d29316f5597cb4551082\n",
         )
+        self.write("/var/lib/dpkg/info/procps.list", "/.\n/usr/bin/ps\n")
         self.write(DPKG_LIST, "/.\n/usr/lib/systemd/system/systemd-networkd.service\n")
         self.mkdir(self.path("/var/lib/dpkg/updates"))
         self.write(
@@ -555,7 +561,8 @@ def host(monkeypatch: pytest.MonkeyPatch) -> Iterator[Host]:
 def configure(root: Path, patch: pytest.MonkeyPatch) -> Host:
     host = Host(root)
     root.chmod(0o755)
-    for module in (app_identity, app_unit, app_health, app_service):
+    patch.setattr(unit_paths, "ROOT_UID", os.geteuid())
+    for module in (app_identity, app_health, app_service):
         patch.setattr(module, "_ROOT_UID", os.geteuid())
     for module in (cli, app_enroll):
         patch.setattr(module, "is_root", lambda: True)
@@ -597,7 +604,7 @@ def configure(root: Path, patch: pytest.MonkeyPatch) -> Host:
 
     # Substitute the user xattr namespace and model bind mount inode identity
     # without requiring capabilities or making actual mounts.
-    getxattr, setxattr, root_stat = os.getxattr, os.setxattr, app_unit._root_stat
+    getxattr, setxattr, root_stat = os.getxattr, os.setxattr, app_process._root_stat
     real_stat, real_lstat, real_fstat = os.stat, os.lstat, os.fstat
 
     def read_xattr(path: int | Path, name: str, *, follow_symlinks: bool = True) -> bytes:
@@ -653,7 +660,7 @@ def configure(root: Path, patch: pytest.MonkeyPatch) -> Host:
     patch.setattr(os, "stat", stat_path)
     patch.setattr(os, "lstat", lstat_path)
     patch.setattr(os, "fstat", fstat_fd)
-    patch.setattr(app_unit, "_root_stat", namespace_stat)
+    patch.setattr(app_process, "_root_stat", namespace_stat)
     return host
 
 

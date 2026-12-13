@@ -8,20 +8,20 @@ import os
 import re
 import stat
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import BinaryIO, Literal
 from uuid import uuid4
 
+from lhm.core import fs_trust
 from lhm.core.mutations import mutations_allowed
 from lhm.core.runner import Runner
 
 _ROOT_UID = 0
 _SYSTEM_IDS = range(101, 1000)  # Debian/Ubuntu dynamic system IDs, excluding 100.
 _DIR = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
-_FILE = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
-_ENV = ("/usr/bin/env", "-i", "PATH=/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL=C")
+ENV = ("/usr/bin/env", "-i", "PATH=/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL=C")
 _NAME = re.compile(r"[a-z][a-z0-9_-]{0,31}")
 _RECEIPT = re.compile(
     rb"lhm-app-v3 (reserved|account|ready) ([0-9]{1,10}) ([0-9]{1,10}) ([0-9a-f]{32})"
@@ -54,7 +54,7 @@ class IdentityPlan:
 
 
 @dataclass(frozen=True)
-class _Proof:
+class Proof:
     uid: int
     gid: int
     token: str
@@ -102,54 +102,47 @@ def _open_root() -> int:
 
 @contextmanager
 def _trusted_dir(*parts: str, create: bool = False) -> Iterator[int | None]:
-    fd = _open_root()
-    try:
-        for index in range(len(parts) + 1):
-            info = os.fstat(fd)
-            if info.st_uid != _ROOT_UID or info.st_mode & 0o022:
-                raise IdentityError("untrusted parent for app identity or state")
-            if index == len(parts):
-                yield fd
-                return
-            part = parts[index]
-            try:
-                child = os.open(part, _DIR, dir_fd=fd)
-            except FileNotFoundError:
-                if not create:
-                    yield None
-                    return
-                try:
-                    os.mkdir(part, 0o755, dir_fd=fd)
-                except FileExistsError:
-                    pass
-                else:
-                    os.fsync(fd)
-                child = os.open(part, _DIR, dir_fd=fd)
-            os.close(fd)
-            fd = child
-    finally:
-        os.close(fd)
+    def check(depth: int, info: os.stat_result) -> None:
+        if info.st_uid != _ROOT_UID or info.st_mode & 0o022:
+            raise IdentityError("untrusted parent for app identity or state")
+
+    def mkdir(depth: int) -> int | None:
+        return 0o755 if create else None
+
+    with ExitStack() as stack:
+        root = _open_root()
+        stack.callback(os.close, root)
+        try:
+            fd, _ = stack.enter_context(fs_trust.open_dir(root, parts, check=check, mkdir=mkdir))
+        except FileNotFoundError:
+            if create:
+                raise
+            yield None
+            return
+        yield fd
 
 
 @contextmanager
 def _trusted_file(parent: int, name: str, *, mode: int | None = None) -> Iterator[BinaryIO]:
-    info = os.stat(name, dir_fd=parent, follow_symlinks=False)
-    if not stat.S_ISREG(info.st_mode):
-        raise _manual("untrusted app identity input")
-    with os.fdopen(os.open(name, _FILE, dir_fd=parent), "rb") as handle:
-        current = os.fstat(handle.fileno())
+    def check(current: os.stat_result) -> None:
         if (
             current.st_uid != _ROOT_UID
             or current.st_mode & 0o022
             or (mode is not None and stat.S_IMODE(current.st_mode) != mode)
             or current.st_nlink != 1
-            or (current.st_dev, current.st_ino) != (info.st_dev, info.st_ino)
         ):
             raise _manual("untrusted app identity input")
-        yield handle
+
+    with ExitStack() as stack:
+        try:
+            fd, _ = stack.enter_context(fs_trust.open_regular(parent, name, check=check))
+        except fs_trust.UnsafeEntryError as exc:
+            raise _manual("untrusted app identity input") from exc
+        with os.fdopen(fd, "rb", closefd=False) as handle:
+            yield handle
 
 
-def _read_receipt(parent: int, unit: str) -> _Proof:
+def _read_receipt(parent: int, unit: str) -> Proof:
     with _trusted_file(parent, unit, mode=0o600) as handle:
         opened = os.fstat(handle.fileno())
         match = _RECEIPT.fullmatch(handle.read(129))
@@ -161,7 +154,7 @@ def _read_receipt(parent: int, unit: str) -> _Proof:
     stage, uid, gid, token, state_token = match.groups()
     if int(uid) not in _SYSTEM_IDS or int(gid) not in _SYSTEM_IDS:
         raise _manual("identity proof contains non-system IDs")
-    proof = _Proof(
+    proof = Proof(
         int(uid),
         int(gid),
         token.decode("ascii"),
@@ -178,8 +171,8 @@ def _read_receipt(parent: int, unit: str) -> _Proof:
     raise _manual("completed identity proof is missing its state directory identity")
 
 
-def _receipts(parent: int | None) -> dict[str, _Proof]:
-    proofs: dict[str, _Proof] = {}
+def read_receipts(parent: int | None) -> dict[str, Proof]:
+    proofs: dict[str, Proof] = {}
     uids: set[int] = set()
     gids: set[int] = set()
     if parent is None:
@@ -217,7 +210,7 @@ def _rename_noreplace(src: int, name: str, dst: int, target: str) -> None:
         raise OSError(error, os.strerror(error))
 
 
-def _write_receipt(parent: int, unit: str, proof: _Proof) -> None:
+def write_receipt(parent: int, unit: str, proof: Proof) -> None:
     name = f".lhm-app-{uuid4().hex}.tmp"
     fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=parent)
     try:
@@ -267,7 +260,7 @@ def _lines(parent: int, file: str) -> list[str]:
         return handle.read().decode("utf-8").splitlines()
 
 
-def _check_nss(etc: int) -> None:
+def check_nss(etc: int) -> None:
     databases = {"passwd", "group", "shadow", "gshadow"}
     config: dict[str, tuple[str, ...]] = {}
     for raw in _lines(etc, "nsswitch.conf"):
@@ -390,7 +383,7 @@ def _effective_gids(name: str, primary: int) -> tuple[int, ...]:
 
 
 def _check_effective(
-    name: str, user: _User | None, group: _Group | None, proof: _Proof | None
+    name: str, user: _User | None, group: _Group | None, proof: Proof | None
 ) -> None:
     if (
         _effective_user(name) != user
@@ -407,11 +400,11 @@ def _check_effective(
 
 
 @dataclass(frozen=True)
-class _Inventory:
+class Inventory:
     users: tuple[_User, ...]
     groups: tuple[_Group, ...]
 
-    def available_ids(self, proofs: dict[str, _Proof]) -> tuple[int, int]:
+    def available_ids(self, proofs: dict[str, Proof]) -> tuple[int, int]:
         uids = {user.uid for user in self.users} | {proof.uid for proof in proofs.values()}
         gids = (
             {group.gid for group in self.groups}
@@ -423,9 +416,9 @@ class _Inventory:
             raise _manual("effective NSS still maps a locally unused UID or GID")
         return uid, gid
 
-    def reserve(self, proofs: dict[str, _Proof]) -> _Proof:
+    def reserve(self, proofs: dict[str, Proof]) -> Proof:
         uid, gid = self.available_ids(proofs)
-        return _Proof(uid, gid, uuid4().hex)
+        return Proof(uid, gid, uuid4().hex)
 
     @staticmethod
     def _free_id(used: set[int]) -> int:
@@ -435,8 +428,8 @@ class _Inventory:
         raise IdentityError("no unused local system ID is available")
 
 
-def _inventory(etc: int, *, check_nss: Callable[[int], None] | None = None) -> _Inventory:
-    (check_nss if check_nss is not None else _check_nss)(etc)
+def read_inventory(etc: int, *, check_nss: Callable[[int], None] = check_nss) -> Inventory:
+    check_nss(etc)
     try:
         users, groups = _users(_lines(etc, "passwd")), _groups(_lines(etc, "group"))
     except IdentityError:
@@ -454,7 +447,7 @@ def _inventory(etc: int, *, check_nss: Callable[[int], None] | None = None) -> _
         or _effective_group(0) != root_groups[0]
     ):
         raise IdentityError("cannot verify effective NSS against local UID/GID 0")
-    return _Inventory(users, groups)
+    return Inventory(users, groups)
 
 
 def _check_shadow(etc: int, name: str, *, exists: bool) -> None:
@@ -474,13 +467,13 @@ def _check_shadow(etc: int, name: str, *, exists: bool) -> None:
         raise _manual("missing or duplicate locked local shadow entry")
 
 
-def _group_lock(proof: _Proof) -> str:
+def group_lock(proof: Proof) -> str:
     # An invalid, locked password marker, not a password hash. Ties the private
     # group to this reservation even if another group later reuses its name/GID.
     return f"!lhm-{proof.token}"
 
 
-def _check_gshadow(etc: int, name: str, proof: _Proof | None) -> None:
+def _check_gshadow(etc: int, name: str, proof: Proof | None) -> None:
     app = name.encode("ascii")
     count = 0
     try:
@@ -499,7 +492,7 @@ def _check_gshadow(etc: int, name: str, proof: _Proof | None) -> None:
                     proof is None
                     or admins
                     or members
-                    or locked != _group_lock(proof).encode("ascii")
+                    or locked != group_lock(proof).encode("ascii")
                 ):
                     raise _manual("local gshadow group does not match its per-unit proof")
     except PermissionError:
@@ -508,8 +501,8 @@ def _check_gshadow(etc: int, name: str, proof: _Proof | None) -> None:
         raise _manual("missing or duplicate private gshadow group entry")
 
 
-def _check_identity(
-    etc: int, name: str, proof: _Proof | None, inventory: _Inventory, *, creating: bool = False
+def check_identity(
+    etc: int, name: str, proof: Proof | None, inventory: Inventory, *, creating: bool = False
 ) -> None:
     users = [user for user in inventory.users if user.name == name]
     groups = [group for group in inventory.groups if group.name == name]
@@ -564,7 +557,7 @@ def _mark_state(fd: int, token: str) -> None:
         raise _manual("could not verify the new trusted state xattr")
 
 
-def _state_mode(info: os.stat_result, proof: _Proof) -> bool:
+def _state_mode(info: os.stat_result, proof: Proof) -> bool:
     return stat.S_ISDIR(info.st_mode) and (
         info.st_uid,
         info.st_gid,
@@ -572,7 +565,7 @@ def _state_mode(info: os.stat_result, proof: _Proof) -> bool:
     ) == (proof.uid, proof.gid, 0o750)
 
 
-def _state_identity(parent: int, name: str, proof: _Proof | None) -> tuple[int, int] | None:
+def _state_identity(parent: int, name: str, proof: Proof | None) -> tuple[int, int] | None:
     try:
         info = os.stat(name, dir_fd=parent, follow_symlinks=False)
     except FileNotFoundError:
@@ -598,9 +591,9 @@ def _state_identity(parent: int, name: str, proof: _Proof | None) -> tuple[int, 
 
 
 def _inspect(
-    name: str, etc: int, state: int, proof: _Proof | None, inventory: _Inventory
+    name: str, etc: int, state: int, proof: Proof | None, inventory: Inventory
 ) -> IdentityPlan:
-    _check_identity(etc, name, proof, inventory)
+    check_identity(etc, name, proof, inventory)
     state_identity = _state_identity(state, name, proof)
     return IdentityPlan(
         state_dir=Path("/var/lib") / name,
@@ -636,15 +629,17 @@ def inspect_identity(name: str, *, unit: str) -> IdentityPlan:
         with _open_host() as (etc, state, receipts):
             if receipts is not None:
                 fcntl.flock(receipts, fcntl.LOCK_SH | fcntl.LOCK_NB)
-            return _inspect(name, etc, state, _receipts(receipts).get(unit), _inventory(etc))
+            return _inspect(
+                name, etc, state, read_receipts(receipts).get(unit), read_inventory(etc)
+            )
     except IdentityError:
         raise
     except (OSError, ValueError):
         raise IdentityError("cannot safely inspect app identity or state paths") from None
 
 
-def _provision(runner: Runner, *args: str) -> None:
-    result = runner.run((*_ENV, *args), check=False)
+def provision(runner: Runner, *args: str) -> None:
+    result = runner.run((*ENV, *args), check=False)
     if not result.ok:
         raise _manual("account provisioning command did not complete successfully")
 
@@ -666,7 +661,7 @@ def _open_private_dir(parent: int, name: str) -> int:
         raise
 
 
-def _create_state(parent: int, name: str, proof: _Proof) -> str:
+def _create_state(parent: int, name: str, proof: Proof) -> str:
     # The app cannot reach the prepared directory until the exclusive rename.
     staging = f".lhm-app-{uuid4().hex}"
     os.mkdir(staging, 0o700, dir_fd=parent)
@@ -718,28 +713,28 @@ def ensure_identity(
             if receipts is None:
                 raise IdentityError("missing app identity proof directory")
             fcntl.flock(receipts, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            proofs = _receipts(receipts)
+            proofs = read_receipts(receipts)
             proof = proofs.get(unit)
             if require_fresh and proof is not None:
                 raise _manual("fresh enrollment refuses an existing identity proof")
-            inventory = _inventory(etc)
+            inventory = read_inventory(etc)
             plan = _inspect(name, etc, state, proof, inventory)
             if proof is None:
                 proof = inventory.reserve(proofs)
-                _write_receipt(receipts, unit, proof)
-                _provision(
+                write_receipt(receipts, unit, proof)
+                provision(
                     runner,
                     "/usr/sbin/groupadd",
                     "--system",
                     "--gid",
                     str(proof.gid),
                     "--password",
-                    _group_lock(proof),
+                    group_lock(proof),
                     "--",
                     name,
                 )
-                _check_identity(etc, name, proof, _inventory(etc), creating=True)
-                _provision(
+                check_identity(etc, name, proof, read_inventory(etc), creating=True)
+                provision(
                     runner,
                     "/usr/sbin/useradd",
                     "--system",
@@ -760,14 +755,16 @@ def ensure_identity(
                     "--",
                     name,
                 )
-                plan = _inspect(name, etc, state, proof, _inventory(etc))
+                plan = _inspect(name, etc, state, proof, read_inventory(etc))
             if proof.stage == "reserved":
                 proof = replace(proof, stage="account")
-                _write_receipt(receipts, unit, proof)
+                write_receipt(receipts, unit, proof)
             if plan.create_state_dir:
                 proof = replace(proof, stage="ready", state_token=_create_state(state, name, proof))
-                _write_receipt(receipts, unit, proof)
-            ready = _inspect(name, etc, state, _receipts(receipts).get(unit), _inventory(etc))
+                write_receipt(receipts, unit, proof)
+            ready = _inspect(
+                name, etc, state, read_receipts(receipts).get(unit), read_inventory(etc)
+            )
             if (
                 ready.create_group
                 or ready.create_account
@@ -780,3 +777,19 @@ def ensure_identity(
         raise
     except (OSError, ValueError):
         raise _manual("cannot safely finish app identity provisioning") from None
+
+
+def effective_user(key: str | int) -> _User | None:
+    return _effective_user(key)
+
+
+def effective_group(key: str | int) -> _Group | None:
+    return _effective_group(key)
+
+
+def effective_gids(name: str, primary: int) -> tuple[int, ...]:
+    return _effective_gids(name, primary)
+
+
+def rename_noreplace(src: int, name: str, dst: int, target: str) -> None:
+    _rename_noreplace(src, name, dst, target)

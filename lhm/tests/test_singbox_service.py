@@ -14,8 +14,12 @@ from uuid import UUID
 
 import pytest
 
-from lhm.core import app_identity, app_unit, singbox_profile
+from lhm.core import app_identity, singbox_profile, unit_paths
+from lhm.core import singbox_authorization as auth
 from lhm.core import singbox_service as service
+from lhm.core import singbox_service_config as managed
+from lhm.core import singbox_service_host as paths
+from lhm.core import singbox_startup as startup
 from lhm.core.mutations import mutation_mode
 from lhm.core.runner import Runner
 from lhm.core.singbox_reality import RealityKeypair, RealitySettings
@@ -193,7 +197,7 @@ class Host:
         assert self.path(executable).stat().st_mode & 0o777 == 0o755
         assert argv[end + 1 : -1] == [executable, "check", "--config"]
         config_path = Path(argv[-1])
-        assert config_path in {service.CONFIG, service._CONFIG_STAGE / service.CONFIG.name}
+        assert config_path in {service.CONFIG, paths.CONFIG_STAGE / service.CONFIG.name}
         props = dict(
             arg.removeprefix("--property=").split("=", 1)
             for arg in argv[5:end]
@@ -262,26 +266,51 @@ class Host:
 @pytest.fixture
 def host(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Host:
     host = Host(tmp_path)
-    for module in (app_unit, app_identity, service):
-        monkeypatch.setattr(module, "_ROOT_UID", os.geteuid())
-    monkeypatch.setattr(service, "_ROOT_GID", os.getegid())
+    monkeypatch.setattr(app_identity, "_ROOT_UID", os.geteuid())
+    for module in (unit_paths, paths):
+        monkeypatch.setattr(module, "ROOT_UID", os.geteuid())
+    monkeypatch.setattr(paths, "ROOT_GID", os.getegid())
     monkeypatch.setattr(app_identity, "_SYSTEM_IDS", tuple(sorted({host.uid, host.gid})))
     monkeypatch.setattr(app_identity, "_effective_user", host.user)
     monkeypatch.setattr(app_identity, "_effective_group", host.group)
     monkeypatch.setattr(app_identity, "_effective_gids", lambda _name, primary: (primary,))
     # Pytest's scratch directory may be tmpfs. Exercise actual O_TMPFILE/link
     # there, but simulate a persistent host unless a test targets the policy.
-    filesystem_type = service._filesystem_type
+    filesystem_type = paths.filesystem_type
 
     def fake_host_filesystem(fd: int) -> int:
         kind = filesystem_type(fd)
         return 0xEF53 if kind == 0x01021994 else kind
 
-    monkeypatch.setattr(service, "_filesystem_type", fake_host_filesystem)
+    monkeypatch.setattr(paths, "filesystem_type", fake_host_filesystem)
     monkeypatch.setattr(subprocess, "Popen", lambda *_a, **_k: pytest.fail("unexpected process"))
-    monkeypatch.setattr(service, "monotonic", lambda: host.clock)
-    monkeypatch.setattr(service, "sleep", host.tick)
+    monkeypatch.setattr(startup, "monotonic", lambda: host.clock)
+    monkeypatch.setattr(startup, "sleep", host.tick)
     return host
+
+
+@pytest.mark.parametrize("level", ["/", "/etc", "/etc/lhm"])
+@pytest.mark.parametrize("unsafe", ["special", "writable", "private", "acl"])
+def test_service_traversal_checks_every_level(
+    host: Host, monkeypatch: pytest.MonkeyPatch, level: str, unsafe: str
+) -> None:
+    target = host.path("/etc/lhm")
+    target.mkdir(mode=0o755)
+    parent = host.path(level)
+    if unsafe == "acl":
+        getxattr = os.getxattr
+
+        def acl(fd: int, name: str) -> bytes:
+            if name == "system.posix_acl_default" and os.path.samestat(os.fstat(fd), parent.stat()):
+                return b"acl"
+            return getxattr(fd, name)
+
+        monkeypatch.setattr(os, "getxattr", acl)
+    else:
+        parent.chmod({"special": 0o2755, "writable": 0o775, "private": 0o750}[unsafe])
+    with pytest.raises(service.ServiceError, match="untrusted directory|POSIX ACL"):
+        with paths.directory(host.root, Path("/etc/lhm"), public=True):
+            pytest.fail("untrusted directory accepted")
 
 
 @pytest.mark.parametrize("canonical", [False, True])
@@ -417,7 +446,7 @@ def test_refuses_foreign_state(host: Host, foreign: str) -> None:
     if foreign == "account":
         host.db("passwd", f"singbox:x:{host.uid}:{host.gid}::/:/usr/sbin/nologin\n", append=True)
     elif foreign == "unit":
-        unit.write_bytes(service._render(None))
+        unit.write_bytes(paths.render_unit(None))
         unit.chmod(0o644)
     elif foreign == "mask":
         unit.symlink_to("/dev/null")
@@ -473,7 +502,7 @@ def test_refuses_foreign_effective_groups_before_pid1_launch(
     plan = host.preflight(source)
     # Prove drift can be caught even after the initial full identity checks:
     # the helper's unit-lookup command is the last boundary before submission.
-    lookup = service._lookups
+    lookup = paths._lookups
 
     def add_foreign_group_for_helper(runner: Runner, root: Path) -> tuple[PurePosixPath, ...]:
         paths = lookup(runner, root)
@@ -481,7 +510,7 @@ def test_refuses_foreign_effective_groups_before_pid1_launch(
             monkeypatch.setattr(app_identity, "_effective_gids", lambda _name, gid: (gid, 0))
         return paths
 
-    monkeypatch.setattr(service, "_lookups", add_foreign_group_for_helper)
+    monkeypatch.setattr(paths, "_lookups", add_foreign_group_for_helper)
     with pytest.raises(service.ServiceError, match="supplementary groups changed"):
         host.provision(plan)
     assert not host.checks
@@ -506,15 +535,15 @@ def test_config_conflict_race_and_mutation_guard(host: Host) -> None:
 
 
 @pytest.fixture
-def config_target(host: Host) -> tuple[Path, app_identity._Proof]:
+def config_target(host: Host) -> tuple[Path, app_identity.Proof]:
     target = host.path(service.CONFIG)
     target.parent.mkdir(mode=0o750)
-    return target, app_identity._Proof(os.geteuid(), os.getegid(), "fixture", "account")
+    return target, app_identity.Proof(os.geteuid(), os.getegid(), "fixture", "account")
 
 
 def test_config_interruption_before_link_leaves_no_named_file(
     host: Host,
-    config_target: tuple[Path, app_identity._Proof],
+    config_target: tuple[Path, app_identity.Proof],
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
     caplog: pytest.LogCaptureFixture,
@@ -540,7 +569,7 @@ def test_config_interruption_before_link_leaves_no_named_file(
     monkeypatch.setattr(os, "fsync", record_fsync)
     monkeypatch.setattr(os, "link", interrupt)
     with pytest.raises(KeyboardInterrupt):
-        service._canonical(host.root, proof, data, apply=True)
+        managed.canonical(host.root, proof, data, apply=True)
     assert not list(target.parent.iterdir())
     assert not host.calls and not host.checks
     assert "fixture-secret" not in "".join(capsys.readouterr()) + caplog.text
@@ -549,7 +578,7 @@ def test_config_interruption_before_link_leaves_no_named_file(
 @pytest.mark.parametrize("symlink", [False, True])
 def test_config_link_race_refuses_existing_entry(
     host: Host,
-    config_target: tuple[Path, app_identity._Proof],
+    config_target: tuple[Path, app_identity.Proof],
     monkeypatch: pytest.MonkeyPatch,
     symlink: bool,
 ) -> None:
@@ -569,7 +598,7 @@ def test_config_link_race_refuses_existing_entry(
 
     monkeypatch.setattr(os, "link", race)
     with pytest.raises(FileExistsError) as error:
-        service._canonical(host.root, proof, b'{"fixture":"fixture-secret"}', apply=True)
+        managed.canonical(host.root, proof, b'{"fixture":"fixture-secret"}', apply=True)
     assert error.value.errno == errno.EEXIST
     assert list(target.parent.iterdir()) == [target]
     if symlink:
@@ -582,7 +611,7 @@ def test_config_link_race_refuses_existing_entry(
 @pytest.mark.parametrize("known_filesystem", [True, False])
 def test_config_refuses_unsupported_filesystem_without_opening_a_writer(
     host: Host,
-    config_target: tuple[Path, app_identity._Proof],
+    config_target: tuple[Path, app_identity.Proof],
     monkeypatch: pytest.MonkeyPatch,
     known_filesystem: bool,
 ) -> None:
@@ -599,11 +628,11 @@ def test_config_refuses_unsupported_filesystem_without_opening_a_writer(
         return open_file(path, flags, mode, dir_fd=dir_fd)
 
     if not known_filesystem:
-        monkeypatch.setattr(service, "_filesystem_type", lambda _fd: 0x65735546)  # FUSE
+        monkeypatch.setattr(paths, "filesystem_type", lambda _fd: 0x65735546)  # FUSE
     monkeypatch.setattr(os, "open", open_unsupported)
     message = "anonymous" if known_filesystem else "persistent"
     with pytest.raises(service.ServiceError, match=message):
-        service._canonical(host.root, proof, b'{"fixture":"fixture-secret"}', apply=True)
+        managed.canonical(host.root, proof, b'{"fixture":"fixture-secret"}', apply=True)
     assert not list(target.parent.iterdir())
     assert not host.calls and not host.checks
 
@@ -615,14 +644,14 @@ def test_preflight_refuses_tmpfs_canonical_config(
     target = host.path(service.CONFIG)
     source = host.config(canonical=mount != "etc")
     volatile = {"etc": target.parent.parent, "directory": target.parent, "file": target}[mount]
-    filesystem_type = service._filesystem_type
+    filesystem_type = paths.filesystem_type
 
     def mock_filesystem_type(fd: int) -> int:
         if os.path.samestat(os.fstat(fd), volatile.stat()):
             return 0x01021994  # tmpfs; the file case models a file bind mount.
         return filesystem_type(fd)
 
-    monkeypatch.setattr(service, "_filesystem_type", mock_filesystem_type)
+    monkeypatch.setattr(paths, "filesystem_type", mock_filesystem_type)
     with pytest.raises(service.ServiceError, match="persistent"):
         host.preflight(source)
     assert target.exists() == (mount != "etc")
@@ -633,12 +662,12 @@ def test_preflight_refuses_tmpfs_canonical_config(
 def test_preflight_allows_tmpfs_config_source(host: Host, monkeypatch: pytest.MonkeyPatch) -> None:
     source = host.config()
     info = host.path(source).stat()
-    filesystem_type = service._filesystem_type
+    filesystem_type = paths.filesystem_type
 
     def mock_filesystem_type(fd: int) -> int:
         return 0x01021994 if os.path.samestat(os.fstat(fd), info) else filesystem_type(fd)
 
-    monkeypatch.setattr(service, "_filesystem_type", mock_filesystem_type)
+    monkeypatch.setattr(paths, "filesystem_type", mock_filesystem_type)
     assert host.preflight(source).create_config
 
 
@@ -724,7 +753,7 @@ def test_transient_check_refuses_foreign_unit_override(
     host: Host, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     nonce = UUID(int=1)
-    monkeypatch.setattr(service, "uuid4", lambda: nonce)
+    monkeypatch.setattr(paths, "uuid4", lambda: nonce)
     foreign = host.path(service.UNIT_PATH).with_name(f"lhmsingboxcheck{nonce.hex}.service")
     foreign.touch()
     with pytest.raises(service.ServiceError, match="safely provision"):
@@ -878,7 +907,7 @@ def test_readiness_waits_for_both_delayed_listener_and_scoped_marker(
         service.verify_ready(host.runner, invocation_id=_INVOCATION, root=host.root) == _INVOCATION
     )
     assert host.sample_count == 7
-    assert service._READY_GRACE < host.clock < service._READY_TIMEOUT
+    assert startup._READY_GRACE < host.clock < startup._READY_TIMEOUT
 
 
 def test_journal_completion_requires_matching_trusted_invocation_metadata(host: Host) -> None:
@@ -921,7 +950,7 @@ def test_startup_journal_rejects_invalid_rows_after_valid_marker(fault: str, mes
 
     runner = Runner(exec_fn=journal)
     with pytest.raises(service.ServiceError, match=message) as error:
-        service._startup_journal(runner, _INVOCATION, service.monotonic() + 5)
+        startup._startup_journal(runner, _INVOCATION, startup.monotonic() + 5)
     assert secret not in "".join(traceback.format_exception(error.value))
     assert not runner.history
 
@@ -938,11 +967,11 @@ def test_listener_retry_keeps_same_process_and_stops_at_monotonic_deadline(
         assert service.verify_ready(host.runner, invocation_id=_INVOCATION, root=host.root) == (
             _INVOCATION
         )
-        assert host.sample_count == 5 and host.clock > service._READY_GRACE
+        assert host.sample_count == 5 and host.clock > startup._READY_GRACE
     else:
         with pytest.raises(service.ServiceError, match="readiness deadline expired"):
             service.verify_ready(host.runner, invocation_id=_INVOCATION, root=host.root)
-        assert host.clock == service._READY_TIMEOUT
+        assert host.clock == startup._READY_TIMEOUT
 
 
 def test_listener_retry_stops_immediately_if_invocation_changes(host: Host) -> None:
@@ -952,7 +981,7 @@ def test_listener_retry_stops_immediately_if_invocation_changes(host: Host) -> N
     host.change_sample = True
     with pytest.raises(service.ServiceError, match="invocation or process changed"):
         service.verify_ready(host.runner, invocation_id=_INVOCATION, root=host.root)
-    assert host.sample_count == 2 and host.clock == service._READY_INTERVAL
+    assert host.sample_count == 2 and host.clock == startup._READY_INTERVAL
 
 
 @pytest.mark.parametrize("missing", [False, True])
@@ -1010,7 +1039,7 @@ def test_replace_config_checks_alternate_path_and_can_restore(
     new = _reality(managed_ws.data)
 
     def still_old() -> None:
-        candidate = host.path(service._CONFIG_STAGE / service.CONFIG.name)
+        candidate = host.path(paths.CONFIG_STAGE / service.CONFIG.name)
         assert candidate.read_bytes() == new and canonical.read_bytes() == managed_ws.data
         assert stat.S_IMODE(candidate.stat().st_mode) == 0o640
         assert (candidate.stat().st_uid, candidate.stat().st_gid) == (os.geteuid(), host.gid)
@@ -1023,7 +1052,7 @@ def test_replace_config_checks_alternate_path_and_can_restore(
         str(service.BINARY),
         "check",
         "--config",
-        str(service._CONFIG_STAGE / service.CONFIG.name),
+        str(paths.CONFIG_STAGE / service.CONFIG.name),
     ]
     assert host.checks[-1][1] == host.checks[0][1]
     assert only_canonical(host).read_bytes() == replaced.data == new
@@ -1048,9 +1077,9 @@ def test_replace_config_checks_intended_bytes_and_inode_before_first_snapshot(
 ) -> None:
     intended = _reality(managed_ws.data)
     canonical = host.path(service.CONFIG)
-    stage = host.path(service._CONFIG_STAGE / service.CONFIG.name)
+    stage = host.path(paths.CONFIG_STAGE / service.CONFIG.name)
     original = canonical.stat()
-    publish = service._publish_config
+    publish = managed._publish_config
 
     def publish_then_drift(parent: int, data: bytes, gid: int) -> tuple[int, int]:
         linked = publish(parent, data, gid)
@@ -1064,7 +1093,7 @@ def test_replace_config_checks_intended_bytes_and_inode_before_first_snapshot(
             os.replace(substitute, stage)
         return linked
 
-    monkeypatch.setattr(service, "_publish_config", publish_then_drift)
+    monkeypatch.setattr(managed, "_publish_config", publish_then_drift)
 
     def replace() -> service.ConfigSnapshot:
         return service.replace_config(
@@ -1097,7 +1126,7 @@ def test_replace_config_refuses_unresolved_evidence_without_publishing(
             os.chown(replacement, os.geteuid(), host.gid)
             os.replace(replacement, canonical)
         elif fault == "staged-bytes":
-            candidate = host.path(service._CONFIG_STAGE / service.CONFIG.name)
+            candidate = host.path(paths.CONFIG_STAGE / service.CONFIG.name)
             candidate.write_bytes(b"{}")
 
     host.check_exit = int(fault == "native")
@@ -1117,7 +1146,7 @@ def test_replace_config_refuses_unresolved_evidence_without_publishing(
 def test_replace_config_refuses_occupied_staging_path(
     host: Host, managed_ws: service.ConfigSnapshot
 ) -> None:
-    stage = host.path(service._CONFIG_STAGE)
+    stage = host.path(paths.CONFIG_STAGE)
     stage.symlink_to(host.path(service.CONFIG))
     with pytest.raises(service.ServiceError, match="staging path is occupied"):
         service.replace_config(
@@ -1211,7 +1240,7 @@ def test_reality_shape_is_verified_without_native_or_network_calls(fault: str) -
     else:
         config["inbounds"].pop(0)
     with pytest.raises(service.ServiceError, match="listener proof"):
-        service._configuration(json.dumps(config).encode(), allow_reality=True)
+        auth.configuration(json.dumps(config).encode(), allow_reality=True)
 
 
 @pytest.mark.parametrize("canonical", [False, True])

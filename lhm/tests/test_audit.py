@@ -21,9 +21,7 @@ def _active(fake_exec: Any) -> None:
     fake_exec.responses.append(("dpkg-query", 0, "install ok installed", ""))
 
 
-def test_identical_file_with_immutable_rules_skips_load(
-    fake_exec: Any, rules: Path
-) -> None:
+def test_identical_file_with_immutable_rules_skips_load(fake_exec: Any, rules: Path) -> None:
     rules.parent.mkdir(parents=True)
     rules.write_text(audit.desired_rules(), encoding="utf-8")
     _active(fake_exec)
@@ -64,9 +62,7 @@ def test_load_failure_with_identical_file_is_a_warning(
     # auditd not active -> load is attempted even though the file is current.
     fake_exec.responses.append(("dpkg-query", 0, "install ok installed", ""))
     fake_exec.responses.append(("systemctl is-active auditd", 3, "inactive\n", ""))
-    fake_exec.responses.append(
-        ("augenrules --load", 1, "", "Error - auditing already enabled\n")
-    )
+    fake_exec.responses.append(("augenrules --load", 1, "", "Error - auditing already enabled\n"))
     fake_exec.responses.append(("augenrules --check", 0, "", ""))
     fake_exec.responses.append(("auditctl -s", 0, "enabled 2\naudit_enabled 1\n", ""))
     results = audit.apply_audit(Runner(exec_fn=fake_exec))

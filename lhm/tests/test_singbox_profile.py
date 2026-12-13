@@ -6,7 +6,7 @@ from uuid import UUID
 
 import pytest
 
-from lhm.core import singbox_profile, singbox_service
+from lhm.core import singbox_authorization, singbox_profile, singbox_service
 from lhm.core.singbox_reality import RealityKeypair, RealitySettings
 
 _SETTINGS = RealitySettings("proxy.example:8443", "cover.example", "fallback.example:443")
@@ -35,12 +35,21 @@ def test_generated_config_has_the_expected_loopback_websocket_endpoints() -> Non
     assert singbox_profile.extract_paths(data) == expected_paths
     config["inbounds"].reverse()
     assert singbox_profile.extract_paths(json.dumps(config).encode()) == expected_paths
-    log, listeners = singbox_service._configuration(data)
+    log, listeners = singbox_authorization.configuration(data)
     assert log is None
     assert {(listener.table, listener.endpoint) for listener in listeners} == {
         ("tcp", b"0100007F:2711"),
         ("tcp", b"0100007F:2712"),
     }
+
+
+def test_plain_service_accepts_a_ws_subset_but_managed_profiles_require_both() -> None:
+    vless = json.loads(singbox_profile.generate_config())["inbounds"][0]
+    data = json.dumps({"inbounds": [vless]}).encode()
+    _, listeners = singbox_authorization.configuration(data)
+    assert len(listeners) == 1
+    with pytest.raises(ValueError, match="exactly two"):
+        singbox_profile.extract_paths(data)
 
 
 def test_generated_credentials_are_fresh_and_have_the_required_format() -> None:
@@ -100,7 +109,7 @@ def test_listener_proof_rejects_proxy_inbounds_outside_the_fixed_shape(
     with pytest.raises(ValueError, match="WebSocket"):
         singbox_profile.extract_paths(json.dumps(config).encode())
     with pytest.raises(singbox_service.ServiceError, match="listener proof"):
-        singbox_service._configuration(json.dumps(config).encode("utf-8"))
+        singbox_authorization.configuration(json.dumps(config).encode("utf-8"))
 
 
 @pytest.mark.parametrize(
@@ -123,7 +132,7 @@ def test_noncanonical_paths_are_rejected(path: str) -> None:
     with pytest.raises(ValueError, match="WebSocket"):
         singbox_profile.extract_paths(data)
     with pytest.raises(singbox_service.ServiceError, match="listener proof"):
-        singbox_service._configuration(data)
+        singbox_authorization.configuration(data)
 
 
 @pytest.mark.parametrize("duplicate_credential", [False, True])
@@ -142,7 +151,7 @@ def test_paths_conflicting_with_each_other_or_a_credential_are_rejected(
     if any(credential in str(exc.value) for credential in credentials):
         pytest.fail("route extraction disclosed an authentication credential")
     with pytest.raises(singbox_service.ServiceError, match="listener proof"):
-        singbox_service._configuration(data)
+        singbox_authorization.configuration(data)
 
 
 @pytest.mark.parametrize("path_index", [0, 1])
@@ -161,7 +170,7 @@ def test_paths_never_expose_either_credential(
     if path[1:] in str(exc.value) or exc.value.__context__ is not None:
         pytest.fail("route extraction disclosed an authentication credential")
     with pytest.raises(singbox_service.ServiceError, match="listener proof"):
-        singbox_service._configuration(data)
+        singbox_authorization.configuration(data)
 
 
 @pytest.mark.parametrize("index, field", [(0, "uuid"), (1, "password")])

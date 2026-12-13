@@ -59,6 +59,18 @@ def test_rendered_sysctl_queue_setting_is_inactive(key: str) -> None:
     assert _rendered_values(key) == []
 
 
+def test_inspect_preserves_unavailable_spot_values(
+    dropin: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(sysctl.checks, "sysctl_value", lambda key: None)
+    state = sysctl.inspect()
+    assert state["dropin"] == str(dropin)
+    assert state["dropin_current"] is False
+    assert state["spot_checks"] == {
+        key: {"want": want, "current": None} for key, want in sysctl.SPOT_CHECKS.items()
+    }
+
+
 def test_dry_run_records_commands_and_writes_nothing(
     fake_exec: Any, dropin: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -123,9 +135,7 @@ def test_verify_fails_on_wrong_spot_check_value(
     assert "net.ipv4.conf.all.rp_filter=0" in verify.detail
 
 
-def test_unknown_key_warning_does_not_fail_load(
-    fake_exec: Any, dropin: Path
-) -> None:
+def test_unknown_key_warning_does_not_fail_load(fake_exec: Any, dropin: Path) -> None:
     assert sysctl._tolerated(
         "sysctl: cannot stat /proc/sys/kernel/unprivileged_userns_clone: No such file\n"
     )

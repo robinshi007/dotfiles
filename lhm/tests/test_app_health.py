@@ -123,6 +123,22 @@ def test_rejects_untrusted_config(probe_path: Path, kind: str) -> None:
         load_probe(STEM)
 
 
+def test_rejects_directory_swap(probe_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    original = os.open
+
+    def swap(name: str | Path, flags: int, *, dir_fd: int | None = None) -> int:
+        if name == "app-service":
+            probe_path.parent.rename(probe_path.parent.with_suffix(".old"))
+            probe_path.parent.mkdir(mode=0o755)
+            probe_path.write_bytes(VALID_JSON)
+            probe_path.chmod(0o644)
+        return original(name, flags, dir_fd=dir_fd)
+
+    monkeypatch.setattr(os, "open", swap)
+    with pytest.raises(HealthError):
+        load_probe(STEM)
+
+
 def test_rejects_non_root_file(probe_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     real_fstat = os.fstat
 

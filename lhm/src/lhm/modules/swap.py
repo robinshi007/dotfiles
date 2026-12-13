@@ -17,7 +17,7 @@ from lhm.core.confirm import confirm_once, is_root
 from lhm.core.files import locked_target
 from lhm.core.mutations import mutations_allowed
 from lhm.core.report import Status, StepResult
-from lhm.core.runner import Runner
+from lhm.core.runner import Runner, StreamError
 
 _GIB = 1 << 30
 _OWNER = (0, 0)
@@ -179,33 +179,23 @@ def _swap_unit_path(name: bytes) -> bytes:
 
 
 def _unit_sources(runner: Runner) -> dict[bytes, bytes]:
-    # --root reads the local unit-file inventory without invoking the system manager.
-    # This fixed read-only probe may run even under Runner's mutation guard.
-    # Filter here: systemctl can fail on zero matches when filtered on the command line.
-    # FD 3 passes stdout to the outer pipeline; the inner pipeline caps stderr separately.
-    cmd = [
-        *_ENV,
-        "/bin/bash",
-        "-o",
-        "pipefail",
-        "-c",
-        '{ /usr/bin/systemctl --root="$1" --no-pager --no-legend --full list-unit-files'
-        f" 2>&1 1>&3 | /usr/bin/head -c {_UNITS_LIMIT + 1} >&2; }} 3>&1"
-        f" | /usr/bin/head -c {_UNITS_LIMIT + 1}",
-        "lhm-swap-inventory",
-        str(_SWAP.parent),
-    ]
     try:
-        result = runner.exec_fn(cmd, _UNIT_INVENTORY_TIMEOUT)
-    except TimeoutExpired as exc:
-        raise _InventoryTimeout() from exc
+        result = runner.probe_swap_inventory(_SWAP.parent)
+    except StreamError as exc:
+        if str(exc) == "stream timeout":
+            raise _InventoryTimeout() from None
+        if str(exc) == "stream output limit exceeded":
+            raise _Unsafe("systemd .swap inventory exceeds the safe byte limit") from None
+        raise _Unsafe("cannot establish the local systemd .swap inventory") from None
     if result.returncode == 124:
         raise _InventoryTimeout()
-    output = result.stdout.encode("ascii")
+    output = result.stdout
     if len(output) > _UNITS_LIMIT or len(result.stderr) > _UNITS_LIMIT:
         raise _Unsafe("systemd .swap inventory exceeds the safe byte limit")
     if result.returncode != 0 or result.stderr:
         raise _Unsafe("cannot establish the local systemd .swap inventory")
+    if not output.isascii():
+        raise _Unsafe("invalid systemd unit-file inventory")
     if output and not output.endswith(b"\n"):
         raise _Unsafe("incomplete systemd unit-file inventory")
     sources: dict[bytes, bytes] = {}

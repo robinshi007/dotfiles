@@ -2,7 +2,7 @@
 # site: $site
 # upstream: $upstream
 {
-	admin unix/$admin_socket
+	admin unix/$admin_socket|0600
 	# The explicit redirect below fixes the destination and removes Server.
 	auto_https disable_redirects
 }

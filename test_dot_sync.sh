@@ -281,6 +281,7 @@ for mode in setup collect; do
     cp -- "$base/drift-reference" "$target"
     assert_no_paths "$tree" "$home" -name '.dot-sync.*' -print
 done
+rm -- "$base/bin/cp"
 
 # Publish-time failure must clean up empty parent directories created during staging.
 fresh

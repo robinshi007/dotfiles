@@ -21,7 +21,7 @@ from test_app_unit import (
     Host,
 )
 
-from lhm.core import app_unit
+from lhm.core import app_unit, unit_paths
 from lhm.core.app_unit import (
     AppUnitDisposition,
     AppUnitError,
@@ -173,7 +173,7 @@ def _elf() -> bytes:
 
 @pytest.fixture
 def fresh(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> EnrollmentHost:
-    monkeypatch.setattr(app_unit, "_ROOT_UID", os.getuid())
+    monkeypatch.setattr(unit_paths, "ROOT_UID", os.getuid())
     tmp_path.chmod(0o755)
     host = EnrollmentHost(tmp_path)
     host.mkdir(host.path(LOCAL))
@@ -192,7 +192,7 @@ def fresh(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> EnrollmentHost:
 @pytest.fixture
 def installed(fresh: EnrollmentHost, monkeypatch: pytest.MonkeyPatch) -> EnrollmentHost:
     fresh.install()
-    lstat = app_unit._lstat
+    lstat = unit_paths.lstat
 
     def state_lstat(path: Path) -> os.stat_result | None:
         info = lstat(path)
@@ -202,7 +202,7 @@ def installed(fresh: EnrollmentHost, monkeypatch: pytest.MonkeyPatch) -> Enrollm
             return os.stat_result(attrs)
         return info
 
-    monkeypatch.setattr(app_unit, "_lstat", state_lstat)
+    monkeypatch.setattr(unit_paths, "lstat", state_lstat)
     return fresh
 
 
@@ -353,12 +353,12 @@ def test_merged_usr_lookup_checks_the_target_and_its_ancestors(fresh: Enrollment
     legacy = PurePosixPath("/lib/systemd/system")
     vendor = fresh.path("/usr/lib/systemd/system")
     fresh.path("/lib").symlink_to("usr/lib")
-    assert app_unit._lookup_dir(fresh.root, legacy) is None
+    assert unit_paths.lookup_dir(fresh.root, legacy) is None
     fresh.mkdir(vendor)
-    assert app_unit._lookup_dir(fresh.root, legacy) == vendor
+    assert unit_paths.lookup_dir(fresh.root, legacy) == vendor
     vendor.parent.chmod(0o777)
     with pytest.raises(AppUnitError, match="not a trusted"):
-        app_unit._lookup_dir(fresh.root, legacy)
+        unit_paths.lookup_dir(fresh.root, legacy)
 
 
 @pytest.mark.parametrize(
@@ -367,6 +367,9 @@ def test_merged_usr_lookup_checks_the_target_and_its_ancestors(fresh: Enrollment
         "missing-status",
         "missing-list",
         "unsafe-list",
+        "linked-list",
+        "special-status",
+        "writable-info",
         "truncated-list",
         "dirty-updates",
         "bad-path",
@@ -384,6 +387,12 @@ def test_absence_fails_closed_without_trusted_dpkg_evidence(
     elif unknown == "unsafe-list":
         file_list.rename(file_list.with_suffix(".backup"))
         file_list.symlink_to("systemd.backup")
+    elif unknown == "linked-list":
+        file_list.with_suffix(".backup").hardlink_to(file_list)
+    elif unknown == "special-status":
+        fresh.path("/var/lib/dpkg/status").chmod(0o2644)
+    elif unknown == "writable-info":
+        file_list.parent.chmod(0o775)
     elif unknown == "truncated-list":
         file_list.write_bytes(b"/.\n/truncated")
     elif unknown == "bad-path":
@@ -395,13 +404,92 @@ def test_absence_fails_closed_without_trusted_dpkg_evidence(
         fresh.absent()
 
 
-def test_absence_refuses_a_residual_dpkg_conffile(fresh: EnrollmentHost) -> None:
+@pytest.mark.parametrize(
+    "suffix",
+    [
+        "a" * 32,
+        "a" * 32 + " obsolete",
+        "a" * 32 + " remove-on-upgrade",
+        "a" * 32 + " obsolete remove-on-upgrade",
+        "newconffile remove-on-upgrade",
+    ],
+)
+def test_absence_checks_dpkg_conffile_ownership(fresh: EnrollmentHost, suffix: str) -> None:
+    with fresh.path("/var/lib/dpkg/status").open("a") as status:
+        status.write(
+            "\nPackage: procps\nStatus: install ok installed\nArchitecture: amd64\n"
+            f"Conffiles:\n /etc/sysctl.conf {suffix}\n"
+        )
+    fresh.write("/var/lib/dpkg/info/procps.list", "/.\n/usr/bin/ps\n")
+    fresh.absent()
     with fresh.path("/var/lib/dpkg/status").open("a") as status:
         status.write(
             "\nPackage: removed\nStatus: deinstall ok config-files\nArchitecture: all\n"
-            f"Conffiles:\n {UNIT_PATH} {'a' * 32} obsolete\n"
+            f"Conffiles:\n {UNIT_PATH} {suffix}\n"
         )
     with pytest.raises(AppUnitError, match="dpkg records ownership"):
+        fresh.absent()
+
+
+@pytest.mark.parametrize(
+    "suffix",
+    [
+        "a" * 31 + " remove-on-upgrade",
+        "a" * 32 + " unknown",
+        "a" * 32 + " obsolete obsolete",
+        "a" * 32 + " remove-on-upgrade remove-on-upgrade",
+        "a" * 32 + " remove-on-upgrade obsolete",
+        "newconffile",
+        "newconffile obsolete remove-on-upgrade",
+        "newconffile newconffile remove-on-upgrade",
+        " " + "a" * 32,
+        "obsolete " + "a" * 32,
+        "a" * 32 + " " + "b" * 32,
+    ],
+)
+def test_absence_refuses_malformed_dpkg_conffile(fresh: EnrollmentHost, suffix: str) -> None:
+    with fresh.path("/var/lib/dpkg/status").open("a") as status:
+        status.write(f"Conffiles:\n /etc/sysctl.conf {suffix}\n")
+    with pytest.raises(AppUnitError, match="malformed dpkg conffile"):
+        fresh.absent()
+
+
+@pytest.mark.parametrize(
+    "extra", [" ", "\t", " newconffile", " remove-on-upgrade", " unknown", " extra words"]
+)
+def test_absence_refuses_ambiguous_dpkg_target(fresh: EnrollmentHost, extra: str) -> None:
+    with fresh.path("/var/lib/dpkg/status").open("a") as status:
+        status.write(f"Conffiles:\n {UNIT_PATH}{extra} newconffile remove-on-upgrade\n")
+    with pytest.raises(AppUnitError, match="malformed dpkg conffile|dpkg records ownership"):
+        fresh.absent()
+
+
+@pytest.mark.parametrize(
+    "path", [f"{LOCAL}/service.d/my config.conf", f"{LOCAL}/my target.wants/{UNIT}"]
+)
+def test_absence_refuses_disguised_dpkg_target_with_spaces(
+    fresh: EnrollmentHost, path: str
+) -> None:
+    with fresh.path("/var/lib/dpkg/status").open("a") as status:
+        status.write(f"Conffiles:\n {path} extra words {'a' * 32}\n")
+    with pytest.raises(AppUnitError, match="dpkg records ownership"):
+        fresh.absent()
+
+
+@pytest.mark.parametrize(
+    "path", ["/etc/other package/config file", "/etc/my obsolete config", "/etc/pkg/ config"]
+)
+def test_absence_allows_spaces_in_dpkg_conffile(fresh: EnrollmentHost, path: str) -> None:
+    with fresh.path("/var/lib/dpkg/status").open("a") as status:
+        status.write(f"Conffiles:\n {path} {'a' * 32}\n")
+    fresh.absent()
+
+
+def test_absence_refuses_overlong_dpkg_conffile(fresh: EnrollmentHost) -> None:
+    path = "/etc/" + "a " * 2045 + "a"
+    with fresh.path("/var/lib/dpkg/status").open("a") as status:
+        status.write(f"Conffiles:\n {path} {'a' * 32}\n")
+    with pytest.raises(AppUnitError, match="malformed dpkg conffile"):
         fresh.absent()
 
 

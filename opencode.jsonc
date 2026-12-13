@@ -1,0 +1,12 @@
+{
+  "default_agent": "orchestrator",
+  "agents": {
+    "orchestrator": { "model": "openai/gpt-6.3-astra#medium" },
+    "explore":      { "model": "openai/gpt-6-luna" },
+    "librarian":    { "model": "openai/gpt-6-luna" },
+    "oracle":       { "model": "openai/gpt-6.3-astra#high" },
+    "fixer":        { "model": "openai/gpt-6.3-astra#medium" },
+    "designer":     { "model": "openai/gpt-6.3-astra#medium" },
+    "verifier":     { "model": "openai/gpt-6.3-astra#high" }
+  }
+}

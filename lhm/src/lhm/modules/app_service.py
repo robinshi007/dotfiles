@@ -9,11 +9,11 @@ import os
 import re
 import stat
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
-from lhm.core import app_health, app_identity, app_unit
+from lhm.core import app_health, app_identity, app_unit, fs_trust
 from lhm.core.confirm import confirm_once, is_root
 from lhm.core.mutations import mutations_allowed
 from lhm.core.report import Status, StepResult
@@ -123,40 +123,34 @@ def query(runner: Runner, unit: str) -> dict[str, object]:
     return {**result, "status": "observed", "detail": "local systemd properties only", **evidence}
 
 
-def _trusted_dir(fd: int) -> None:
-    info = os.fstat(fd)
+def _check_dir(depth: int, info: os.stat_result) -> None:
     if info.st_uid != _ROOT_UID or info.st_mode & 0o022:
         raise AppServiceError("untrusted systemd configuration directory")
 
 
+def _trusted_dir(fd: int) -> None:
+    _check_dir(0, os.fstat(fd))
+
+
 def _open_system_dir() -> int:
-    fd = os.open("/", _DIR_FLAGS)
+    root = os.open("/", _DIR_FLAGS)
     try:
-        for part in _UNIT_ROOT.parts[1:]:
-            _trusted_dir(fd)
-            child = os.open(part, _DIR_FLAGS, dir_fd=fd)
-            os.close(fd)
-            fd = child
-        _trusted_dir(fd)
-        return fd
-    except BaseException:
-        os.close(fd)
-        raise
+        with fs_trust.open_dir(root, _UNIT_ROOT.parts[1:], check=_check_dir) as (fd, _):
+            return os.dup(fd)
+    finally:
+        os.close(root)
 
 
 @contextmanager
 def _dropin_dir(parent: int, unit: str) -> Iterator[int | None]:
     name = f"{unit}.d"
-    try:
-        fd = os.open(name, _DIR_FLAGS, dir_fd=parent)
-    except FileNotFoundError:
-        yield None
-        return
-    try:
-        _trusted_dir(fd)
+    with ExitStack() as stack:
+        try:
+            fd, _ = stack.enter_context(fs_trust.open_dir(parent, (name,), check=_check_dir))
+        except FileNotFoundError:
+            yield None
+            return
         yield fd
-    finally:
-        os.close(fd)
 
 
 @dataclass(frozen=True)
@@ -186,24 +180,19 @@ def _receipt_generation(fd: int) -> bytes:
 
 
 def _read_file(parent: int, name: str, mode: int, *, marked: bool = False) -> _File | None:
-    try:
-        named = os.stat(name, dir_fd=parent, follow_symlinks=False)
-    except FileNotFoundError:
-        return None
-    if not stat.S_ISREG(named.st_mode):
-        raise AppServiceError(f"unsafe application service file: {name}")
-    fd = os.open(name, os.O_RDONLY | os.O_NONBLOCK | _FILE_FLAGS, dir_fd=parent)
-    with os.fdopen(fd, "rb") as handle:
-        info = os.fstat(fd)
-        if (
-            not os.path.samestat(named, info)
-            or named.st_ctime_ns != info.st_ctime_ns
-            or info.st_uid != _ROOT_UID
-            or stat.S_IMODE(info.st_mode) != mode
-            or info.st_nlink != 1
-        ):
+    def check(info: os.stat_result) -> None:
+        if info.st_uid != _ROOT_UID or stat.S_IMODE(info.st_mode) != mode or info.st_nlink != 1:
             raise AppServiceError(f"unsafe application service file: {name}")
-        content = handle.read(_MAX_FILE_BYTES + 1)
+
+    with ExitStack() as stack:
+        try:
+            fd, info = stack.enter_context(fs_trust.open_regular(parent, name, check=check))
+        except FileNotFoundError:
+            return None
+        except fs_trust.UnsafeEntryError as exc:
+            raise AppServiceError(f"unsafe application service file: {name}") from exc
+        with os.fdopen(fd, "rb", closefd=False) as handle:
+            content = handle.read(_MAX_FILE_BYTES + 1)
         generation = _receipt_generation(fd) if marked else None
         named = os.stat(name, dir_fd=parent, follow_symlinks=False)
         if (
@@ -239,29 +228,25 @@ def _directory_ids(parent: int, dropdir: int, unit: str) -> tuple[tuple[int, int
 @contextmanager
 def _lock_existing(parent: int, unit: str) -> Iterator[None]:
     name = f".{unit}.d.lhm.lock"
-    try:
-        previous = os.stat(name, dir_fd=parent, follow_symlinks=False)
-    except FileNotFoundError:
-        raise AppServiceError("existing application service verification lock is missing") from None
-    if not stat.S_ISREG(previous.st_mode):
-        raise AppServiceError("untrusted application service verification lock")
-    fd = os.open(name, os.O_RDONLY | os.O_NONBLOCK | _FILE_FLAGS, dir_fd=parent)
-    try:
-        info = os.fstat(fd)
-        if (
-            not os.path.samestat(previous, info)
-            or info.st_uid != _ROOT_UID
-            or stat.S_IMODE(info.st_mode) != 0o600
-            or info.st_nlink != 1
-        ):
+
+    def check(info: os.stat_result) -> None:
+        if info.st_uid != _ROOT_UID or stat.S_IMODE(info.st_mode) != 0o600 or info.st_nlink != 1:
             raise AppServiceError("untrusted application service verification lock")
+
+    with ExitStack() as stack:
+        try:
+            fd, info = stack.enter_context(fs_trust.open_regular(parent, name, check=check))
+        except FileNotFoundError:
+            raise AppServiceError(
+                "existing application service verification lock is missing"
+            ) from None
+        except fs_trust.UnsafeEntryError as exc:
+            raise AppServiceError("untrusted application service verification lock") from exc
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         named = os.stat(name, dir_fd=parent, follow_symlinks=False)
         if not os.path.samestat(named, info) or named.st_ctime_ns != info.st_ctime_ns:
             raise AppServiceError("application service verification lock changed")
         yield
-    finally:
-        os.close(fd)
 
 
 def _record(content: bytes) -> bytes:

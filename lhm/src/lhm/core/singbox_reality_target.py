@@ -6,7 +6,7 @@ import sys
 from dataclasses import replace
 from time import monotonic
 
-from lhm.core.app_identity import _ENV
+from lhm.core.app_identity import ENV
 from lhm.core.mutations import mutations_allowed
 from lhm.core.runner import Runner
 from lhm.core.singbox_reality import HANDSHAKE_PORT, REALITY_PORT, is_fqdn
@@ -118,7 +118,7 @@ def _json(runner: Runner, argv: tuple[str, ...], deadline: float, evidence: str)
 
 
 def _resolve(runner: Runner, names: tuple[str, ...], deadline: float) -> dict[str, set[_Address]]:
-    rows = _json(runner, (*_ENV, sys.executable, "-I", "-c", _DNS, *names), deadline, "DNS answers")
+    rows = _json(runner, (*ENV, sys.executable, "-I", "-c", _DNS, *names), deadline, "DNS answers")
     if len(rows) != len(names):
         raise TargetError("incomplete REALITY DNS evidence")
     answers: dict[str, set[_Address]] = {}
@@ -131,7 +131,7 @@ def _resolve(runner: Runner, names: tuple[str, ...], deadline: float) -> dict[st
 
 def _interfaces(runner: Runner, deadline: float) -> set[_Address]:
     rows = _json(
-        runner, (*_ENV, "/usr/sbin/ip", "-j", "address", "show"), deadline, "interface addresses"
+        runner, (*ENV, "/usr/sbin/ip", "-j", "address", "show"), deadline, "interface addresses"
     )
     addresses: set[_Address] = set()
     for row in rows:
@@ -197,7 +197,7 @@ def preflight(
             raise TargetError("REALITY target requires a public IPv4 address")
         timeout = min(5.0, _remaining(deadline))
         result = private.run(
-            (*_ENV, sys.executable, "-I", "-c", _TLS, address, sni, str(timeout)),
+            (*ENV, sys.executable, "-I", "-c", _TLS, address, sni, str(timeout)),
             timeout=timeout,
             check=False,
         )

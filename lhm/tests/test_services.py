@@ -87,7 +87,7 @@ class StatefulExec:
         self.calls: list[list[str]] = []
         self.disabled_unit = disabled_unit
 
-    def __call__(self, cmd: list[str], timeout: float) -> subprocess.CompletedProcess[str]:
+    def __call__(self, cmd: list[str], timeout: float | None) -> subprocess.CompletedProcess[str]:
         self.calls.append(list(cmd))
         if cmd[:2] == ["systemctl", "disable"]:
             self.disabled_unit = cmd[-1]
@@ -157,7 +157,7 @@ def test_cleanup_bad_selection_fails_closed(enabled: Any) -> None:
 class StubbornExec(StatefulExec):
     """disable --now reports success but the unit stays enabled."""
 
-    def __call__(self, cmd: list[str], timeout: float) -> subprocess.CompletedProcess[str]:
+    def __call__(self, cmd: list[str], timeout: float | None) -> subprocess.CompletedProcess[str]:
         result = super().__call__(cmd, timeout)
         if cmd[:2] == ["systemctl", "disable"]:
             self.disabled_unit = ""

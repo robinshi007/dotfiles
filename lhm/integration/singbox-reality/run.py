@@ -158,10 +158,13 @@ def tls_target(work: Path) -> Iterator[subprocess.Popen[bytes]]:
 def caddy_site(
     binary: Path, work: Path, paths: tuple[str, str]
 ) -> Iterator[tuple[subprocess.Popen[bytes], ssl.SSLContext, Path]]:
-    from lhm.modules.caddy import ADMIN_SOCKET, _ManagedConfig
+    from lhm.core import caddy_files
+    from lhm.core.caddy_config import ManagedConfig
 
-    rendered = _ManagedConfig(None, CADDY_DOMAINS, paths).render()
-    global_options = f"\tadmin unix/{ADMIN_SOCKET}\n\tauto_https disable_redirects\n"
+    rendered = caddy_files.render_config(ManagedConfig(None, CADDY_DOMAINS, paths))
+    global_options = (
+        f"\tadmin unix/{caddy_files.ADMIN_SOCKET}|0600\n\tauto_https disable_redirects\n"
+    )
     require(rendered.count(global_options) == 1, "caddy-render")
     # Keep rendered WS sites verbatim. Scope Caddy away from the TLS target's address.
     managed = rendered.replace(

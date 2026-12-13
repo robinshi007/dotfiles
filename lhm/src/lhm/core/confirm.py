@@ -50,8 +50,7 @@ def confirm_once(
 
     if bypass:
         print(
-            f"lhm: confirmation skipped ({BYPASS_ENV}=1); "
-            "use only for tests or scripted root runs",
+            f"lhm: confirmation skipped ({BYPASS_ENV}=1); use only for tests or scripted root runs",
             file=sys.stderr,
         )
         return True

@@ -1,4 +1,5 @@
 import os
+import subprocess
 from collections.abc import Callable
 from pathlib import Path
 from types import SimpleNamespace
@@ -215,7 +216,7 @@ def ssh_firewall(
     monkeypatch.setitem(ssh_session._SSHD, "sshd", sshd)
     (proc / "20/exe").symlink_to(sshd)
     # Model both sudo's original tty and its separate PTY monitor, without running sudo.
-    monkeypatch.setattr(firewall_ssh, "_SUDO", sshd)
+    monkeypatch.setattr(ssh_session, "_SUDO", sshd)
     for sudo in ("60", "70"):
         (proc / sudo / "exe").symlink_to(sshd)
     (proc / "1/ns").mkdir(parents=True)
@@ -249,12 +250,58 @@ def ssh_firewall(
 def test_firewall_session_captures_live_transport_without_ssh_env(ssh_firewall: FakeExec) -> None:
     runner = Runner(exec_fn=ssh_firewall)
     evidence = firewall_ssh.capture(runner)
+    assert ssh_firewall.calls == [
+        ["/usr/bin/getent", "passwd", "admin"],
+        ["systemctl", "is-active", "ssh.socket"],
+        ["systemctl", "is-active", "sshd.socket"],
+        ["/usr/bin/ss", "-Hntlp"],
+        ["/usr/bin/ss", "-Hntae"],
+        ["ip", "-j", "address", "show"],
+    ]
     assert evidence.account == _ACCOUNT and evidence.ports == [22]
     assert evidence.transport[0] == 100
     firewall_ssh.recheck(runner, evidence)
     ssh_firewall.responses.insert(0, ("/usr/bin/ss -Hntae", 0, _TCP.replace("sk:81", "sk:82"), ""))
     with pytest.raises(ssh_session.SshSessionError, match="listener evidence changed"):
         firewall_ssh.recheck(runner, evidence)
+
+
+@pytest.mark.parametrize(
+    ("drift", "message"),
+    [
+        ("none", ""),
+        ("boot", "boot ID changed"),
+        ("ancestor", "SSH ancestry changed"),
+        ("socket", "SSH transport changed during verification"),
+        ("sudo", "run lhm directly with sudo"),
+    ],
+)
+def test_capture_rechecks_pinned_transport_and_closes_fds(
+    proc: Path, ssh_firewall: FakeExec, drift: str, message: str
+) -> None:
+    if drift == "sudo":
+        (proc / "70/exe").unlink()
+        (proc / "70/exe").touch()
+
+    def execute(cmd: list[str], timeout: float | None) -> subprocess.CompletedProcess[str]:
+        result = ssh_firewall(cmd, timeout)
+        if cmd == ["ip", "-j", "address", "show"]:
+            if drift == "boot":
+                (proc / "sys/kernel/random/boot_id").write_text(_BOOT.replace("d", "a"))
+            elif drift == "ancestor":
+                _write_stat(proc, 60, 1, 121, sid=50, tty=101)
+            elif drift == "socket":
+                (proc / "40/fd/3").unlink()
+        return result
+
+    runner = Runner(exec_fn=execute)
+    before = set(os.listdir("/proc/self/fd"))
+    if message:
+        with pytest.raises(ssh_session.SshSessionError, match=message):
+            firewall_ssh.capture(runner)
+    else:
+        assert firewall_ssh.capture(runner).boot == _BOOT
+    assert set(os.listdir("/proc/self/fd")) == before
 
 
 @pytest.mark.parametrize("port", [4444, 22345])
@@ -289,6 +336,7 @@ def test_unrelated_root_ssh_session_forward_is_not_an_allowed_ssh_port(
     [
         ("ssh-env", "SSH_CONNECTION disagrees"),
         ("uid", "does not match its passwd record"),
+        ("gid", "does not match its passwd record"),
         ("worker-exe", "identity could not be verified"),
         ("sudo-exe", "run lhm directly with sudo"),
         ("no-pty", "did not allocate a controlling terminal"),
@@ -298,6 +346,7 @@ def test_unrelated_root_ssh_session_forward_is_not_an_allowed_ssh_port(
         ("duplicate-listener", "does not match a unique live SSH listener"),
         ("forwarding", "TCP forwarding is ambiguous"),
         ("local-peer", "forwarding is ambiguous"),
+        ("unknown-interfaces", "forwarding is ambiguous"),
     ],
 )
 def test_firewall_session_rejects_unverifiable_evidence(
@@ -306,8 +355,8 @@ def test_firewall_session_rejects_unverifiable_evidence(
     tcp = _TCP
     if case == "ssh-env":
         monkeypatch.setenv("SSH_CONNECTION", "198.51.100.10 40123 192.0.2.10 22345")
-    elif case == "uid":
-        monkeypatch.setenv("SUDO_UID", "1001")
+    elif case in {"uid", "gid"}:
+        monkeypatch.setenv(f"SUDO_{case.upper()}", "1001")
     elif case.endswith("-exe"):
         fake = proc / "impostor"
         fake.touch()
@@ -330,6 +379,8 @@ def test_firewall_session_rejects_unverifiable_evidence(
         tcp += "ESTAB 0 0 192.0.2.10:44567 203.0.113.10:22 ino:300 sk:82\n"
     elif case == "local-peer":
         tcp = _TCP.replace("198.51.100.10", "192.0.2.10")
+    elif case == "unknown-interfaces":
+        ssh_firewall.responses.insert(0, ("ip -j address show", 1, "", "failed"))
     ssh_firewall.responses.insert(0, ("/usr/bin/ss -Hntae", 0, tcp, ""))
     with pytest.raises(ssh_session.SshSessionError, match=message):
         firewall_ssh.capture(Runner(exec_fn=ssh_firewall))

@@ -79,7 +79,7 @@ def fsync_dir(directory: Path) -> None:
 _fsync_dir = fsync_dir
 
 
-def _access_acl(fd: int) -> bytes | None:
+def access_acl(fd: int) -> bytes | None:
     try:
         return os.getxattr(fd, _ACCESS_ACL)
     except OSError as exc:
@@ -88,7 +88,7 @@ def _access_acl(fd: int) -> bytes | None:
         return None
 
 
-def _apply_access_acl(fd: int, acl: bytes | None) -> None:
+def apply_access_acl(fd: int, acl: bytes | None) -> None:
     if acl is not None:
         os.setxattr(fd, _ACCESS_ACL, acl)
         return
@@ -115,7 +115,7 @@ def _stage_copy(
         cleanup.callback(os.close, src_fd)
         if check_source is not None:
             check_source(src_stat)
-        acl = _access_acl(src_fd)
+        acl = access_acl(src_fd)
         # Setting an ACL can unmask group permissions before fchmod applies the cap.
         # Start private, then restore owner access if a default ACL masked it.
         staging = cleanup.enter_context(tempfile.TemporaryDirectory(dir=src.parent, prefix=".lhm-"))
@@ -137,7 +137,7 @@ def _stage_copy(
                     staged = os.fstat(tmp_fd)
                     if (staged.st_uid, staged.st_gid) != owner:
                         raise  # ACL owner and owning-group entries would change meaning.
-            _apply_access_acl(tmp_fd, acl)
+            apply_access_acl(tmp_fd, acl)
             source_mode = stat.S_IMODE(src_stat.st_mode)
             os.fchmod(tmp_fd, source_mode if mode is None else source_mode & mode)
             os.utime(tmp_fd, ns=(src_stat.st_atime_ns, src_stat.st_mtime_ns))

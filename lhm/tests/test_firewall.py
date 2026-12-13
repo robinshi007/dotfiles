@@ -7,8 +7,8 @@ from typing import Any
 
 import pytest
 
-from lhm import cli
-from lhm.core import checks, network
+from lhm import cli, cli_query
+from lhm.core import caddy_files, checks, network
 from lhm.core.report import Status
 from lhm.core.runner import Runner
 from lhm.modules import caddy, firewall, firewall_install, firewall_ufw, ssh, ssh_watchdog
@@ -30,12 +30,14 @@ _UFW_0362_USER_RULES = Path(__file__).parent / "fixtures" / "ufw-0.36.2-user.rul
 
 
 @pytest.fixture(autouse=True)
-def _fake_local_firewall(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+def _fake_local_firewall(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, trusted_ufw_config: Path
+) -> None:
     monkeypatch.setattr(firewall_install, "package_state", lambda runner: ("installed", "0.36.2-9"))
     monkeypatch.delenv("IPT_SYSCTL", raising=False)
     monkeypatch.setattr(network, "read_ipv6_capability", lambda: "disabled")
     monkeypatch.setattr(firewall_ufw, "ipv6_filter_unavailable", lambda runner: True)
-    monkeypatch.setattr(firewall, "UFW_LOCK_TARGET", tmp_path / "ufw.conf")
+    monkeypatch.setattr(firewall, "UFW_LOCK_TARGET", tmp_path / "lhm-firewall")
     monkeypatch.setattr(ssh, "SSHD_DROPIN", tmp_path / "ssh-hardening.conf")
     monkeypatch.setattr(ssh_watchdog, "current", lambda: None)
     monkeypatch.setattr(caddy, "firewall_ingress_identity", lambda runner: None, raising=False)
@@ -226,6 +228,60 @@ def test_apply_order_and_skip_existing_ssh_rule(monkeypatch: pytest.MonkeyPatch)
     assert results[-1].status is Status.OK
 
 
+@pytest.fixture(autouse=True)
+def _fake_nft_chains(monkeypatch: pytest.MonkeyPatch) -> None:
+    original = UfwSequenceExec.__call__
+
+    def execute(
+        self: UfwSequenceExec, cmd: list[str], timeout: float | None
+    ) -> subprocess.CompletedProcess[str]:
+        if cmd == ["/usr/sbin/nft", "-j", "list", "chains"]:
+            return subprocess.CompletedProcess(cmd, 0, '{"nftables":[]}', "")
+        return original(self, cmd, timeout)
+
+    monkeypatch.setattr(UfwSequenceExec, "__call__", execute)
+
+
+@pytest.mark.parametrize("extra", ['{"nftables":[{"chain":{"name":"LHM-orphan"}}]}', ""])
+def test_orphan_or_unverified_filter_blocks_ufw(
+    monkeypatch: pytest.MonkeyPatch, extra: str
+) -> None:
+    host = UfwSequenceExec(UFW_ENABLED_WITH_80)
+    confirmed = False
+
+    def confirm(plan: list[str]) -> bool:
+        nonlocal confirmed
+        confirmed = True
+        return True
+
+    def execute(cmd: list[str], timeout: float | None) -> subprocess.CompletedProcess[str]:
+        result = host(cmd, timeout)
+        if confirmed and cmd == ["/usr/sbin/nft", "-j", "list", "chains"]:
+            with pytest.raises(BlockingIOError), firewall.locked_target(firewall.UFW_LOCK_TARGET):
+                pytest.fail("live chain check outside firewall lock")
+            result.stdout = extra
+        return result
+
+    monkeypatch.setattr(firewall, "confirm_once", confirm)
+    results = firewall.apply_firewall(Runner(exec_fn=execute), allow=["80/tcp"])
+    assert results[-1].status is Status.FAIL
+    assert not any(call[:2] == ["ufw", "allow"] for call in host.calls)
+
+
+def test_invalid_docker_journal_blocks_ufw(monkeypatch: pytest.MonkeyPatch) -> None:
+    from lhm.modules import docker_persistent
+
+    directory = Path(docker_persistent._ROOT) / "var/lib/lhm/docker-policy"
+    for parent in (directory.parents[2], directory.parents[1], directory.parent, directory):
+        parent.mkdir(mode=0o700)
+    (directory / "state.json").write_text("invalid")
+    monkeypatch.setattr(firewall, "confirm_once", lambda plan: True)
+    exec_fn = UfwSequenceExec(UFW_ENABLED_WITH_80)
+    results = firewall.apply_firewall(Runner(exec_fn=exec_fn), allow=["80/tcp"])
+    assert results[-1].status is Status.FAIL
+    assert not any(call[:2] == ["ufw", "allow"] for call in exec_fn.calls)
+
+
 def test_already_configured_is_a_noop() -> None:
     exec_fn = UfwSequenceExec(initial=UFW_ENABLED_CLEAN)
     results = firewall.apply_firewall(Runner(exec_fn=exec_fn))
@@ -257,7 +313,8 @@ class TimeoutAwareExec:
     def __init__(self) -> None:
         self.timeouts: list[float] = []
 
-    def __call__(self, cmd: list[str], timeout: float) -> subprocess.CompletedProcess[str]:
+    def __call__(self, cmd: list[str], timeout: float | None) -> subprocess.CompletedProcess[str]:
+        assert timeout is not None
         self.timeouts.append(timeout)
         if cmd[:2] == ["systemctl", "is-active"]:
             return subprocess.CompletedProcess(cmd, 4, "inactive\n", "")
@@ -1179,7 +1236,7 @@ def test_caddy_ingress_query_and_apply_only_for_verified_routing(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, identity: str | bool | None
 ) -> None:
     monkeypatch.setattr(caddy, "firewall_ingress_identity", lambda runner: identity)
-    monkeypatch.setattr(caddy, "CADDYFILE", tmp_path / "caddy/Caddyfile")
+    monkeypatch.setattr(caddy_files, "CADDYFILE", tmp_path / "caddy/Caddyfile")
     expected = ["80/tcp", "443/tcp"] if identity else []
     query, apply = (
         UfwSequenceExec(),
@@ -1194,7 +1251,7 @@ def test_caddy_ingress_query_and_apply_only_for_verified_routing(
         return True
 
     monkeypatch.setattr(firewall, "confirm_once", confirm)
-    assert cli._query_firewall(Runner(exec_fn=query))[2]["caddy_ingress"] == expected
+    assert cli_query._query_firewall(Runner(exec_fn=query))[2]["caddy_ingress"] == expected
     results = firewall.apply_firewall(Runner(exec_fn=apply))
 
     assert results[-1].status is Status.OK
@@ -1218,7 +1275,7 @@ def test_caddy_change_at_confirmation_aborts_before_ufw_mutation(
 ) -> None:
     identity = "before"
     monkeypatch.setattr(firewall, "_caddy_ingress_identity", lambda runner: identity)
-    monkeypatch.setattr(caddy, "CADDYFILE", tmp_path / "caddy/Caddyfile")
+    monkeypatch.setattr(caddy_files, "CADDYFILE", tmp_path / "caddy/Caddyfile")
 
     def confirm(plan: list[str]) -> bool:
         nonlocal identity
@@ -1240,14 +1297,17 @@ def test_caddy_ingress_only_fills_missing_families_under_deployment_lock(
     monkeypatch.setattr(network, "read_ipv6_capability", lambda: "enabled")
     monkeypatch.setattr(firewall, "_caddy_ingress_identity", lambda runner: "verified")
     monkeypatch.setattr(firewall, "confirm_once", lambda plan: True)
-    monkeypatch.setattr(caddy, "CADDYFILE", tmp_path / "caddy/Caddyfile")
+    monkeypatch.setattr(caddy_files, "CADDYFILE", tmp_path / "caddy/Caddyfile")
     initial = UFW_DUAL_STACK + "80/tcp  ALLOW IN  Anywhere\n443/tcp (v6)  ALLOW IN  Anywhere (v6)\n"
     final = initial + "80/tcp (v6)  ALLOW IN  Anywhere (v6)\n443/tcp  ALLOW IN  Anywhere\n"
     model = UfwSequenceExec(final, initial=initial, ipv6="yes")
 
-    def execute(cmd: list[str], timeout: float) -> subprocess.CompletedProcess[str]:
+    def execute(cmd: list[str], timeout: float | None) -> subprocess.CompletedProcess[str]:
         if cmd[:2] == ["ufw", "allow"]:
-            with pytest.raises(BlockingIOError), firewall.locked_target(caddy.CADDYFILE.parent):
+            with (
+                pytest.raises(BlockingIOError),
+                firewall.locked_target(caddy_files.CADDYFILE.parent),
+            ):
                 pytest.fail("the deployment lock was not held while adding firewall rules")
         return model(cmd, timeout)
 
@@ -1354,7 +1414,7 @@ def test_ipv4_only_first_enable_when_ipv6_filter_cannot_run(
     monkeypatch.setattr(firewall_ufw.socket, "socket", unavailable_socket)
     model = UfwSequenceExec()
 
-    def execute(cmd: list[str], timeout: float) -> subprocess.CompletedProcess[str]:
+    def execute(cmd: list[str], timeout: float | None) -> subprocess.CompletedProcess[str]:
         if cmd[0] == "ip6tables":
             assert cmd == ["ip6tables", "-w", "2", "-L", "INPUT", "-n"]
             return subprocess.CompletedProcess(cmd, rc, "", stderr)
@@ -1399,19 +1459,50 @@ def test_repoll_of_ssh_listener_ports_is_locked_and_rejects_drift(
     assert not any(cmd[0] == "ufw" and cmd[1] != "status" for cmd in exec_fn.calls)
 
 
+@pytest.mark.parametrize(
+    "unsafe", ["owner", "writable", "symlink-dir", "symlink-config", "missing"]
+)
+def test_installed_ufw_rejects_untrusted_config_before_write(
+    monkeypatch: pytest.MonkeyPatch, trusted_ufw_config: Path, unsafe: str
+) -> None:
+    def confirm(plan: list[str]) -> bool:
+        config = trusted_ufw_config
+        if unsafe == "owner":
+            monkeypatch.setattr(firewall.unit_paths, "ROOT_UID", config.parent.stat().st_uid + 1)
+        elif unsafe == "writable":
+            config.parent.chmod(0o775)
+        elif unsafe == "missing":
+            config.unlink()
+            config.parent.rmdir()
+        else:
+            entry = config.parent if unsafe == "symlink-dir" else config
+            entry.symlink_to(entry.rename(entry.with_suffix(".real")))
+        return True
+
+    monkeypatch.setattr(firewall, "confirm_once", confirm)
+    model = UfwSequenceExec()
+    results = firewall.apply_firewall(Runner(exec_fn=model))
+    assert results[-1].status is Status.FAIL
+    assert not any(cmd[0] == "ufw" and cmd[1] != "status" for cmd in model.calls)
+    assert not (trusted_ufw_config.parent / ".ufw.conf.lhm.lock").exists()
+    if unsafe == "missing":
+        assert not trusted_ufw_config.parent.exists()
+
+
 def test_firewall_writer_lock_is_held_through_verification(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, trusted_ufw_config: Path
 ) -> None:
     monkeypatch.setattr(firewall, "confirm_once", lambda plan: True)
     model = UfwSequenceExec()
 
-    def execute(cmd: list[str], timeout: float) -> subprocess.CompletedProcess[str]:
+    def execute(cmd: list[str], timeout: float | None) -> subprocess.CompletedProcess[str]:
         if cmd[:2] == ["ufw", "allow"] or (model.active and cmd[0] == "iptables"):
             with pytest.raises(BlockingIOError), firewall.locked_target(firewall.UFW_LOCK_TARGET):
                 pytest.fail("firewall writer lock released before verification")
         return model(cmd, timeout)
 
     assert firewall.apply_firewall(Runner(exec_fn=execute))[-1].status is Status.OK
+    assert not (trusted_ufw_config.parent / ".ufw.conf.lhm.lock").exists()
 
 
 def test_pending_ssh_transaction_stops_before_ufw_probe(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1467,7 +1558,7 @@ def test_ssh_lock_held_while_ufw_writes_and_verifies(monkeypatch: pytest.MonkeyP
     monkeypatch.setattr(firewall, "confirm_once", lambda plan: True)
     model = UfwSequenceExec()
 
-    def execute(cmd: list[str], timeout: float) -> subprocess.CompletedProcess[str]:
+    def execute(cmd: list[str], timeout: float | None) -> subprocess.CompletedProcess[str]:
         if cmd[:2] == ["ufw", "allow"] or (model.active and cmd[0] == "iptables"):
             with pytest.raises(BlockingIOError), firewall.locked_target(ssh.SSHD_DROPIN):
                 pytest.fail("SSH transaction could start during UFW write or verification")
@@ -1623,7 +1714,7 @@ def test_first_enable_requires_exact_trusted_debian_13_sysctl(
         if any(os.path.samestat(info, entry) for entry in virtual_stats):
             fields = list(info)
             fields[4] = 0  # st_uid
-            return os.stat_result(fields)
+            return os.stat_result(fields, {"st_ctime_ns": info.st_ctime_ns})
         return info
 
     path = "/etc/ufw/./sysctl.conf" if variant == "dot-path" else f"/etc/ufw/{file.name}"

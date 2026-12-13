@@ -33,17 +33,18 @@ import re
 import socket
 import stat
 import sys
+from contextlib import ExitStack
 from dataclasses import dataclass, field
 from pathlib import Path
 from time import monotonic, sleep
 
+from lhm.core import fs_trust
 from lhm.core.mutations import mutations_allowed
 from lhm.core.runner import Runner
 
 _ROOT_UID = 0
 _CONFIG_DIRS = ("etc", "lhm", "app-service")
 _DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW
-_FILE_FLAGS = os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK
 _MAX_CONFIG = 4096
 _MAX_HEADER = 8192
 _MAX_BODY = 512
@@ -136,23 +137,25 @@ def _trusted_file(info: os.stat_result) -> bool:
 
 
 def _read_config(name: str) -> tuple[bytes, str]:
-    parent = _open_root()
-    try:
-        for component in (*_CONFIG_DIRS, None):
-            info = os.fstat(parent)
-            if info.st_uid != _ROOT_UID or info.st_mode & 0o022:
-                raise HealthError("untrusted application probe directory")
-            if component is not None:
-                child = os.open(component, _DIR_FLAGS, dir_fd=parent)
-                os.close(parent)
-                parent = child
-        named = os.stat(name, dir_fd=parent, follow_symlinks=False)
-        if not _trusted_file(named) or named.st_size > _MAX_CONFIG:
+    def check_dir(depth: int, info: os.stat_result) -> None:
+        if info.st_uid != _ROOT_UID or info.st_mode & 0o022:
+            raise HealthError("untrusted application probe directory")
+
+    def check_file(info: os.stat_result) -> None:
+        if not _trusted_file(info) or info.st_size > _MAX_CONFIG:
             raise HealthError("untrusted or oversized application probe file")
-        with os.fdopen(os.open(name, _FILE_FLAGS, dir_fd=parent), "rb") as stream:
-            before = os.fstat(stream.fileno())
-            if not _trusted_file(before) or before.st_size > _MAX_CONFIG:
-                raise HealthError("untrusted or oversized application probe file")
+
+    with ExitStack() as stack:
+        root = _open_root()
+        stack.callback(os.close, root)
+        parent, _ = stack.enter_context(fs_trust.open_dir(root, _CONFIG_DIRS, check=check_dir))
+        named = os.stat(name, dir_fd=parent, follow_symlinks=False)
+        check_file(named)
+        try:
+            fd, before = stack.enter_context(fs_trust.open_regular(parent, name, check=check_file))
+        except fs_trust.UnsafeEntryError as exc:
+            raise HealthError("untrusted application probe file changed while opening") from exc
+        with os.fdopen(fd, "rb", closefd=False) as stream:
             if not os.path.samestat(named, before) or named.st_ctime_ns != before.st_ctime_ns:
                 raise HealthError("application probe file changed while opening")
             data = stream.read(_MAX_CONFIG + 1)
@@ -167,8 +170,6 @@ def _read_config(name: str) -> tuple[bytes, str]:
             digest.update(repr((before.st_dev, before.st_ino, before.st_ctime_ns)).encode())
             digest.update(data)
             return data, digest.hexdigest()
-    finally:
-        os.close(parent)
 
 
 def _unique_json(pairs: list[tuple[str, object]]) -> dict[str, object]:

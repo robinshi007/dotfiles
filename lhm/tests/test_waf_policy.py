@@ -1,13 +1,12 @@
 import json
 import os
 from dataclasses import replace
-from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
 
 from lhm.core import maintenance, waf_policy
-from lhm.core.waf_policy import PolicyError, WafEvidence, WafPolicy, evidence_status, read_policy
+from lhm.core.waf_policy import PolicyError, WafPolicy, read_policy
 
 _FIELDS: dict[str, object] = {
     "version": 1,
@@ -21,7 +20,6 @@ _FIELDS: dict[str, object] = {
     "expected_modules": ["http.handlers.rate_limit", "http.handlers.crowdsec", "http"],
 }
 _JSON = json.dumps(_FIELDS).encode()
-_NOW = datetime(2026, 11, 25, tzinfo=UTC)
 
 
 @pytest.fixture
@@ -48,17 +46,6 @@ def policy(policy_path: Path) -> WafPolicy:
     return result
 
 
-@pytest.fixture
-def evidence(policy: WafPolicy) -> WafEvidence:
-    return WafEvidence(
-        observed_at=_NOW,
-        artifact_sha256=policy.artifact_sha256,
-        policy_fingerprint=policy.fingerprint,
-        modules=tuple(reversed(policy.expected_modules)),
-        verified=True,
-    )
-
-
 def test_reads_v1_with_fixed_listener_addresses_and_direct_socket_default(
     policy: WafPolicy,
 ) -> None:
@@ -68,25 +55,6 @@ def test_reads_v1_with_fixed_listener_addresses_and_direct_socket_default(
     assert policy.expected_modules == ("http", "http.handlers.crowdsec", "http.handlers.rate_limit")
     assert waf_policy.APPSEC_ADDRESS == "127.0.0.1:7422"
     assert waf_policy.LAPI_ADDRESS == "127.0.0.1:8081"
-
-
-@pytest.mark.parametrize(
-    ("site", "path", "method", "matched"),
-    [
-        ("example.com", "/api/Login", "POST", True),
-        ("other.example.com", "/api/Login", "POST", False),
-        ("example.com", "/api/Login", "GET", False),
-        ("example.com", "/api/Login", "post", False),
-        ("example.com", "/api/login", "POST", False),
-        ("example.com", "/api/Login/", "POST", False),
-        ("example.com", "/api/%4Cogin", "POST", False),
-        ("example.com", "/api/Login/more", "POST", False),
-    ],
-)
-def test_route_is_exact(
-    policy: WafPolicy, site: str, path: str, method: str, matched: bool
-) -> None:
-    assert policy.matches(site=site, path=path, method=method) is matched
 
 
 @pytest.mark.parametrize(
@@ -207,6 +175,21 @@ def test_rejects_unsafe_policy_file(policy_path: Path, kind: str) -> None:
         read_policy()
 
 
+def test_disappearance_after_lookup_is_not_absence(
+    policy_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _write_policy(policy_path)
+    trusted = maintenance._trusted_file
+
+    def disappear(info: os.stat_result) -> bool:
+        policy_path.unlink()
+        return trusted(info)
+
+    monkeypatch.setattr(maintenance, "_trusted_file", disappear)
+    with pytest.raises(PolicyError):
+        read_policy()
+
+
 def test_rejects_symlink_ancestor(policy_path: Path) -> None:
     etc = policy_path.parent.parent
     etc.rename(etc.with_name("real-etc"))
@@ -227,43 +210,3 @@ def test_explicit_direct_and_module_order_do_not_change_policy(
     )
     equivalent = read_policy()
     assert equivalent is not None and equivalent.fingerprint == policy.fingerprint
-
-
-def test_fresh_matching_evidence_is_not_a_claim_of_protection(
-    policy: WafPolicy, evidence: WafEvidence
-) -> None:
-    before_expiry = _NOW + waf_policy.EVIDENCE_MAX_AGE - timedelta(microseconds=1)
-    assert evidence_status(policy, evidence, now=before_expiry) == "evidence-match"
-
-
-def test_missing_and_stale_evidence_fail_closed(policy: WafPolicy, evidence: WafEvidence) -> None:
-    assert evidence_status(policy, None, now=_NOW) == "missing"
-    assert evidence_status(None, evidence, now=_NOW) == "missing"
-    assert evidence_status(policy, evidence, now=_NOW + waf_policy.EVIDENCE_MAX_AGE) == "stale"
-
-
-def test_evidence_requires_provenance_and_verifiable_time(
-    policy: WafPolicy, evidence: WafEvidence
-) -> None:
-    for invalid in (
-        replace(evidence, verified=False),
-        replace(evidence, observed_at=_NOW + timedelta(microseconds=1)),
-        replace(evidence, observed_at=_NOW.replace(tzinfo=None)),
-        replace(evidence, artifact_sha256="fake-secret"),
-        replace(evidence, modules=("http", "http")),
-    ):
-        assert evidence_status(policy, invalid, now=_NOW) == "unverifiable"
-    assert evidence_status(policy, evidence, now=_NOW.replace(tzinfo=None)) == "unverifiable"
-
-
-def test_mismatched_policy_artifact_or_modules_fail_closed(
-    policy: WafPolicy, evidence: WafEvidence
-) -> None:
-    different_policy = replace(policy, limit=policy.limit + 1)
-    assert evidence_status(different_policy, evidence, now=_NOW) == "mismatched"
-    for invalid in (
-        replace(evidence, artifact_sha256="b" * 64),
-        replace(evidence, modules=()),
-        replace(evidence, modules=(*evidence.modules, "http.handlers.other")),
-    ):
-        assert evidence_status(policy, invalid, now=_NOW) == "mismatched"

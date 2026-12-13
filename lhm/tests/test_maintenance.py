@@ -49,8 +49,6 @@ def test_utc_window_bounds_and_next_window(
     assert policy.window == WINDOW
     assert policy.in_window(clock=lambda: now) is inside
     assert policy.next_window(clock=lambda: now) == (next_start, next_start + timedelta(hours=1))
-    assert policy.allows_restart(SERVICE, clock=lambda: now) is inside
-    assert not policy.allows_restart("other.service", clock=lambda: now)
 
 
 def test_clock_converts_to_utc_and_rejects_naive_datetime() -> None:
@@ -120,6 +118,13 @@ def test_duplicate_services_are_rejected() -> None:
         parse_policy(WINDOW, "UTC", (SERVICE, SERVICE))
 
 
+def test_creation_does_not_recreate_etc(policy_path: Path) -> None:
+    policy_path.parent.parent.rmdir()
+    with pytest.raises(PolicyError):
+        write_policy(parse_policy(WINDOW, "UTC"))
+    assert not policy_path.parent.parent.exists()
+
+
 def test_missing_and_empty_allowlist_are_report_only(policy_path: Path) -> None:
     assert read_policy() is None
     policy_path.parent.mkdir(mode=0o755)
@@ -127,7 +132,7 @@ def test_missing_and_empty_allowlist_are_report_only(policy_path: Path) -> None:
     policy = read_policy()
     assert policy == parse_policy(WINDOW, "UTC")
     assert policy is not None and policy.in_window(clock=lambda: START)
-    assert not policy.allows_restart(SERVICE, clock=lambda: START)
+    assert policy.restart_services == ()
 
 
 def test_atomic_creation_and_idempotent_no_clobber(policy_path: Path) -> None:

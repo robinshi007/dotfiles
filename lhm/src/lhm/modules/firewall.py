@@ -1,5 +1,6 @@
 """Firewall module: ufw, always allowing the SSH port before default deny."""
 
+import json
 import re
 import sys
 from collections.abc import Sequence
@@ -7,7 +8,7 @@ from contextlib import ExitStack, nullcontext
 from ipaddress import ip_interface
 from pathlib import Path
 
-from lhm.core import checks, network
+from lhm.core import caddy_files, checks, network, recovery_console, unit_paths
 from lhm.core.confirm import bypass_requested, confirm_once
 from lhm.core.distro import DistroError
 from lhm.core.files import locked_target
@@ -21,7 +22,8 @@ from lhm.modules.ssh_session import SshSessionError
 SSH_PORT = 22345
 SSH_RULE = f"{SSH_PORT}/tcp"
 CADDY_INGRESS = ("80/tcp", "443/tcp")
-UFW_LOCK_TARGET = Path(firewall_ufw.UFW_CONFIG)
+UFW_LOCK_TARGET = Path("/run/lhm-firewall")
+_UFW_ROOT = Path("/")
 _RECOVERY = "Inspect dpkg, UFW and SSH from the local console; automatic rollback is not guaranteed"
 
 
@@ -236,7 +238,7 @@ def apply_firewall(
     if standalone:
         try:
             terminal = firewall_ssh.foreground_terminal()
-            if not ssh._local_recovery_console() and (
+            if not recovery_console.is_local_recovery_console() and (
                 state == "installed" or not bypass_requested()
             ):
                 evidence = firewall_ssh.capture(runner)
@@ -262,6 +264,67 @@ def apply_firewall(
     return [installed, *results] if installed is not None else results
 
 
+def require_no_docker_policy() -> None:
+    from .docker_persistent import read_state
+
+    try:
+        if read_state() is None:
+            return
+    except (OSError, ValueError):
+        pass
+    raise PermissionError("persistent Docker policy present or unverified")
+
+
+def _nft_chains_clear(runner: Runner) -> bool:
+    # Docker policy uses nf_tables even if alternatives now select legacy iptables.
+    result = runner.run(["/usr/sbin/nft", "-j", "list", "chains"], timeout=5, check=False)
+    if result.returncode != 127:
+        if not result.ok or result.stderr.strip():
+            return False
+        data = json.loads(result.stdout)
+        entries = data.get("nftables") if isinstance(data, dict) else None
+        if not isinstance(entries, list):
+            return False
+        for entry in entries:
+            if not isinstance(entry, dict) or len(entry) != 1:
+                return False
+            kind, obj = next(iter(entry.items()))
+            if not isinstance(obj, dict) or kind not in {"metainfo", "table", "chain"}:
+                return False
+            if kind == "chain":
+                name = obj.get("name")
+                if not isinstance(name, str) or not name or name.startswith("LHM-"):
+                    return False
+        return True
+
+    result = runner.run(["/usr/sbin/iptables-nft", "-w", "2", "-S"], timeout=5, check=False)
+    if result.returncode != 127:
+        table = firewall_ufw._filter(result.stdout)
+        return (
+            result.ok
+            and not result.stderr.strip()
+            and table is not None
+            and {"INPUT", "OUTPUT", "FORWARD"} <= table.policies.keys()
+            and "LHM-" not in result.stdout
+        )
+
+    # Minimal Debian may have neither tool. Missing executables alone prove nothing.
+    if firewall_ufw.read(runner, "/usr/bin/stat", "-f", "-c", "%T", "/sys/module") != "sysfs\n":
+        return False
+    modules = firewall_ufw.read(runner, "/usr/bin/ls", "-1", "/sys/module")
+    return bool(modules and modules.strip() and "nf_tables" not in modules.splitlines())
+
+
+def require_no_lhm_chains(runner: Runner) -> None:
+    """Caller holds UFW_LOCK_TARGET through the last mutation."""
+    try:
+        if _nft_chains_clear(runner):
+            return
+    except (OSError, ValueError, RecursionError):
+        pass
+    raise PermissionError("LHM- chains present or unverified")
+
+
 def _install_missing(
     runner: Runner,
     *,
@@ -269,7 +332,9 @@ def _install_missing(
     evidence: firewall_ssh.Evidence | None,
 ) -> StepResult:
     label = "install ufw"
-    if bypass_requested() or (evidence is None and not ssh._local_recovery_console()):
+    if bypass_requested() or (
+        evidence is None and not recovery_console.is_local_recovery_console()
+    ):
         return StepResult(
             label,
             Status.FAIL,
@@ -280,12 +345,14 @@ def _install_missing(
         return StepResult(label, Status.ABORTED, "UFW installation declined; no changes made")
     started = False
     try:
-        with locked_target(ssh.SSHD_DROPIN):
+        with locked_target(ssh.SSHD_DROPIN), locked_target(UFW_LOCK_TARGET):
+            require_no_docker_policy()
+            require_no_lhm_chains(runner)
             if problem := _ssh_pending_problem():
                 raise DistroError(problem)
             if evidence is not None:
                 firewall_ssh.recheck(runner, evidence)
-            elif not ssh._local_recovery_console():
+            elif not recovery_console.is_local_recovery_console():
                 raise DistroError("local recovery console no longer verified")
             if terminal is not None:
                 firewall_ssh.require_terminal(terminal)
@@ -577,11 +644,15 @@ def _plan_firewall(
             else "aborted; no changes made"
         )
         return [StepResult("firewall", Status.ABORTED, detail)]
-    lock = locked_target(caddy.CADDYFILE.parent) if caddy_identity else nullcontext()
+    lock = locked_target(caddy_files.CADDYFILE.parent) if caddy_identity else nullcontext()
     try:
         # All cooperating writers take locks in SSH -> Caddy -> UFW order.
         with locked_target(ssh.SSHD_DROPIN), ExitStack() as held:
-            if freshly_installed and terminal is None and not ssh._local_recovery_console():
+            if (
+                freshly_installed
+                and terminal is None
+                and not recovery_console.is_local_recovery_console()
+            ):
                 return [StepResult("firewall", Status.FAIL, "local console lost; no rules applied")]
             if freshly_installed:
                 try:
@@ -592,6 +663,8 @@ def _plan_firewall(
                 return [StepResult("firewall", Status.FAIL, f"{problem}; no changes made")]
             held.enter_context(lock)
             held.enter_context(locked_target(UFW_LOCK_TARGET))
+            require_no_docker_policy()
+            require_no_lhm_chains(runner)
             if caddy_identity and _caddy_ingress_identity(runner) != caddy_identity:
                 return [
                     StepResult(
@@ -620,8 +693,16 @@ def _plan_firewall(
                 firewall_ssh.require_terminal(terminal)
                 if evidence is not None:
                     firewall_ssh.recheck(runner, evidence)
-                elif not ssh._local_recovery_console():
+                elif not recovery_console.is_local_recovery_console():
                     raise SshSessionError("local recovery console no longer verified")
+            # The shared /run lock does not establish trust in the installed UFW tree.
+            try:
+                config = unit_paths.logical_path(firewall_ufw.UFW_CONFIG)
+                unit_paths.trusted_stat(_UFW_ROOT, unit_paths.host(_UFW_ROOT, config))
+            except (OSError, ValueError):
+                return [
+                    StepResult("firewall", Status.FAIL, "unsafe UFW config path; no rules applied")
+                ]
             return _apply_confirmed(
                 runner,
                 rule_plan,
@@ -677,7 +758,7 @@ def _apply_confirmed(
                 firewall_ssh.require_terminal(terminal)
                 if evidence is not None:
                     firewall_ssh.recheck(runner, evidence)
-                elif not ssh._local_recovery_console():
+                elif not recovery_console.is_local_recovery_console():
                     raise SshSessionError("local recovery console no longer verified")
             enabling = True
             runner.run(["ufw", "--force", "enable"])

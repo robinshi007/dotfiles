@@ -7,6 +7,7 @@ from lhm.core.apt_security import AptSecurity
 from lhm.core.apt_view import isolated_view
 from lhm.core.distro import DistroError
 from lhm.core.runner import Runner
+from lhm.core.runner_embed import embed_runner
 from lhm.modules import firewall_install_guard as guard
 
 PLAN = [
@@ -43,7 +44,7 @@ def install(runner: Runner) -> None:
         raise DistroError("automatic UFW installation is supported only on Debian 13 (trixie)")
     apt.require_keyring()
     apt.components = ("main",)
-    source = Path(guard.__file__).read_text(encoding="utf-8")
+    source = embed_runner(Path(guard.__file__).read_text(encoding="utf-8"))
     with isolated_view(
         apt, {apt.release.uri}, include_base=True, missing_only=True, install_guard=source
     ) as view:

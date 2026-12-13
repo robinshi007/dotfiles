@@ -9,11 +9,20 @@ from typing import Any
 import pytest
 
 from lhm import cli
-from lhm.core import apt_timer, apt_view, network
+from lhm.core import apt_timer, apt_view, caddy_files, network
 from lhm.core.apt_security import Release
 from lhm.core.report import Status, StepResult
 from lhm.core.runner import Runner
-from lhm.modules import APPLY_ALL_ORDER, MODULES, firewall_install_guard
+from lhm.modules import (
+    APPLY_ALL_ORDER,
+    MODULES,
+    firewall_install_guard,
+    ssh,
+    ssh_accounts,
+    ssh_runtime,
+    ssh_watchdog,
+    updates,
+)
 from lhm.modules import backup as backup_module
 
 KEY = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAABAgMEBQYHCAkKCwwNDg8QERITFBUWFxgZGhscHR4f"
@@ -38,6 +47,7 @@ def test_apply_all_order_matches_design() -> None:
 
 
 @pytest.mark.parametrize("pending", [False, True])
+@pytest.mark.usefixtures("trusted_ufw_config")
 def test_apply_all_runs_modules_in_order(
     fake_exec: Any,
     monkeypatch: pytest.MonkeyPatch,
@@ -49,7 +59,6 @@ def test_apply_all_runs_modules_in_order(
     from lhm.modules import (
         alert,
         audit,
-        caddy,
         fail2ban,
         firewall,
         firewall_ufw,
@@ -80,15 +89,14 @@ def test_apply_all_runs_modules_in_order(
     monkeypatch.setattr(tempfile, "tempdir", str(run))
     monkeypatch.setattr(updates, "CONTROL_PATH", run / "lhm-apt-control")
     monkeypatch.setattr(updates, "read_policy", lambda: None)
+    monkeypatch.setattr(apt_timer, "_TRUST_ROOT", root)
+    monkeypatch.setattr(apt_timer, "_ROOT_UID", os.geteuid())
     for name in ("TIMER_DROPIN", "DOWNLOAD_TIMER_DROPIN", "DROPIN", "DOWNLOAD_DROPIN"):
         path = getattr(apt_timer, name)
         monkeypatch.setattr(apt_timer, name, root / "systemd" / path.parent.name / path.name)
     release = Release("debian", "bookworm", "amd64")
     security_site = "security.debian.org"
-    pattern = release.pattern(security_site)
     apt_conf = root / "apt.conf.d" / "51-lhm"
-    apt_conf.parent.mkdir(parents=True)
-    apt_conf.write_text(updates.desired_conf((pattern,)), encoding="utf-8")
     monkeypatch.setattr(updates, "APT_CONF", apt_conf)
     installed_packages = {updates.PACKAGE, *updates.TOOLS, release.keyring_package}
 
@@ -112,7 +120,7 @@ def test_apply_all_runs_modules_in_order(
     monkeypatch.setattr(updates, "preflight_timer", lambda _runner: None)
     (root / "caddy").mkdir(mode=0o700)
     (root / "fail2ban").mkdir(mode=0o700)
-    monkeypatch.setattr(caddy, "CADDYFILE", root / "caddy" / "Caddyfile")
+    monkeypatch.setattr(caddy_files, "CADDYFILE", root / "caddy" / "Caddyfile")
     monkeypatch.setattr(fail2ban, "JAIL_DROPIN", root / "fail2ban" / "jail.d" / "99-lhm.local")
     monkeypatch.setattr(fail2ban, "CADDY_FILTER", root / "fail2ban" / "filter.d" / "caddy-lhm.conf")
     monkeypatch.setattr(sysctl, "SYSCTL_DROPIN", root / "sysctl.d" / "99-lhm.conf")
@@ -136,10 +144,11 @@ def test_apply_all_runs_modules_in_order(
     monkeypatch.setattr(ssh, "HOME_ROOT", home)
     (root / "ssh").mkdir(mode=0o700)
     monkeypatch.setattr(ssh, "SSHD_DROPIN", root / "ssh" / "99-lhm.conf")
-    marker = ssh.ssh_watchdog.Pending("f" * 32, 1, "awaiting-confirm", {}) if pending else None
-    monkeypatch.setattr(ssh.ssh_watchdog, "current", lambda: marker)
+    monkeypatch.setattr(ssh_runtime, "SSHD_DROPIN", ssh.SSHD_DROPIN)
+    marker = ssh_watchdog.Pending("f" * 32, 1, "awaiting-confirm", {}) if pending else None
+    monkeypatch.setattr(ssh_watchdog, "current", lambda: marker)
     monkeypatch.setattr(network, "read_ipv6_capability", lambda: "enabled")
-    monkeypatch.setattr(firewall, "UFW_LOCK_TARGET", tmp_path / "ufw.conf")
+    monkeypatch.setattr(firewall, "UFW_LOCK_TARGET", tmp_path / "lhm-firewall")
     seen: list[str] = []
     configured: set[str] = set()
     monkeypatch.setattr(
@@ -153,7 +162,7 @@ def test_apply_all_runs_modules_in_order(
         lambda runner, family, rules, active: set(rules) if active else set(),
     )
 
-    def exec_fn(cmd: list[str], timeout: float) -> subprocess.CompletedProcess[str]:
+    def exec_fn(cmd: list[str], timeout: float | None) -> subprocess.CompletedProcess[str]:
         seen.append(" ".join(cmd))
         if cmd == ["/usr/bin/getent", "passwd", "testadmin"]:
             passwd = f"testadmin:x:1201:1202::{account_home}:/bin/bash\n"
@@ -219,8 +228,7 @@ def test_apply_all_runs_modules_in_order(
             )
             return subprocess.CompletedProcess(cmd, 0, out, "")
         if cmd == ["apt-config", "dump"]:
-            policy = f'Unattended-Upgrade::Origins-Pattern:: "{pattern}";\n'
-            return subprocess.CompletedProcess(cmd, 0, policy, "")
+            return subprocess.CompletedProcess(cmd, 0, "", "")
         if cmd[-2:] == ["/usr/bin/apt-config", "dump"]:
             config = next(
                 arg.removeprefix("APT_CONFIG=") for arg in cmd if arg.startswith("APT_CONFIG=")
@@ -246,7 +254,7 @@ def test_apply_all_runs_modules_in_order(
     key.write_text(installed_key, encoding="utf-8")
     monkeypatch.setattr(cli, "Runner", lambda **kw: Runner(exec_fn=exec_fn, **kw))
     monkeypatch.setattr(cli, "is_root", lambda: True)
-    monkeypatch.setattr(ssh, "geteuid", lambda: 1200)
+    monkeypatch.setattr(ssh_accounts, "geteuid", lambda: 1200)
     monkeypatch.setattr("sys.stdin.isatty", lambda: True)
     monkeypatch.setattr("builtins.input", lambda prompt="": "y")
 
@@ -359,9 +367,9 @@ def test_check_lists_all_eleven_areas_without_unknown(
 ) -> None:
     fake_exec.responses.append(("ufw status verbose", 0, "Status: inactive\n", ""))
     monkeypatch.setattr(cli, "Runner", lambda **kw: Runner(exec_fn=fake_exec, **kw))
-    monkeypatch.setattr(cli.ssh_module, "HOME_ROOT", tmp_path / "absent-home")
+    monkeypatch.setattr(ssh, "HOME_ROOT", tmp_path / "absent-home")
     monkeypatch.setattr(
-        cli.updates_module,
+        updates,
         "inspect",
         lambda _runner: {"installed": True, "apt_conf_current": True},
     )

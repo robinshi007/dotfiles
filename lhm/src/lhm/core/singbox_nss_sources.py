@@ -8,12 +8,15 @@ import socket
 import stat
 import struct
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from time import monotonic
 
-from lhm.core import app_identity, app_start
+from lhm.core import app_identity, app_start, fs_trust
+
+_ROOT_UID = 0
+_DIR = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
 
 _DATABASES = (b"passwd", b"group", b"shadow", b"gshadow", b"initgroups")
 _FILES = (b"files",)
@@ -49,9 +52,21 @@ type _FileID = tuple[int, int, int]
 type _Source = tuple[str, _FileID | None]
 type _Rule = tuple[bytes, tuple[bytes, ...]]
 
+STALE_PID1_MESSAGE = (
+    "Service operation refused: PID 1 is running a deleted executable after a possible "
+    "systemd upgrade. Verify independently, schedule an approved daemon-reexec or reboot, "
+    "then retry."
+)
+_PID1_MISMATCH = "PID 1 is not the observed Debian systemd build and namespace"
+
 
 class SourceError(app_identity.UnsupportedNSSError):
     """The observed configuration does not establish the supported source subset."""
+
+
+class StalePID1Error(SourceError):
+    def __init__(self) -> None:
+        super().__init__(STALE_PID1_MESSAGE)
 
 
 @dataclass(frozen=True)
@@ -88,35 +103,35 @@ def _identity(info: os.stat_result) -> _FileID:
 
 
 def _trusted(info: os.stat_result) -> None:
-    if info.st_uid != app_identity._ROOT_UID or info.st_mode & 0o022:
+    if info.st_uid != _ROOT_UID or info.st_mode & 0o022:
         raise SourceError("untrusted sing-box NSS source path")
 
 
 @contextmanager
 def _directory(root: int, path: str) -> Iterator[int | None]:
-    fd = os.dup(root)
-    try:
-        for part in path.split("/")[1:]:
-            _trusted(os.fstat(fd))
-            try:
-                child = os.open(part, app_identity._DIR, dir_fd=fd)
-            except FileNotFoundError:
-                yield None
-                return
-            os.close(fd)
-            fd = child
-        _trusted(os.fstat(fd))
+    with ExitStack() as stack:
+        try:
+            fd, _ = stack.enter_context(
+                fs_trust.open_dir(root, path.split("/")[1:], check=lambda _, st: _trusted(st))
+            )
+        except FileNotFoundError:
+            yield None
+            return
         yield fd
-    finally:
-        os.close(fd)
 
 
 def _read(parent: int, name: str, limit: int) -> tuple[bytes, _FileID]:
-    with app_identity._trusted_file(parent, name) as stream:
-        observed = _identity(os.fstat(stream.fileno()))
-        data = stream.read(limit + 1)
+    def check(info: os.stat_result) -> None:
+        _trusted(info)
+        if info.st_nlink != 1:
+            raise SourceError("untrusted sing-box NSS input links")
+
+    with fs_trust.open_regular(parent, name, check=check) as (fd, info):
+        observed = _identity(info)
+        with os.fdopen(fd, "rb", closefd=False) as stream:
+            data = stream.read(limit + 1)
         named = os.stat(name, dir_fd=parent, follow_symlinks=False)
-        if len(data) > limit or _identity(named) != observed:
+        if len(data) > limit or _identity(named) != observed or _identity(os.fstat(fd)) != observed:
             raise SourceError("oversized or changed sing-box NSS input")
     return data, observed
 
@@ -203,7 +218,7 @@ def _versions(status: bytes, arch: bytes) -> dict[bytes, str]:
 def _canonical_lib(root: int) -> tuple[str, _Source]:
     info = os.stat("lib", dir_fd=root, follow_symlinks=False)
     if stat.S_ISLNK(info.st_mode):
-        if info.st_uid != app_identity._ROOT_UID or os.readlink("lib", dir_fd=root) != "usr/lib":
+        if info.st_uid != _ROOT_UID or os.readlink("lib", dir_fd=root) != "usr/lib":
             raise SourceError("unsupported Debian /lib alias")
         return "/usr/lib", ("/lib", _identity(info))
     return "/lib", ("/lib", _identity(info))
@@ -252,9 +267,10 @@ def _build(root: int, etc: int, lib: str) -> _Build:
     else:
         override_info = _identity(override)
         if stat.S_ISLNK(override.st_mode):
-            if override.st_uid != app_identity._ROOT_UID or os.readlink(
-                "os-release", dir_fd=etc
-            ) not in ("../usr/lib/os-release", release_path):
+            if override.st_uid != _ROOT_UID or os.readlink("os-release", dir_fd=etc) not in (
+                "../usr/lib/os-release",
+                release_path,
+            ):
                 raise SourceError("unsupported Debian os-release alias")
         elif _release(_read(etc, "os-release", 64 * 1024)[0]) != (
             release,
@@ -292,22 +308,47 @@ def _build(root: int, etc: int, lib: str) -> _Build:
 
 def _endpoint(parent: int, name: str) -> _FileID:
     info = os.stat(name, dir_fd=parent, follow_symlinks=False)
-    if not stat.S_ISSOCK(info.st_mode) or info.st_uid != app_identity._ROOT_UID:
+    if not stat.S_ISSOCK(info.st_mode) or info.st_uid != _ROOT_UID:
         raise SourceError("untrusted systemd NSS socket")
     return _identity(info)
 
 
-def _pid1(root: int, binary: _Source) -> None:
-    # Do not equate PID 1 in a different root or mount namespace with the
-    # manager whose NSS paths we just inspected.
-    executable = os.stat("/proc/1/exe")
+def _pid1_context(root: int) -> tuple[_FileID, _FileID]:
+    mount = os.stat("/proc/1/ns/mnt")
+    user = os.stat("/proc/1/ns/user")
     if (
-        _identity(executable) != binary[1]
-        or not os.path.samestat(os.stat("/proc/1/root"), os.fstat(root))
-        or not os.path.samestat(os.stat("/proc/1/ns/mnt"), os.stat("/proc/self/ns/mnt"))
-        or not os.path.samestat(os.stat("/proc/1/ns/user"), os.stat("/proc/self/ns/user"))
+        not os.path.samestat(os.stat("/proc/1/root"), os.fstat(root))
+        or not os.path.samestat(mount, os.stat("/proc/self/ns/mnt"))
+        or not os.path.samestat(user, os.stat("/proc/self/ns/user"))
     ):
-        raise SourceError("PID 1 is not the observed Debian systemd build and namespace")
+        raise SourceError(_PID1_MISMATCH)
+    return _identity(mount), _identity(user)
+
+
+def _pid1(root: int, binary: _Source) -> None:
+    path, expected = binary
+    try:
+        context = _pid1_context(root)
+        executable = os.stat("/proc/1/exe")
+        observed = _identity(executable)
+        if observed == expected:
+            return
+        # A deleted path is only a diagnostic hint, never authorization.
+        if (
+            expected is not None
+            and observed[:2] != expected[:2]
+            and executable.st_nlink == 0
+            and os.readlink("/proc/1/exe") == path + " (deleted)"
+            and _identity(os.stat(path[1:], dir_fd=root, follow_symlinks=False)) == expected
+            and os.readlink("/proc/1/exe") == path + " (deleted)"
+            and _identity(current := os.stat("/proc/1/exe")) == observed
+            and current.st_nlink == 0
+            and _pid1_context(root) == context
+        ):
+            raise StalePID1Error()
+    except OSError:
+        raise SourceError(_PID1_MISMATCH) from None
+    raise SourceError(_PID1_MISMATCH)
 
 
 def _proc_bytes(path: str, limit: int) -> bytes:
@@ -531,7 +572,7 @@ def _cold_lookup(
         if candidate.encode("ascii") not in names:
             # Same libc wrapper as availability and identity readbacks, not
             # a subprocess or an assertion that DynamicUsers cannot exist.
-            if app_identity._effective_user(candidate) is not None:
+            if app_identity.effective_user(candidate) is not None:
                 raise SourceError("controlled NSS lookup unexpectedly resolved a user")
             return
     raise SourceError("no known files-absent username for the controlled NSS lookup")
@@ -550,7 +591,7 @@ def _reject_nscd(root: int) -> None:
                 pass
         if info is not None:
             if stat.S_ISLNK(info.st_mode):
-                if info.st_uid != app_identity._ROOT_UID or os.readlink("run", dir_fd=var) not in (
+                if info.st_uid != _ROOT_UID or os.readlink("run", dir_fd=var) not in (
                     "/run",
                     "../run",
                 ):
@@ -787,7 +828,10 @@ def _systemd(
         or _loader(root, etc, lib, build) != loader
     ):
         raise SourceError("Debian systemd NSS sources changed during observation")
-    _pid1(root, build.manager)
+    try:
+        _pid1(root, build.manager)
+    except StalePID1Error:
+        raise SourceError("Debian systemd NSS sources changed during observation") from None
     return (
         build.version,
         (
@@ -808,7 +852,7 @@ def _systemd(
 def inspect_sources(etc: int, *, root: Path = Path("/")) -> SourceProof:
     """Read trusted NSS sources with no mutation; refuse unknown/unavailable evidence."""
     try:
-        fd = os.open(root, app_identity._DIR)
+        fd = os.open(root, _DIR)
         try:
             with _directory(fd, "/etc") as current:
                 if current is None or not os.path.samestat(os.fstat(current), os.fstat(etc)):

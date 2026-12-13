@@ -5,17 +5,26 @@ import pwd
 import select
 import stat
 import subprocess
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from pathlib import Path
 
 import pytest
 
+from lhm.core import checks, recovery_console, userkeys
 from lhm.core.files import locked_target
 from lhm.core.report import Status, StepResult
 from lhm.core.runner import Runner
 from lhm.core.userkeys import Account
-from lhm.modules import ssh, ssh_permissions, ssh_watchdog
+from lhm.modules import (
+    ssh,
+    ssh_accounts,
+    ssh_permissions,
+    ssh_recovery,
+    ssh_runtime,
+    ssh_session,
+    ssh_watchdog,
+)
 
 KEY = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAABAgMEBQYHCAkKCwwNDg8QERITFBUWFxgZGhscHR4f\n"
 MODE_DIR = 0o750
@@ -87,7 +96,8 @@ def account(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Account:
     keys = directory / "authorized_keys"
     keys.write_text(KEY)
     keys.chmod(MODE_FILE)
-    monkeypatch.setattr(ssh, "geteuid", lambda: 0)
+    monkeypatch.setattr(ssh_accounts, "geteuid", lambda: 0)
+    monkeypatch.setattr(ssh_recovery, "geteuid", lambda: 0)
     monkeypatch.setenv("SUDO_USER", "operator")
     monkeypatch.setenv("SUDO_UID", str(uid))
     monkeypatch.setenv("SUDO_GID", str(gid))
@@ -99,8 +109,9 @@ def account(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Account:
     dropin.write_text(ssh.desired_conf(22345, ["operator"]))
     dropin.chmod(0o644)
     monkeypatch.setattr(ssh, "SSHD_DROPIN", dropin)
-    monkeypatch.setattr(ssh, "_SSHD_DROPIN_UID", uid)
-    monkeypatch.setattr(ssh, "PRIVSEP_DIR", tmp_path / "run" / "sshd")
+    monkeypatch.setattr(ssh_runtime, "SSHD_DROPIN", ssh.SSHD_DROPIN)
+    monkeypatch.setattr(ssh_runtime, "_SSHD_DROPIN_UID", uid)
+    monkeypatch.setattr(ssh_runtime, "PRIVSEP_DIR", tmp_path / "run" / "sshd")
     return Account("operator", uid, gid, home)
 
 
@@ -119,14 +130,15 @@ def watchdog(monkeypatch: pytest.MonkeyPatch) -> Watchdog:
     ):
         monkeypatch.setattr(ssh_watchdog, name, getattr(fake, name))
     monkeypatch.setattr(ssh, "monotonic", lambda: fake.now)
-    monkeypatch.setattr(ssh.ssh_session, "freshness_cutoff", lambda: (fake.boot_id, 1000))
-    monkeypatch.setattr(ssh, "_local_recovery_console", lambda: True)
+    monkeypatch.setattr(ssh_recovery, "monotonic", lambda: fake.now)
+    monkeypatch.setattr(ssh_session, "freshness_cutoff", lambda: (fake.boot_id, 1000))
+    monkeypatch.setattr(recovery_console, "is_local_recovery_console", lambda: True)
     return fake
 
 
 @pytest.fixture
 def runner(account: Account) -> Runner:
-    def run(cmd: list[str], _timeout: float) -> subprocess.CompletedProcess[str]:
+    def run(cmd: list[str], _timeout: float | None) -> subprocess.CompletedProcess[str]:
         if cmd == ["/usr/bin/getent", "passwd", account.name]:
             out = f"{account.name}:x:{account.uid}:{account.gid}::{account.home}:/bin/bash\n"
         elif cmd[0] == "/usr/bin/setpriv":
@@ -210,7 +222,7 @@ def test_modes_only_uses_sudo_nss_home_with_one_confirmation(
     monkeypatch.setattr(ssh, "confirm_once", confirm)
     monkeypatch.setattr(ssh_permissions, "inspect", track_inspect)
     monkeypatch.setattr(ssh_watchdog, "wait_for_outcome", wait)
-    monkeypatch.setattr(ssh.ssh_session, "require_fresh_ssh", fresh)
+    monkeypatch.setattr(ssh_session, "require_fresh_ssh", fresh)
     keys = account.home / ".ssh" / "authorized_keys"
     inode = keys.stat().st_ino
     result = ssh.apply_hardening(runner)
@@ -370,11 +382,13 @@ def test_failed_apply_never_widens_permissions(
         def bad_effective(_runner: Runner) -> dict[str, str]:
             return {"port": "22"}
 
-        monkeypatch.setattr(ssh.checks, "sshd_effective_config", bad_effective)
+        monkeypatch.setattr(checks, "sshd_effective_config", bad_effective)
     if failure == "listener":
         delegate = runner.exec_fn
 
-        def lost_listener(cmd: list[str], timeout: float) -> subprocess.CompletedProcess[str]:
+        def lost_listener(
+            cmd: list[str], timeout: float | None
+        ) -> subprocess.CompletedProcess[str]:
             if cmd == ["ss", "-tlnp"] and mode(keys) == 0o600:
                 return subprocess.CompletedProcess(cmd, 127, "", "")
             return delegate(cmd, timeout)
@@ -442,15 +456,18 @@ def test_watchdog_expiry_never_widens_at_any_chmod_journal_boundary(
     keys = account.home / ".ssh" / "authorized_keys"
     old_config = ssh.SSHD_DROPIN.read_bytes()
     monkeypatch.setattr(ssh, "confirm_once", lambda plan, **kwargs: True)
-    monkeypatch.setattr(ssh, "Runner", lambda: runner)
+    monkeypatch.setattr(ssh_recovery, "Runner", lambda: runner)
     chmod = ssh_permissions.Target.chmod
 
     def track_update(
         pending: ssh_watchdog.Pending, *, phase: str | None = None, **fields: object
     ) -> ssh_watchdog.Pending:
         rows = fields.get("permission_operations")
-        first = isinstance(rows, list) and len(rows) == 1
-        is_intent = first and rows[0][2] is None
+        first = False
+        is_intent = False
+        if isinstance(rows, list) and len(rows) == 1:
+            first = True
+            is_intent = rows[0][2] is None
         if is_intent and boundary == "before-intent":
             raise ProcessLost
         updated = watchdog.update(pending, phase=phase, **fields)
@@ -515,7 +532,7 @@ def test_unverified_daemon_rollback_retains_modes_and_manifest(
     monkeypatch.setattr(ssh, "confirm_once", lambda plan, **kwargs: True)
     delegate = runner.exec_fn
 
-    def failed_recovery(cmd: list[str], timeout: float) -> subprocess.CompletedProcess[str]:
+    def failed_recovery(cmd: list[str], timeout: float | None) -> subprocess.CompletedProcess[str]:
         if cmd == ["sshd", "-t"]:
             status = int(ssh.SSHD_DROPIN.read_bytes() != old_config)
             return subprocess.CompletedProcess(cmd, status, "", "")
@@ -546,7 +563,7 @@ def test_unverified_daemon_rollback_retains_modes_and_manifest(
     ]
     txid = watchdog.pending.id
 
-    def restored_daemon(cmd: list[str], timeout: float) -> subprocess.CompletedProcess[str]:
+    def restored_daemon(cmd: list[str], timeout: float | None) -> subprocess.CompletedProcess[str]:
         if cmd == ["systemctl", "reload", "--job-mode=fail", "ssh.service"]:
             return subprocess.CompletedProcess(cmd, 0, "", "")
         return failed_recovery(cmd, timeout)
@@ -578,7 +595,7 @@ def test_recovery_rejects_replacement_and_retains_original_modes(
     keys.rename(keys.with_suffix(".old"))
     keys.write_text(KEY)
     keys.chmod(0o600)
-    monkeypatch.setattr(ssh, "Runner", lambda: runner)
+    monkeypatch.setattr(ssh_recovery, "Runner", lambda: runner)
     watchdog.now = pending.deadline + 1
     assert ssh.expire_watchdog(pending.id) == 1
     assert watchdog.pending is not None and watchdog.pending.phase == "failed"
@@ -611,7 +628,7 @@ def test_mode_only_rechecks_other_admin_keys_after_chmod(
     fallback_home = account.home.parent / "fallback"
     delegate = runner.exec_fn
 
-    def lose_fallback(cmd: list[str], timeout: float) -> subprocess.CompletedProcess[str]:
+    def lose_fallback(cmd: list[str], timeout: float | None) -> subprocess.CompletedProcess[str]:
         if cmd == ["/usr/bin/getent", "passwd", "fallback"]:
             row = f"fallback:x:{account.uid}:{account.gid}::{fallback_home}:/bin/bash\n"
             return subprocess.CompletedProcess(cmd, 0, row, "")
@@ -640,7 +657,7 @@ def test_permission_recovery_retries_transient_errors_without_widening(
 ) -> None:
     keys = account.home / ".ssh" / "authorized_keys"
     monkeypatch.setattr(ssh, "confirm_once", lambda plan, **kwargs: True)
-    monkeypatch.setattr(ssh, "Runner", lambda: runner)
+    monkeypatch.setattr(ssh_recovery, "Runner", lambda: runner)
     assert ssh.apply_hardening(runner)[-1].status is Status.OK
     pending = watchdog.pending
     assert pending is not None
@@ -710,12 +727,12 @@ def test_permission_recovery_retries_timed_out_nss_lookup(
     watchdog.now = pending.deadline + 1
     delegate = runner.exec_fn
 
-    def slow_nss(cmd: list[str], timeout: float) -> subprocess.CompletedProcess[str]:
+    def slow_nss(cmd: list[str], timeout: float | None) -> subprocess.CompletedProcess[str]:
         assert cmd == ["/usr/bin/getent", "passwd", account.name] and timeout == 2
         return subprocess.CompletedProcess(cmd, 124, "", "")
 
     runner.exec_fn = slow_nss
-    monkeypatch.setattr(ssh, "Runner", lambda: runner)
+    monkeypatch.setattr(ssh_recovery, "Runner", lambda: runner)
     assert ssh.expire_watchdog(pending.id) == 75
     assert watchdog.pending is not None and watchdog.pending.phase == "failed"
     runner.exec_fn = delegate
@@ -734,13 +751,13 @@ def test_key_writer_refuses_pending_watchdog_even_if_armed_during_prompt(
         watchdog.pending = ssh_watchdog.Pending("1" * 32, watchdog.now + 60, phase, {})
         return True
 
-    monkeypatch.setattr(ssh, "_import_pubkey", lambda runner, path: KEY.strip())
+    monkeypatch.setattr(ssh_accounts, "import_pubkey", lambda runner, path: KEY.strip())
     monkeypatch.setattr(ssh, "confirm_once", pending_during_prompt)
 
     def no_key_write(*_args: object) -> bool:
         pytest.fail("key write attempted")
 
-    monkeypatch.setattr(ssh.userkeys, "ensure_key", no_key_write)
+    monkeypatch.setattr(userkeys, "ensure_key", no_key_write)
     steps = ssh.SshModule().apply(runner, command="ssh-user", user=account.name, key="ignored")
     assert steps[0].status is Status.FAIL and "1" * 32 in steps[0].detail
     assert watchdog.pending is not None and watchdog.pending.phase == phase
@@ -768,10 +785,10 @@ def test_key_writer_holds_ssh_transaction_lock_through_install_and_verify(
                 pytest.fail("SSH watchdog acquired the key writer's lock")
         seen.append("verify")
 
-    monkeypatch.setattr(ssh, "_import_pubkey", lambda runner, path: KEY.strip())
+    monkeypatch.setattr(ssh_accounts, "import_pubkey", lambda runner, path: KEY.strip())
     monkeypatch.setattr(ssh, "confirm_once", lambda plan: True)
-    monkeypatch.setattr(ssh.userkeys, "ensure_key", ensure)
-    monkeypatch.setattr(ssh, "_verify_installed_key", verify)
+    monkeypatch.setattr(userkeys, "ensure_key", ensure)
+    monkeypatch.setattr(ssh_accounts, "_verify_installed_key", verify)
     steps = ssh.SshModule().apply(runner, command="ssh-user", user=account.name, key="ignored")
     assert steps[-1].status is Status.OK and seen == ["ensure", "verify"]
 
@@ -904,7 +921,8 @@ def test_independent_tightening_before_second_intent_is_not_undone(
     assert steps[-1].status is Status.FAIL
     assert "authorized_keys" not in steps[-1].detail  # No second operation to recover.
     assert watchdog.pending is not None and watchdog.pending.phase == "failed"
-    assert len(watchdog.pending.data["permission_operations"]) == 1
+    operations = watchdog.pending.data["permission_operations"]
+    assert isinstance(operations, list) and len(operations) == 1
     assert mode(keys) == 0o600
 
 
@@ -942,10 +960,10 @@ def test_post_receipt_ctime_drift_blocks_confirmation_and_recovery(
 
     monkeypatch.setattr(os, "fstat", coarse)
     monkeypatch.setenv("SSH_CONNECTION", "127.0.0.1 43210 127.0.0.1 22345")
-    monkeypatch.setattr(ssh.ssh_session, "require_fresh_ssh", lambda *args, **kwargs: None)
+    monkeypatch.setattr(ssh_session, "require_fresh_ssh", lambda *args, **kwargs: None)
     result = ssh.confirm_watchdog(runner, pending.id)[0]
     assert result.status is Status.FAIL and "contents changed" in result.detail
-    monkeypatch.setattr(ssh, "Runner", lambda: runner)
+    monkeypatch.setattr(ssh_recovery, "Runner", lambda: runner)
     watchdog.now = pending.deadline + 1
     assert ssh.expire_watchdog(pending.id) == 1
     assert mode(keys) == 0o600 and watchdog.pending is not None
@@ -962,7 +980,7 @@ def test_other_admin_key_drift_during_final_verification_blocks_commit(
     alt_key = KEY
     delegate = runner.exec_fn
 
-    def execute(cmd: list[str], timeout: float) -> subprocess.CompletedProcess[str]:
+    def execute(cmd: list[str], timeout: float | None) -> subprocess.CompletedProcess[str]:
         if cmd == ["/usr/bin/getent", "passwd", "fallback"]:
             row = f"fallback:x:{account.uid}:{account.gid}::{fallback}:/bin/bash\n"
             return subprocess.CompletedProcess(cmd, 0, row, "")
@@ -983,12 +1001,21 @@ def test_other_admin_key_drift_during_final_verification_blocks_commit(
     pending = watchdog.pending
     assert pending is not None
     monkeypatch.setenv("SSH_CONNECTION", "127.0.0.1 43210 127.0.0.1 22345")
-    monkeypatch.setattr(ssh.ssh_session, "require_fresh_ssh", lambda *args, **kwargs: None)
+    monkeypatch.setattr(ssh_session, "require_fresh_ssh", lambda *args, **kwargs: None)
     verify = ssh._verify_hardening
 
-    def edit_during_verification(*args: object, **kwargs: object) -> object:
+    def edit_during_verification(
+        runner: Runner,
+        port: int,
+        accounts: Sequence[Account],
+        *,
+        require_listener: bool = False,
+        local_address: str | None = None,
+    ) -> StepResult:
         nonlocal alt_key
-        result = verify(*args, **kwargs)
+        result = verify(
+            runner, port, accounts, require_listener=require_listener, local_address=local_address
+        )
         alt_key = KEY + "# independent change\n"
         return result
 
@@ -1016,7 +1043,7 @@ def test_no_chmod_from_unverified_console(
     monkeypatch: pytest.MonkeyPatch,
     watchdog: Watchdog,
 ) -> None:
-    monkeypatch.setattr(ssh, "_local_recovery_console", lambda: False)
+    monkeypatch.setattr(recovery_console, "is_local_recovery_console", lambda: False)
     result = ssh.apply_hardening(runner)[0]
     assert result.status is Status.FAIL and "rescue/emergency console" in result.detail
     keys = account.home / ".ssh" / "authorized_keys"
@@ -1049,7 +1076,7 @@ def test_remote_or_pty_cannot_acknowledge_manual_modes(
     watchdog: Watchdog,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    console_check = ssh._local_recovery_console
+    console_check = recovery_console.is_local_recovery_console
     monkeypatch.setattr(ssh, "confirm_once", lambda plan, **kwargs: True)
     assert ssh.apply_hardening(runner)[-1].status is Status.OK
     pending = watchdog.pending
@@ -1058,11 +1085,11 @@ def test_remote_or_pty_cannot_acknowledge_manual_modes(
     keys = account.home / ".ssh" / "authorized_keys"
     keys.chmod(MODE_FILE)
     keys.parent.chmod(MODE_DIR)
-    monkeypatch.setattr(ssh, "_local_recovery_console", lambda: False)
+    monkeypatch.setattr(recovery_console, "is_local_recovery_console", lambda: False)
     result = ssh.recover_failed_watchdog(runner, pending.id)
     assert result[-1].status is Status.FAIL and watchdog.pending is not None
     assert (mode(keys.parent), mode(keys)) == (MODE_DIR, MODE_FILE)
-    monkeypatch.setattr(ssh, "_local_recovery_console", console_check)
+    monkeypatch.setattr(recovery_console, "is_local_recovery_console", console_check)
     assert ssh.recover_failed_watchdog(runner, pending.id)[-1].status is Status.CHANGED
 
 

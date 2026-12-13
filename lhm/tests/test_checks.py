@@ -316,7 +316,7 @@ def test_current_ssh_ports_refuses_when_sshd_t_cannot_start(fake_exec: Any) -> N
         ]
     )
 
-    def exec_fn(cmd: list[str], timeout: float) -> subprocess.CompletedProcess[str]:
+    def exec_fn(cmd: list[str], timeout: float | None) -> subprocess.CompletedProcess[str]:
         if cmd == ["sshd", "-T"]:
             raise PermissionError("cannot execute sshd")
         return fake_exec(cmd, timeout)

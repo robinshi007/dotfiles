@@ -18,6 +18,7 @@ from unittest.mock import Mock
 import pytest
 
 from lhm.core import singbox_nss_sources as nss
+from lhm.core.singbox_nss_sources import _pid1
 
 if TYPE_CHECKING:
     from _ctypes import _CArgObject
@@ -53,7 +54,7 @@ class Host:
         self.monkeypatch = monkeypatch
         self.calls: list[str] = []
         self.rows: tuple[tuple[str, int], ...] = (("worker", 61234),)
-        monkeypatch.setattr(nss.app_identity, "_ROOT_UID", os.geteuid())
+        monkeypatch.setattr(nss, "_ROOT_UID", os.geteuid())
         monkeypatch.setattr(nss.os, "uname", lambda: SimpleNamespace(machine="x86_64"))
         monkeypatch.setattr(nss, "_pid1", self.pid1)
         monkeypatch.setattr(nss, "_connect", self.connect)
@@ -146,6 +147,119 @@ def host(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Host]:
         yield Host(tmp_path, monkeypatch)
     finally:
         os.umask(previous)
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "normal",
+        "deleted",
+        "wrong-path",
+        "linked",
+        "ctime-only",
+        "root",
+        "ns/mnt",
+        "ns/user",
+        "normal-wrong-root",
+        "stat-error",
+        "readlink-error",
+        "changed-link",
+        "changed-exe",
+        "changed-namespace",
+        "changed-disk",
+    ],
+)
+def test_pid1_build_and_possible_systemd_upgrade(
+    host: Host, monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    path = host.path("/usr/lib/systemd/systemd")
+    path.write_bytes(b"old systemd")
+    path.chmod(0o755)
+    with path.open("rb") as running:
+        if case == "linked":
+            host.path("retained").hardlink_to(path)
+        path.unlink()
+        path.write_bytes(b"systemd")
+        path.chmod(0o755)
+        old = os.fstat(running.fileno())
+        new = path.stat()
+        assert old.st_nlink == int(case == "linked") and old.st_ino != new.st_ino
+        root = os.open(host.root, os.O_DIRECTORY)
+        try:
+            binary = nss._package_file(root, "systemd", "/usr/lib", "systemd/systemd")
+            proc = {"/proc/1/root": os.fstat(root)}
+            for namespace in ("mnt", "user"):
+                marker = host.path(namespace)
+                marker.touch()
+                proc[f"/proc/1/ns/{namespace}"] = proc[f"/proc/self/ns/{namespace}"] = marker.stat()
+            if case in {"root", "ns/mnt", "ns/user"}:
+                proc[f"/proc/1/{case}"] = new
+            if case == "ctime-only":
+                binary = (binary[0], (old.st_dev, old.st_ino, old.st_ctime_ns - 1))
+            if case == "normal-wrong-root":
+                proc["/proc/1/root"] = new
+            first = new if case in {"normal", "normal-wrong-root"} else old
+            executables = iter([first, new if case == "changed-exe" else old])
+            deleted = binary[0] + " (deleted)"
+            links = iter(
+                [
+                    "/other (deleted)" if case == "wrong-path" else deleted,
+                    binary[0] if case == "changed-link" else deleted,
+                ]
+            )
+
+            def readlink(name: str) -> str:
+                assert name == "/proc/1/exe"
+                if case == "readlink-error":
+                    raise PermissionError
+                link = next(links)
+                if case == "changed-namespace":
+                    proc["/proc/1/ns/mnt"] = new
+                return link
+
+            def stat(
+                name: str, *, dir_fd: int | None = None, follow_symlinks: bool = True
+            ) -> os.stat_result:
+                if dir_fd is not None:
+                    assert dir_fd == root and name == binary[0][1:] and not follow_symlinks
+                    return old if case == "changed-disk" else new
+                if name == "/proc/1/exe":
+                    if case == "stat-error":
+                        raise FileNotFoundError
+                    return next(executables)
+                return proc[name]
+
+            monkeypatch.setattr(
+                nss,
+                "os",
+                SimpleNamespace(stat=stat, readlink=readlink, fstat=os.fstat, path=os.path),
+            )
+            if case == "normal":
+                _pid1(root, binary)
+                return
+            with pytest.raises(nss.SourceError) as error:
+                _pid1(root, binary)
+        finally:
+            os.close(root)
+    if case != "deleted":
+        assert type(error.value) is nss.SourceError
+        return
+    assert isinstance(error.value, nss.StalePID1Error)
+    assert str(error.value) == nss.STALE_PID1_MESSAGE
+    message = str(error.value).lower()
+    assert "possible" in message and "systemd" in message and "upgrade" in message
+    assert "reexec" in message and "reboot" in message
+
+
+def test_pid1_becoming_stale_during_observation_is_generic(
+    host: Host, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    check = Mock(side_effect=[None, nss.StalePID1Error()])
+    monkeypatch.setattr(nss, "_pid1", check)
+    with pytest.raises(nss.SourceError, match="changed during observation") as error:
+        host.inspect()
+    assert type(error.value) is nss.SourceError
+    assert check.call_count == 2
 
 
 def test_files_only_keeps_its_independent_path(host: Host) -> None:
@@ -291,7 +405,7 @@ def cold(host: Host) -> tuple[Host, Mock]:
         nss, "_libc_search_paths", lambda _: ("/lib/x86_64-linux-gnu/", "/usr/lib/")
     )
     lookup = Mock(return_value=None)
-    host.monkeypatch.setattr(nss.app_identity, "_effective_user", lookup)
+    host.monkeypatch.setattr(nss.app_identity, "effective_user", lookup)
     return host, lookup
 
 
@@ -478,6 +592,20 @@ def test_noload_uses_mapped_inode_not_the_link_map_path(
         assert nss._resident_nss() is None
         libc.dlinfo.assert_not_called()
     libc.dlopen.assert_called_once_with(nss._NSS_SONAME, os.RTLD_NOLOAD | os.RTLD_LAZY)
+
+
+@pytest.mark.parametrize("unsafe", ["ancestor", "hardlink", "writable"])
+def test_untrusted_nss_source_rejected_before_pid1(host: Host, unsafe: str) -> None:
+    source = host.path("usr/lib/os-release")
+    if unsafe == "ancestor":
+        host.path("usr").chmod(0o777)
+    elif unsafe == "hardlink":
+        host.path("duplicate").hardlink_to(source)
+    else:
+        source.chmod(0o666)
+    with pytest.raises(nss.SourceError):
+        host.inspect()
+    assert not host.calls
 
 
 @pytest.mark.parametrize("directory", nss._DROP_INS)

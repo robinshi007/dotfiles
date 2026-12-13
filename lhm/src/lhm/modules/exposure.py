@@ -10,14 +10,14 @@ import socket
 import stat
 from pathlib import Path
 from time import monotonic
-from typing import Literal, TypedDict
+from typing import Literal, NamedTuple, NotRequired, TypedDict, cast
 
 from lhm.core.mutations import mutations_allowed
 from lhm.core.runner import Runner
 from lhm.modules import caddy
 
 Status = Literal["observed", "absent", "missing", "permission_denied", "unknown"]
-FirewallBackend = Literal["iptables", "nftables", "unknown"]
+FirewallBackend = Literal["iptables", "nftables", "mixed", "unknown"]
 _MAX_BYTES = 256 * 1024
 _MAX_CONTAINERS = 32
 _DOCKER_SOCKET = Path("/run/docker.sock")
@@ -34,7 +34,10 @@ _COMMAND = [
     "--noprofile",
     "--norc",
     "-c",
-    f'"$@" </dev/null 2>&1 | /usr/bin/head -c {_MAX_BYTES + 1}; exit "${{PIPESTATUS[0]}}"',
+    "if [[ $1 == systemctl ]]; then "
+    f'"$@" </dev/null 2> >(/usr/bin/head -c {_MAX_BYTES + 1} >&2); '
+    'else "$@" </dev/null 2>&1; fi '
+    f'| /usr/bin/head -c {_MAX_BYTES + 1}; exit "${{PIPESTATUS[0]}}"',
     "lhm-exposure",
 ]
 
@@ -62,7 +65,7 @@ class DockerPort(TypedDict):
 
 class Container(TypedDict):
     name: str | None
-    networking: Literal["host", "other", "unknown"]
+    networking: Literal["host", "other", "unknown", "bridge"]
     ports: list[DockerPort]
 
 
@@ -70,10 +73,16 @@ class Docker(TypedDict):
     status: Status
     firewall_backend: FirewallBackend
     containers: list[Container]
-    routing: Literal["unknown"]
+    routing: Literal["unknown", "nat_only", "routed", "mixed"]
+
+
+class LocalInterfaces(TypedDict):
+    status: Status
+    addresses: dict[str, list[str]]
 
 
 class Inventory(TypedDict):
+    local_interfaces: NotRequired[LocalInterfaces]
     listeners_status: Status
     listeners: list[Listener]
     docker: Docker
@@ -82,9 +91,12 @@ class Inventory(TypedDict):
     internet_reachability: Literal["unknown"]
 
 
-def _command(runner: Runner, *args: str) -> tuple[Status, str]:
+def _command(runner: Runner, *args: str, deadline: float | None = None) -> tuple[Status, str]:
+    timeout = 3 if deadline is None else deadline - monotonic()
+    if timeout <= 0:
+        return "unknown", ""
     try:
-        result = runner.run([*_COMMAND, *args], timeout=3, check=False)
+        result = runner.run([*_COMMAND, *args], timeout=timeout, check=False)
     except PermissionError:
         return "permission_denied", ""
     except (OSError, UnicodeError):
@@ -99,6 +111,10 @@ def _command(runner: Runner, *args: str) -> tuple[Status, str]:
     error = f"{text}\n{result.stderr}".lower()
     if "permission denied" in error or "operation not permitted" in error:
         return "permission_denied", ""
+    if args[0] == "systemctl":
+        if len(result.stderr.encode("utf-8")) > _MAX_BYTES:
+            return "unknown", ""
+        return "unknown", text
     return "unknown", f"{text}\n{result.stderr}"
 
 
@@ -112,7 +128,19 @@ def _binding(
     address: str, raw_port: str, proto: str, family: Literal["ipv4", "ipv6"] | None = None
 ) -> Binding | None:
     port = _port(raw_port)
-    if port is None or proto not in ("tcp", "udp"):
+    normalized = normalize_binding(address, port, proto, family)
+    return normalized[0] if normalized else None
+
+
+def normalize_binding(
+    address: object, port: object, proto: object, family: Literal["ipv4", "ipv6"] | None = None
+) -> tuple[Binding, ipaddress.IPv4Address | ipaddress.IPv6Address] | None:
+    """Keep the reported spelling alongside the numeric address used for comparisons."""
+    if not isinstance(address, str) or type(port) is not int or not 1 <= port <= 65535:
+        return None
+    if not isinstance(proto, str) or (proto != "tcp" and proto != "udp"):
+        return None
+    if family not in (None, "ipv4", "ipv6"):
         return None
     if address == "*" and family is not None:
         ip = ipaddress.ip_address("0.0.0.0" if family == "ipv4" else "::")
@@ -140,13 +168,15 @@ def _binding(
         scope = "link_local"
     else:
         scope = "non_loopback"
-    return {"address": address, "family": actual, "scope": scope, "proto": proto, "port": port}
+    binding = Binding(address=address, family=actual, scope=scope, proto=proto, port=port)
+    return binding, ip
 
 
 def _listeners(runner: Runner) -> tuple[Status, list[Listener]]:
     records: list[Listener] = []
     statuses: list[Status] = []
-    for flag, family in (("-4", "ipv4"), ("-6", "ipv6")):
+    families: tuple[tuple[str, Literal["ipv4", "ipv6"]], ...] = (("-4", "ipv4"), ("-6", "ipv6"))
+    for flag, family in families:
         status, output = _command(runner, "ss", "-H", "-O", "-tulpn", flag)
         if status == "observed":
             for line in output.splitlines():
@@ -189,6 +219,17 @@ class _ResponseBuffer:
         return io.BytesIO(self.data)
 
 
+def _engine_fields(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise ValueError("duplicate Engine JSON field")
+    return fields
+
+
+def _engine_constant(_: str) -> None:
+    raise ValueError("invalid Engine JSON constant")
+
+
 def _docker_json(path: str, deadline: float) -> tuple[Status, object]:
     """Read a bounded Engine GET directly; no Docker CLI, environment or plugins."""
 
@@ -213,12 +254,17 @@ def _docker_json(path: str, deadline: float) -> tuple[Status, object]:
                 data.extend(chunk)
         if len(data) > _MAX_BYTES:
             return "unknown", None
-        with http.client.HTTPResponse(_ResponseBuffer(data)) as response:
+        # CPython 3.13 HTTPResponse only calls sock.makefile("rb") on the bounded buffer.
+        with http.client.HTTPResponse(cast(socket.socket, _ResponseBuffer(data))) as response:
             response.begin()
             if response.status in (401, 403):
                 return "permission_denied", None
             if response.status == 200:
-                return "observed", json.loads(response.read())
+                return "observed", json.loads(
+                    response.read(),
+                    object_pairs_hook=_engine_fields,
+                    parse_constant=_engine_constant,
+                )
     except PermissionError:
         return "permission_denied", None
     except OSError as exc:
@@ -229,47 +275,101 @@ def _docker_json(path: str, deadline: float) -> tuple[Status, object]:
     return "unknown", None
 
 
-def _docker_ready(runner: Runner) -> Status:
+def _unit_fields(output: str) -> dict[str, str]:
+    fields: dict[str, str] = {}
+    for line in output.splitlines():
+        key, sep, value = line.partition("=")
+        if sep and key in {"LoadState", "ActiveState", "SubState", "MainPID", "InvocationID"}:
+            if key in fields:
+                return {}
+            fields[key] = value
+    return fields
+
+
+class _EngineIdentity(NamedTuple):
+    device: int
+    inode: int
+    socket_unit: tuple[str, str, str]
+    pid: str
+    invocation: str
+
+
+def _docker_ready(runner: Runner, deadline: float) -> tuple[Status, _EngineIdentity | None]:
+    if monotonic() >= deadline:
+        return "unknown", None
     try:
         metadata = _DOCKER_SOCKET.lstat()
     except FileNotFoundError:
-        return "absent"
+        return "absent", None
     except PermissionError:
-        return "permission_denied"
+        return "permission_denied", None
     except OSError:
-        return "unknown"
-    if not stat.S_ISSOCK(metadata.st_mode) or metadata.st_uid != 0:
-        return "unknown"
+        return "unknown", None
+    if (
+        not stat.S_ISSOCK(metadata.st_mode)
+        or metadata.st_uid != 0
+        or type(metadata.st_dev) is not int
+        or type(metadata.st_ino) is not int
+        or metadata.st_dev < 0
+        or metadata.st_ino <= 0
+    ):
+        return "unknown", None
 
-    # Never connect to a potentially activating socket, even when its service
-    # appears active: it can exit between observation and the Engine GET.
     status, output = _command(
-        runner, "systemctl", "show", "--property=LoadState,ActiveState,MainPID", "docker.service"
+        runner,
+        "systemctl",
+        "show",
+        "--property=LoadState,ActiveState,SubState",
+        "docker.socket",
+        deadline=deadline,
     )
-    fields = dict(line.split("=", 1) for line in output.splitlines() if "=" in line)
-    if status != "observed" and not (
-        status == "unknown" and fields.get("LoadState") == "not-found"
+    fields = _unit_fields(output)
+    load = fields.get("LoadState", "")
+    active = fields.get("ActiveState", "")
+    sub = fields.get("SubState", "")
+    if status in {"permission_denied", "missing"}:
+        return status, None
+    if status == "observed" and (load, active) == ("loaded", "active"):
+        if sub not in {"running", "listening"}:
+            return "unknown", None
+        # Both substates describe the same active socket during normal use.
+        sub = "ready"
+    elif not (
+        active in {"inactive", "failed"}
+        and (load == "not-found" or (status == "observed" and load in {"masked", "loaded"}))
     ):
-        return "permission_denied" if status == "permission_denied" else "unknown"
-    if fields.get("LoadState") == "loaded":
-        if fields.get("ActiveState") in {"inactive", "failed"}:
-            return "absent"
-        if fields.get("ActiveState") != "active" or not re.fullmatch(
-            r"[1-9][0-9]{0,9}", fields.get("MainPID", "")
-        ):
-            return "unknown"
-    elif fields.get("LoadState") != "not-found":
-        return "unknown"
+        return "unknown", None
+
+    # Check the service last. Exit before connect can still cause socket activation.
     status, output = _command(
-        runner, "systemctl", "show", "--property=LoadState,ActiveState", "docker.socket"
+        runner,
+        "systemctl",
+        "show",
+        "--property=LoadState,ActiveState,SubState,MainPID,InvocationID",
+        "docker.service",
+        deadline=deadline,
     )
-    fields = dict(line.split("=", 1) for line in output.splitlines() if "=" in line)
-    if fields.get("ActiveState") in {"inactive", "failed"} and (
-        (status == "observed" and fields.get("LoadState") in {"masked", "loaded"})
-        or (status in {"observed", "unknown"} and fields.get("LoadState") == "not-found")
+    fields = _unit_fields(output)
+    if status != "observed":
+        return status, None
+    if fields.get("LoadState") != "loaded":
+        return "unknown", None
+    if fields.get("ActiveState") in {"inactive", "failed"}:
+        return "absent", None
+    pid = fields.get("MainPID", "")
+    invocation = fields.get("InvocationID", "")
+    if (
+        fields.get("ActiveState") != "active"
+        or fields.get("SubState") != "running"
+        or not re.fullmatch(r"[1-9][0-9]{0,6}", pid)
+        or int(pid) >= 4_194_304  # Linux pid_max is exclusive.
+        or not re.fullmatch(r"[0-9a-f]{32}", invocation)
+        or invocation == "0" * 32
     ):
-        return "observed"
-    return "permission_denied" if status == "permission_denied" else "unknown"
+        return "unknown", None
+    return "observed", _EngineIdentity(
+        metadata.st_dev, metadata.st_ino, (load, active, sub), pid, invocation
+    )
 
 
 def _docker_ports(network: object) -> tuple[bool, list[DockerPort]]:
@@ -344,33 +444,48 @@ def _docker(runner: Runner) -> Docker:
     }
     if runner.dry_run or not mutations_allowed():
         return result
-    result["status"] = _docker_ready(runner)
-    if result["status"] != "observed":
-        return result
     deadline = monotonic() + 3.0
-    status, info = _docker_json("/info", deadline)
-    if status == "observed":
-        result["firewall_backend"] = _firewall_backend(info)
-    status, containers = _docker_json("/containers/json", deadline)
-    if status != "observed" or not isinstance(containers, list):
-        result["status"] = status if status != "observed" else "unknown"
+    identity: _EngineIdentity | None = None
+
+    def ready() -> bool:
+        nonlocal identity
+        status, current = _docker_ready(runner, deadline)
+        if status == "permission_denied":
+            result["status"] = status
+            return False
+        if monotonic() >= deadline:
+            return False
+        if status != "observed" or current is None:
+            if identity is None and status in {"absent", "missing"}:
+                result["status"] = status
+            return False
+        if identity is None:
+            identity = current
+        return current == identity
+
+    def get(path: str) -> object:
+        if not ready():
+            return None
+        status, value = _docker_json(path, deadline)
+        if status == "permission_denied":
+            result["status"] = status
+        return value if status == "observed" and monotonic() < deadline else None
+
+    info = get("/info")
+    if not isinstance(info, dict):
         return result
-    if len(containers) > _MAX_CONTAINERS:
-        result["status"] = "unknown"
-    for summary in containers[:_MAX_CONTAINERS]:
+    backend = _firewall_backend(info)
+    containers = get("/containers/json")
+    if not isinstance(containers, list) or len(containers) > _MAX_CONTAINERS:
+        return result
+    records: list[Container] = []
+    for summary in containers:
         cid = summary.get("Id") if isinstance(summary, dict) else None
         if not isinstance(cid, str) or _ID.fullmatch(cid) is None:
-            result["status"] = "unknown"
-            continue
-        status, detail = _docker_json(f"/containers/{cid}/json", deadline)
-        if status != "observed" or not isinstance(detail, dict):
-            if status == "permission_denied" or result["status"] != "permission_denied":
-                result["status"] = (
-                    "permission_denied" if status == "permission_denied" else "unknown"
-                )
-            if monotonic() >= deadline:
-                break
-            continue
+            return result
+        detail = get(f"/containers/{cid}/json")
+        if not isinstance(detail, dict):
+            return result
         # Never retain or emit the full response; inspect includes container environment.
         name = detail.get("Name")
         name = name.removeprefix("/") if isinstance(name, str) else ""
@@ -380,17 +495,19 @@ def _docker(runner: Runner) -> Docker:
             "host" if mode == "host" else "other" if isinstance(mode, str) and mode else "unknown"
         )
         complete, ports = _docker_ports(detail.get("NetworkSettings"))
-        if result["status"] != "permission_denied" and (
-            networking == "unknown" or (networking != "host" and not complete)
-        ):
-            result["status"] = "unknown"
-        result["containers"].append(
+        if networking == "unknown" or (networking != "host" and not complete):
+            return result
+        records.append(
             {
                 "name": name if _NAME.fullmatch(name) else None,
                 "networking": networking,
                 "ports": ports,
             }
         )
+    if ready():
+        result["status"] = "observed"
+        result["firewall_backend"] = backend
+        result["containers"] = records
     return result
 
 
@@ -442,7 +559,11 @@ def inventory(runner: Runner) -> Inventory:
     """Return additive evidence for the ports/firewall queries, with no external probes."""
     status, listeners = _listeners(runner)
     try:
-        caddy_state = caddy.inspect(runner, probe_package=False)
+        caddy_state = (
+            {}
+            if runner.dry_run or not mutations_allowed()
+            else caddy.inspect(runner, probe_package=False)
+        )
     except (OSError, ValueError):
         caddy_state = {}
     docker = _docker(runner)

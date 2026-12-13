@@ -2,33 +2,55 @@
 set -euo pipefail
 
 usage() {
-    printf 'Usage: %s [--help | --dry-run]\n' "${0##*/}"
-    printf '%s\n' 'Install the independent APT security worker (first install only).' \
+    printf 'Usage: %s [--dry-run] [--upgrade --from <reviewed-old-commit>]\n' "${0##*/}"
+    printf '%s\n' 'Install or upgrade the independent APT security worker.' \
         'Run unprivileged after uv sync. --dry-run shows the plan without sudo.'
 }
 
 die() { printf 'install-apt-security: %s\n' "$*" >&2; exit 1; }
 
 dry_run=false
-case "$#:${1-}" in
-    0:) ;;
-    1:--help) usage; exit 0 ;;
-    1:--dry-run) dry_run=true ;;
-    *) usage >&2; exit 2 ;;
-esac
+upgrade=false
+old=
+while (($#)); do
+    case "$1" in
+        --help) usage; exit 0 ;;
+        --dry-run) dry_run=true ;;
+        --upgrade) upgrade=true ;;
+        --from)
+            [[ -z $old && ${2-} =~ ^[0-9a-fA-F]{7,64}$ ]] || { usage >&2; exit 2; }
+            old=$2
+            shift ;;
+        *) usage >&2; exit 2 ;;
+    esac
+    shift
+done
+if [[ $upgrade == true && -z $old || $upgrade == false && -n $old ]]; then
+    usage >&2
+    exit 2
+fi
 (( EUID != 0 )) || die 'run as an unprivileged user, not with sudo'
 umask 077
 
 project=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
 repo=$(cd -- "$project/.." && pwd -P)
 common=$(dirname -- "${BASH_SOURCE[0]}")/_install_common.sh
+helper=$(dirname -- "${BASH_SOURCE[0]}")/_apt_upgrade.py
 commit=$(git -C "$repo" rev-parse --verify 'HEAD^{commit}')
+if "$upgrade"; then
+    old=$(git -C "$repo" rev-parse --verify "$old^{commit}")
+fi
+helper_source=$(git -C "$repo" show "$commit:lhm/scripts/_apt_upgrade.py")
+printf '%s\n' "$helper_source" |
+    cmp -s -- "$helper" - || die 'run the installer from reviewed Git HEAD'
 git -C "$repo" show "$commit:lhm/scripts/install-apt-security.sh" |
     cmp -s -- "${BASH_SOURCE[0]}" - || die 'run the installer from reviewed Git HEAD'
-git -C "$repo" show "$commit:lhm/scripts/_install_common.sh" |
+common_source=$(git -C "$repo" show "$commit:lhm/scripts/_install_common.sh" && printf .)
+common_source=${common_source%.}
+printf '%s' "$common_source" |
     cmp -s -- "$common" - || die 'run the installer from reviewed Git HEAD'
 # shellcheck source=lhm/scripts/_install_common.sh
-source "$common"
+source <(printf '%s' "$common_source")
 
 python=$(cd -- "$project" && uv python find --system --managed-python \
     --no-python-downloads --resolve-links cpython@3.13) \
@@ -57,7 +79,8 @@ esac
     -f "$python_prefix/lib/python3.13/encodings/__init__.py" ]] \
     || die 'CPython prefix is missing the interpreter or its standard library'
 
-git -C "$repo" ls-tree -rz --full-tree "$commit" -- lhm/src/lhm lhm/templates |
+for release in "$commit" ${old:+"$old"}; do
+    git -C "$repo" ls-tree -rz --full-tree "$release" -- lhm/src/lhm lhm/templates |
     while IFS= read -r -d '' entry; do
         case "${entry%%$'\t'*}:${entry#*$'\t'}" in
             '100644 blob '*:lhm/src/lhm/*.py|'100755 blob '*:lhm/src/lhm/*.py|\
@@ -65,13 +88,19 @@ git -C "$repo" ls-tree -rz --full-tree "$commit" -- lhm/src/lhm lhm/templates |
             *) die 'committed worker tree contains an unexpected file' ;;
         esac
     done
+done
 
-printf 'First install at /usr/local/libexec/lhm-apt-security (no APT or timer changes).\n'
+if "$upgrade"; then
+    printf 'Upgrade /usr/local/libexec/lhm-apt-security from reviewed commit %s\n' "$old"
+    printf '%s\n' 'Verify under the APT control lock; replace only the launcher and retain the old runtime.'
+    printf '%s\n' 'Upgrade requires an exact match to the same reviewed managed CPython image.'
+else
+    printf 'First install at /usr/local/libexec/lhm-apt-security (no APT or timer changes).\n'
+fi
 printf '  Bundle managed CPython image: %q\n  Archive sources and templates from HEAD: %s\n' \
     "$python_prefix" "$commit"
 printf '%s\n' 'Deploy only from a reviewed commit containing both installer and worker.' \
-    'Verify the CPython image and all its symlink targets; do not modify them during installation.' \
-    'Reinstallation is refused. Stop automatic upgrades before retiring an installed launcher.'
+    'Verify the CPython image and all its symlink targets; do not modify them during installation.'
 if "$dry_run"; then
     exit 0
 fi
@@ -87,24 +116,23 @@ fi
 bundle=$(mktemp -d)
 trap 'rm -rf -- "$bundle"' EXIT
 trap 'exit 1' HUP INT TERM
-git -C "$repo" archive --format=tar "$commit" lhm/src/lhm lhm/templates |
-    tar -xf - -C "$bundle" --strip-components=1 --no-same-permissions
-identity=$(/usr/bin/python3 -I -S -B -c '
-import runpy
-import sys
-from pathlib import Path
-
-root = Path(sys.argv[1])
-worker = runpy.run_path(str(root / "src/lhm/core/apt_runtime.py"))
-(root / "entry.py").write_text(worker["ENTRYPOINT"], encoding="ascii")
-print(worker["runtime_identity"](root))
-' "$bundle") || die 'cannot identify the committed worker release'
+archive_release() {
+    git -C "$repo" archive --format=tar "$1" lhm/src/lhm lhm/templates |
+        tar -xf - -C "$2" --strip-components=1 --no-same-permissions || return 1
+    /usr/bin/python3 -I -S -B -c "$helper_source" manifest "$2"
+}
+manifest=$(archive_release "$commit" "$bundle") || die 'cannot identify the committed worker release'
+previous=
+if "$upgrade"; then
+    mkdir "$bundle/old"
+    previous=$(archive_release "$old" "$bundle/old") || die 'cannot identify reviewed old release'
+fi
 bad=$(find -L "$python_prefix" ! -type d ! -type f -print -quit) \
     || die 'cannot inspect CPython image'
 [[ -z $bad ]] || die 'CPython image contains a special file or a dangling link'
 tar --dereference --hard-dereference --transform='s,^\.,python,' \
     -cf "$bundle/artifact.tar" -C "$python_prefix" .
-tar -rf "$bundle/artifact.tar" -C "$bundle" src templates entry.py
+tar -rf "$bundle/artifact.tar" -C "$bundle/release" src templates entry.py
 digest=$(sha256sum < "$bundle/artifact.tar")
 
 root_script=$(
@@ -131,7 +159,11 @@ if [[ ! -e $libexec && ! -L $libexec ]]; then
 fi
 trusted_dir "$libexec"
 found=$(entry "$libexec" lhm-apt-security)
-[[ -z $found ]] || die "destination already exists: $dest"
+if [[ -n $3 ]]; then
+    [[ -n $found ]] || die "missing upgrade destination: $dest"
+else
+    [[ -z $found ]] || die "destination already exists: $dest"
+fi
 
 # The private runtime stays in place; rename the sole launcher inode into
 # position as the publication point.
@@ -179,10 +211,16 @@ bad=$(find -P "$stage" \( ! -uid 0 -o -perm /7022 -o \
     \( ! -type d ! -type f \) -o \( -type f -links +1 \) \) -printf x -quit) \
     || die 'cannot inspect staged worker tree'
 [[ -z $bad ]] || die 'staged worker tree contains an untrusted path'
-timeout -k 5s 30s "$stage/launcher" --probe --windowed > "$stage/probe" \
-    || die 'staged worker probe failed'
-printf '%s\n' "$2" | cmp -s -- "$stage/probe" - || die 'staged worker protocol or build mismatch'
-rm -- "$stage/probe"
+# Upgrade takes over cleanup and holds the control lock through rollback.
+invoke=()
+if [[ -n $3 ]]; then
+    invoke=(exec)
+fi
+"${invoke[@]}" /usr/bin/python3 -I -S -B - verify "$stage" "$dest" "$2" "$3" <<'PY'
+ROOT
+    printf '%s\n' "$helper_source"
+    cat <<'ROOT'
+PY
 
 publishing=true
 /usr/bin/python3 -I -S -B - "$stage/launcher" "$dest" <<'PY'
@@ -194,4 +232,4 @@ printf 'Installed %s (runtime: %s)\n' "$dest" "$stage"
 ROOT
 )
 sudo -- /usr/bin/env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin LC_ALL=C \
-    /bin/bash -c "$root_script" bash "${digest%% *}" "$identity" < "$bundle/artifact.tar"
+    /bin/bash -c "$root_script" bash "${digest%% *}" "$manifest" "$previous" < "$bundle/artifact.tar"

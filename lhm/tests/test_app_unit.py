@@ -9,7 +9,7 @@ from pathlib import Path, PurePosixPath
 
 import pytest
 
-from lhm.core import app_unit
+from lhm.core import app_process, app_unit, unit_paths
 from lhm.core.app_unit import (
     AppUnitDisposition,
     AppUnitError,
@@ -181,7 +181,7 @@ class Host:
 
 @pytest.fixture
 def host(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Host:
-    monkeypatch.setattr(app_unit, "_ROOT_UID", os.getuid())
+    monkeypatch.setattr(unit_paths, "ROOT_UID", os.getuid())
     tmp_path.chmod(0o755)
     host = Host(tmp_path)
     host.mkdir(host.path("/var/lib"))
@@ -257,11 +257,11 @@ def hardened_host(host: Host, monkeypatch: pytest.MonkeyPatch) -> Host:
     attrs = list(actual_stat)
     attrs[4:6] = OWNER
     state = os.stat_result(attrs)
-    lstat = app_unit._lstat
+    lstat = unit_paths.lstat
     monkeypatch.setattr(
-        app_unit, "_lstat", lambda path: state if path == state_path else lstat(path)
+        unit_paths, "lstat", lambda path: state if path == state_path else lstat(path)
     )
-    root_stat = app_unit._root_stat
+    root_stat = app_process._root_stat
 
     def namespace_stat(fd: int, path: PurePosixPath) -> os.stat_result:
         if os.path.samestat(os.fstat(fd), virtual.stat()):
@@ -278,7 +278,7 @@ def hardened_host(host: Host, monkeypatch: pytest.MonkeyPatch) -> Host:
                 return os.stat_result(attrs)
         return root_stat(fd, path)
 
-    monkeypatch.setattr(app_unit, "_root_stat", namespace_stat)
+    monkeypatch.setattr(app_process, "_root_stat", namespace_stat)
     return host
 
 
@@ -398,6 +398,56 @@ def test_refuses_writable_paths(host: Host, path: str) -> None:
     host.path(path).chmod(host.path(path).stat().st_mode | 0o020)
     with pytest.raises(AppUnitError, match="trusted"):
         host.inspect()
+
+
+@pytest.mark.parametrize(
+    ("path", "mode"),
+    [
+        ("/usr/local", 0o750),
+        (EXEC, 0o751),
+        (EXEC, 0o754),
+        (EXEC, 0o1755),
+        ("/etc/acme", 0o750),
+        (CONFIG, 0o640),
+    ],
+)
+def test_public_inputs_require_traversal_read_and_native_execute(
+    host: Host, path: str, mode: int
+) -> None:
+    host.write(CONFIG, "not read")
+    host.write(UNIT_PATH, BASE.replace(EXEC, f"{EXEC} --config={CONFIG}"))
+    host.argv(EXEC, f"--config={CONFIG}")
+    host.path(path).chmod(mode)
+    with pytest.raises(AppUnitError, match="trusted"):
+        host.inspect()
+
+
+def test_trusted_directory_requires_mode_only_on_terminal(host: Host) -> None:
+    directory = host.path(LOCAL)
+    directory.parent.chmod(0o750)
+    directory.chmod(0o750)
+    with pytest.raises(AppUnitError, match="trusted"):
+        unit_paths.trusted_stat(host.root, directory, directory=True, mode=0o005)
+    directory.chmod(0o755)
+    unit_paths.trusted_stat(host.root, directory, directory=True, mode=0o005)
+
+
+def test_fragment_replacement_during_open_fails_closed(
+    host: Host, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    original = os.open
+    replacement = host.path(f"{LOCAL}/replacement")
+    host.write(f"{LOCAL}/replacement", BASE)
+
+    def swap(path: str | Path, flags: int, mode: int = 0o777, *, dir_fd: int | None = None) -> int:
+        if path == UNIT and dir_fd is not None:
+            replacement.replace(host.path(UNIT_PATH))
+        return original(path, flags, mode, dir_fd=dir_fd)
+
+    monkeypatch.setattr(os, "open", swap)
+    with pytest.raises(AppUnitError, match="could not verify"):
+        host.inspect()
+    assert not replacement.exists()
 
 
 @pytest.mark.parametrize(
@@ -636,9 +686,9 @@ def test_rejects_incomplete_or_unsafe_mounts(
 
 
 def _stack_probe(monkeypatch: pytest.MonkeyPatch, point: Path, visible: str) -> None:
-    mount_id = app_unit._fd_mount_id
+    mount_id = app_process._fd_mount_id
     monkeypatch.setattr(
-        app_unit,
+        app_process,
         "_fd_mount_id",
         lambda fd: visible if os.path.samestat(os.fstat(fd), point.stat()) else mount_id(fd),
     )
@@ -859,12 +909,12 @@ def test_mount_flags_do_not_substitute_for_path_evidence(
     hardened_host: Host, monkeypatch: pytest.MonkeyPatch, point: str, message: str
 ) -> None:
     host = hardened_host
-    root_stat = app_unit._root_stat
+    root_stat = app_process._root_stat
 
     def unrelated_directory(fd: int, path: PurePosixPath) -> os.stat_result:
         return host.path("/var/lib").stat() if str(path) == point else root_stat(fd, path)
 
-    monkeypatch.setattr(app_unit, "_root_stat", unrelated_directory)
+    monkeypatch.setattr(app_process, "_root_stat", unrelated_directory)
     with pytest.raises(AppUnitError, match=message):
         host.inspect(OWNER)
 

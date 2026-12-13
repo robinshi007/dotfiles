@@ -2,14 +2,14 @@
 
 import json
 import subprocess
-import sys
 from collections.abc import Callable
 from pathlib import PurePosixPath
 
 import pytest
 
 from lhm.core import singbox_unit_manager as manager
-from lhm.core.runner import Runner
+from lhm.core.mutations import mutation_mode
+from lhm.core.runner import Runner, StreamRequest
 
 BUS = "org.freedesktop.systemd1"
 ROOT = "/org/freedesktop/systemd1"
@@ -40,7 +40,7 @@ def variant(signature: str, value: object) -> str:
 
 class FakePID1:
     def __init__(self) -> None:
-        self.runner = Runner(exec_fn=self.execute)
+        self.runner = Runner(stream_fn=self.execute)
         self.calls: list[tuple[str, ...]] = []
         self.timeouts: list[float] = []
         self.files: list[list[str]] = []
@@ -90,9 +90,10 @@ class FakePID1:
             "GID": ("u", INVALID_ID),
         }
 
-    def execute(self, argv: list[str], timeout: float | None) -> subprocess.CompletedProcess[str]:
-        assert timeout is not None and 0 < timeout <= 5
-        self.timeouts.append(timeout)
+    def execute(self, request: StreamRequest) -> subprocess.CompletedProcess[bytes]:
+        argv = request.cmd
+        assert 0 < request.timeout <= 5
+        self.timeouts.append(request.timeout)
         assert argv[:8] == [
             "/usr/bin/env",
             "-i",
@@ -106,7 +107,7 @@ class FakePID1:
         verb, dest, path, interface, *args = argv[8:]
         self.calls.append(tuple(argv[8:]))
         if self.failure in args:
-            return subprocess.CompletedProcess(argv, 1, "", "foreign private error")
+            return subprocess.CompletedProcess(argv, 1, b"", b"foreign private error")
         if verb == "call":
             method, *arguments = args
             if method == "GetNameOwner":
@@ -152,7 +153,7 @@ class FakePID1:
                     suffix = str(properties["Id"][1]).rsplit(".", 1)[1].capitalize()
                     assert interface == f"{BUS}.{suffix}"
             reply = self.separator.join(variant(*properties[arg]) for arg in args)
-        return subprocess.CompletedProcess(argv, 0, reply + "\n", "")
+        return subprocess.CompletedProcess(argv, 0, (reply + "\n").encode(), b"")
 
     def inspect(self, *, concrete_units: tuple[str, ...] = ()) -> tuple[manager.UnitIdentity, ...]:
         inventory = manager.read_inventory(self.runner)
@@ -445,11 +446,10 @@ def test_complete_debian_sized_proof(
     for number in range(136):
         host.add(f"agent{number:03}.service", state="disabled", loaded=number < 105)
     now = 0.0
-    execute = host.runner.exec_fn
 
-    def timed(argv: list[str], timeout: float | None) -> subprocess.CompletedProcess[str]:
+    def timed(request: StreamRequest) -> subprocess.CompletedProcess[bytes]:
         nonlocal now
-        result = execute(argv, timeout)
+        result = host.execute(request)
         if len(host.calls) > 8:
             now += 0.215 if slow_last_reply else 0.115
             if slow_last_reply and len(host.calls) == 327:
@@ -457,7 +457,7 @@ def test_complete_debian_sized_proof(
         return result
 
     monkeypatch.setattr(manager, "monotonic", lambda: now)
-    host.runner.exec_fn = timed
+    host.runner.stream_fn = timed
     if slow_last_reply:
         with pytest.raises(manager.ManagerEvidenceError, match="deadline"):
             host.inspect()
@@ -495,15 +495,14 @@ def test_zero_output_budget_never_requests_load_unit(monkeypatch: pytest.MonkeyP
     host = FakePID1()
     host.add("agent.service", state="disabled")
     size = 0
-    execute = host.runner.exec_fn
 
-    def measure(argv: list[str], timeout: float | None) -> subprocess.CompletedProcess[str]:
+    def measure(request: StreamRequest) -> subprocess.CompletedProcess[bytes]:
         nonlocal size
-        result = execute(argv, timeout)
-        size += len(result.stdout.encode())
+        result = host.execute(request)
+        size += len(result.stdout) + len(result.stderr)
         return result
 
-    host.runner.exec_fn = measure
+    host.runner.stream_fn = measure
     inventory = manager.read_inventory(host.runner)
     monkeypatch.setattr(manager, "_MAX_PROOF_OUTPUT", size)
     host.allow_identity = True
@@ -528,58 +527,63 @@ def test_empty_operation_budget_cannot_start_a_proof(monkeypatch: pytest.MonkeyP
 def test_bounds_all_calls_by_a_single_deadline(monkeypatch: pytest.MonkeyPatch) -> None:
     host = FakePID1()
     now = 0.0
-    execute = host.runner.exec_fn
 
-    def timed(argv: list[str], timeout: float | None) -> subprocess.CompletedProcess[str]:
+    def timed(request: StreamRequest) -> subprocess.CompletedProcess[bytes]:
         nonlocal now
-        result = execute(argv, timeout)
+        result = host.execute(request)
         now += 4.75
         return result
 
     monkeypatch.setattr(manager, "monotonic", lambda: now)
-    host.runner.exec_fn = timed
+    host.runner.stream_fn = timed
     with pytest.raises(manager.ManagerEvidenceError, match="deadline"):
         manager.read_inventory(host.runner)
     assert host.timeouts == [5.0] * 6 + [1.5]
 
 
-def test_production_runner_uses_streaming_capture() -> None:
-    bus = manager._Bus(Runner())
-    assert bus.runner.exec_fn == bus._capture
+@pytest.mark.parametrize("guard", [True, False])
+def test_dry_run_cannot_supply_evidence(guard: bool) -> None:
+    host = FakePID1()
+    host.runner.dry_run = not guard
+    with mutation_mode(dry_run=guard), pytest.raises(manager.ManagerEvidenceError):
+        manager.read_inventory(host.runner)
+    assert not host.calls
 
 
-def test_stream_capture_reads_both_pipes_under_the_bound(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(manager, "_MAX_OUTPUT", 64)
-    command = [sys.executable, "-c", "import os; os.write(1,b'a'*32); os.write(2,b'b'*32)"]
-    result = manager._stream_capture(command, 3)
-    assert (result.returncode, result.stdout, result.stderr) == (0, "a" * 32, "b" * 32)
+def test_query_preserves_utf8_and_newlines(monkeypatch: pytest.MonkeyPatch) -> None:
+    data = "é\r\n\r"
+    size = len(data.encode())
+    monkeypatch.setattr(manager, "_MAX_PROOF_OUTPUT", size)
+
+    def execute(request: StreamRequest) -> subprocess.CompletedProcess[bytes]:
+        assert request.max_output == request.max_stdout == request.max_stderr == size
+        return subprocess.CompletedProcess(request.cmd, 0, data.encode(), b"")
+
+    bus = manager._Bus(Runner(stream_fn=execute))
+    assert bus._query("call") == data
+    assert bus.window.bytes_left == 0
 
 
 @pytest.mark.parametrize(
-    ("script", "timeout", "message"),
+    ("out", "err", "message"),
     [
-        ("os.write(1,b'a'*65); time.sleep(30)", 3, "output exceeds"),
-        ("os.write(2,b'b'*65); time.sleep(30)", 3, "output exceeds"),
-        ("os.write(1,b'a'*32); os.write(2,b'b'*33); time.sleep(30)", 3, "output exceeds"),
-        ("time.sleep(30)", 0.3, "deadline"),
-        ("os.close(1); os.close(2); time.sleep(30)", 0.3, "deadline"),
+        (b"a" * 65, b"", "output exceeds"),
+        (b"", b"b" * 65, "output exceeds"),
+        (b"a" * 32, b"b" * 33, "output exceeds"),
+        (b"a" * 32, b"b" * 32, "could not query"),
+        (b"\xff", b"", "could not query"),
+        (None, b"", "deadline"),
     ],
 )
-def test_stream_capture_aborts_and_reaps_child(
-    monkeypatch: pytest.MonkeyPatch, script: str, timeout: float, message: str
+def test_query_rejects_untrusted_output(
+    monkeypatch: pytest.MonkeyPatch, out: bytes | None, err: bytes, message: str
 ) -> None:
     monkeypatch.setattr(manager, "_MAX_OUTPUT", 64)
-    kill = manager._kill_tree
-    reaped: list[int | None] = []
 
-    def observe_cleanup(child: subprocess.Popen[bytes]) -> None:
-        kill(child)
-        reaped.append(child.returncode)
-        assert child.stdout is not None and child.stdout.closed
-        assert child.stderr is not None and child.stderr.closed
+    def execute(request: StreamRequest) -> subprocess.CompletedProcess[bytes]:
+        if out is None:
+            raise subprocess.TimeoutExpired(request.cmd, request.timeout)
+        return subprocess.CompletedProcess(request.cmd, 0, out, err)
 
-    monkeypatch.setattr(manager, "_kill_tree", observe_cleanup)
-    command = [sys.executable, "-c", f"import os, time; {script}"]
     with pytest.raises(manager.ManagerEvidenceError, match=message):
-        manager._stream_capture(command, timeout)
-    assert len(reaped) == 1 and reaped[0] is not None
+        manager._Bus(Runner(stream_fn=execute))._query("call")

@@ -16,8 +16,8 @@ from unicodedata import category
 
 from lhm.core import colors
 from lhm.core.backup import (
-    _apply_access_acl,
     _fsync_dir,
+    apply_access_acl,
     backup_file,
 )
 from lhm.core.backup import (
@@ -168,7 +168,7 @@ def _atomic_write(
                 info = os.fstat(handle.fileno())
                 if (info.st_uid, info.st_gid) != owner:
                     os.fchown(handle.fileno(), *owner)
-                _apply_access_acl(handle.fileno(), None)
+                apply_access_acl(handle.fileno(), None)
                 os.fchmod(handle.fileno(), effective)
             os.fsync(handle.fileno())
         if owner is None:

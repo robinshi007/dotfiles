@@ -8,9 +8,11 @@ from unittest.mock import MagicMock, Mock, call
 import pytest
 from conftest import FakeExec
 
-from lhm import cli
+from lhm import checkers, cli, cli_query, cli_rollback
+from lhm.core import caddy_files, checks
+from lhm.core.files import locked_target
 from lhm.core.runner import Runner
-from lhm.modules import exposure
+from lhm.modules import exposure, firewall
 from lhm.modules import logging as logging_module
 
 
@@ -93,12 +95,12 @@ def test_default_ports_and_firewall_keep_legacy_json(
     monkeypatch.setattr(cli, "Runner", lambda **_kwargs: runner)
     monkeypatch.setattr(exposure, "inventory", unexpected_inventory)
     monkeypatch.setattr(
-        cli.checks,
+        checks,
         "listening_ports",
-        lambda _runner: [cli.checks.PortRecord("tcp", "LISTEN", "127.0.0.1", 80, "*", None)],
+        lambda _runner: [checks.PortRecord("tcp", "LISTEN", "127.0.0.1", 80, "*", None)],
     )
-    monkeypatch.setattr(cli.checks, "ufw_status", lambda _runner: None)
-    monkeypatch.setattr(cli.firewall_module, "caddy_ingress", lambda _runner: ())
+    monkeypatch.setattr(checks, "ufw_status", lambda _runner: None)
+    monkeypatch.setattr(firewall, "caddy_ingress", lambda _runner: ())
 
     assert cli.main(["query", "ports", "--json"]) == cli.EXIT_OK
     assert json.loads(capsys.readouterr().out) == [
@@ -116,10 +118,10 @@ def test_default_ports_and_firewall_keep_legacy_json(
 @pytest.fixture
 def logging_only_check(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(
-        cli,
+        checkers,
         "CHECKERS",
-        dict.fromkeys(cli.CHECKERS, lambda _runner: (True, "current"))
-        | {"logging": cli._check_logging},
+        dict.fromkeys(checkers.CHECKERS, lambda _runner: (True, "current"))
+        | {"logging": checkers.check_logging},
     )
 
 
@@ -224,12 +226,12 @@ def test_journald_rollback_refuses_pending_state_added_during_confirmation(
 
     def read_under_lock(path: Path) -> str | None:
         if path == marker:
-            with pytest.raises(BlockingIOError), cli.locked_target(journal_dropin):
+            with pytest.raises(BlockingIOError), locked_target(journal_dropin):
                 pytest.fail("pending state read outside the journald target lock")
         return read(path)
 
     def confirm(_plan: list[str]) -> bool:
-        with cli.locked_target(journal_dropin):
+        with locked_target(journal_dropin):
             if marker_text is None:
                 marker.mkdir()
             else:
@@ -237,8 +239,8 @@ def test_journald_rollback_refuses_pending_state_added_during_confirmation(
         return True
 
     monkeypatch.setattr(logging_module, "_read", read_under_lock)
-    monkeypatch.setattr(cli, "is_root", lambda: True)
-    monkeypatch.setattr(cli, "confirm_once", confirm)
+    monkeypatch.setattr(cli_rollback, "is_root", lambda: True)
+    monkeypatch.setattr(cli_rollback, "confirm_once", confirm)
     assert cli.main(["rollback", str(journal_dropin)]) == cli.EXIT_FAIL
     stderr = capsys.readouterr().err
     assert reason in stderr
@@ -259,7 +261,7 @@ def test_query_rejects_invalid_exposure_options(
     def unexpected_query(*_args: object, **_kwargs: object) -> int:
         pytest.fail("invalid view option reached query")
 
-    monkeypatch.setattr(cli, "_handle_query", unexpected_query)
+    monkeypatch.setattr(cli_query, "handle_query", unexpected_query)
     with pytest.raises(SystemExit) as excinfo:
         cli.main(["query", target, *options])
     assert excinfo.value.code == cli.EXIT_USAGE
@@ -291,8 +293,8 @@ def test_exposure_view_separates_unknown_evidence(
 
     monkeypatch.setattr(cli, "Runner", lambda **_kwargs: runner)
     monkeypatch.setattr(exposure, "inventory", inventory)
-    monkeypatch.setattr(cli.checks, "ufw_status", lambda _runner: None)
-    monkeypatch.setattr(cli.firewall_module, "caddy_ingress", lambda _runner: ())
+    monkeypatch.setattr(checks, "ufw_status", lambda _runner: None)
+    monkeypatch.setattr(firewall, "caddy_ingress", lambda _runner: ())
 
     command = ["query", target, "--view", "exposure"]
     assert cli.main([*command, "--json"]) == cli.EXIT_OK
@@ -346,10 +348,10 @@ def test_exposure_view_distinguishes_failed_probes_from_empty_observations(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     monkeypatch.setattr(cli, "Runner", lambda **_kwargs: runner)
-    monkeypatch.setattr(exposure.caddy, "CADDYFILE", tmp_path / "Caddyfile")
-    monkeypatch.setattr(exposure.caddy, "INSTALL_HOLD", tmp_path / "install-hold.conf")
+    monkeypatch.setattr(caddy_files, "CADDYFILE", tmp_path / "Caddyfile")
+    monkeypatch.setattr(caddy_files, "INSTALL_HOLD", tmp_path / "install-hold.conf")
     path = Mock()
-    path.lstat.return_value = Mock(st_mode=stat.S_IFSOCK, st_uid=0)
+    path.lstat.return_value = Mock(st_mode=stat.S_IFSOCK, st_uid=0, st_dev=26, st_ino=18452)
     monkeypatch.setattr(exposure, "_DOCKER_SOCKET", path)
     sock = MagicMock()
     monkeypatch.setattr(exposure.socket, "socket", Mock(return_value=sock))
@@ -361,15 +363,17 @@ def test_exposure_view_distinguishes_failed_probes_from_empty_observations(
     fake_exec.responses.extend(
         [
             (
-                f"{prefix} systemctl show --property=LoadState,ActiveState,MainPID docker.service",
+                f"{prefix} systemctl show --property=LoadState,ActiveState,SubState,MainPID,"
+                "InvocationID docker.service",
                 0,
-                "LoadState=loaded\nActiveState=active\nMainPID=123\n",
+                "LoadState=loaded\nActiveState=active\nSubState=running\nMainPID=123\n"
+                "InvocationID=7f17e671a79c4ca7b19f373523501da2\n",
                 "",
             ),
             (
-                f"{prefix} systemctl show --property=LoadState,ActiveState docker.socket",
+                f"{prefix} systemctl show --property=LoadState,ActiveState,SubState docker.socket",
                 0,
-                "LoadState=loaded\nActiveState=inactive\n",
+                "LoadState=loaded\nActiveState=inactive\nSubState=dead\n",
                 "",
             ),
             ("ufw status verbose", 1, "", "Permission denied"),

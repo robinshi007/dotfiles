@@ -162,6 +162,20 @@ def test_refuses_conflicting_primary_entries(
     assert not list(path.parent.glob("*.bak*"))
 
 
+def test_trusted_read_checks_ancestors_and_special_bits(primary: tuple[AptSecurity, Path]) -> None:
+    _, path = primary
+    snippet = path.parent / "sources.list.d/vendor.list"
+    snippet.write_bytes(b"# vendor\xff")
+    snippet.parent.chmod(0o777)
+    with pytest.raises(DistroError, match="unsafe APT source directory"):
+        migration._read(snippet)
+    snippet.parent.chmod(0o755)
+    snippet.chmod(0o1644)
+    with pytest.raises(DistroError, match="unsafe APT source file"):
+        migration._read(snippet)
+    assert migration._read(snippet, trusted=False).text == "# vendor\udcff"
+
+
 def test_sibling_stanza_and_symlink_are_refused(primary: tuple[AptSecurity, Path]) -> None:
     apt, path = primary
     sibling = path.parent / "sources.list.d/debian.sources"
@@ -427,13 +441,13 @@ def test_revalidates_complementing_snippet_after_staging(
     apt, path, base, _ = split_sources
     plan = migration.plan_primary_migration(apt)
     assert plan is not None
-    configure = files._apply_access_acl
+    configure = files.apply_access_acl
 
     def change(fd: int, acl: bytes | None) -> None:
         configure(fd, acl)
         base.chmod(0o664)
 
-    monkeypatch.setattr(files, "_apply_access_acl", change)
+    monkeypatch.setattr(files, "apply_access_acl", change)
     saved = path.with_suffix(".list.bak")
     with pytest.raises(DistroError, match=rf"unsafe APT source file: {base}.*backup at {saved}"):
         migration.apply_primary_migration(apt, plan)
@@ -699,7 +713,7 @@ def test_rechecks_original_after_temp_is_prepared(
     apt, path = primary
     plan = migration.plan_primary_migration(apt)
     assert plan is not None
-    configure = files._apply_access_acl
+    configure = files.apply_access_acl
     edited = ORIGINAL + "# concurrent change\n"
 
     def change(fd: int, acl: bytes | None) -> None:
@@ -714,7 +728,7 @@ def test_rechecks_original_after_temp_is_prepared(
             new_inode.chmod(0o644)
             new_inode.replace(path)
 
-    monkeypatch.setattr(files, "_apply_access_acl", change)
+    monkeypatch.setattr(files, "apply_access_acl", change)
     saved = path.with_suffix(".list.bak")
     with pytest.raises(DistroError, match=rf"changed since migration consent.*{saved}; no upgrade"):
         migration.apply_primary_migration(apt, plan)

@@ -10,7 +10,7 @@ from dataclasses import dataclass
 from time import monotonic_ns
 from typing import Protocol
 
-from lhm.core import app_unit
+from lhm.core import app_manager, app_unit
 
 _SYSTEMD = b"org.freedesktop.systemd1"
 _MANAGER = b"/org/freedesktop/systemd1"
@@ -105,7 +105,7 @@ class _Bus:
     def __init__(self, lib: c.CDLL, bus: c.c_void_p, unit: str) -> None:
         self.lib, self.bus = lib, bus
         self.unit = unit.encode("ascii")
-        self.unit_path = app_unit._unit_object(unit).encode("ascii")
+        self.unit_path = app_manager.unit_object(unit).encode("ascii")
         self.events: list[_Event] = []
         self.invalid = False
         self.callback = _CALLBACK(self._signal)

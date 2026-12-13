@@ -17,6 +17,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import BinaryIO
 
+from lhm.core.fs_trust import open_dir
 from lhm.core.mutations import mutations_allowed
 from lhm.core.report import Status, StepResult
 from lhm.core.runner import Runner
@@ -179,12 +180,27 @@ def _trusted(info: os.stat_result, path: Path, *, directory: bool) -> None:
         raise WatchdogError(f"untrusted SSH rollback path: {path}")
 
 
-def _trusted_path(path: Path, *, directory: bool) -> None:
+def _trusted_path(path: Path, *, directory: bool) -> os.stat_result:
     if path.anchor != "/" or ".." in path.parts:
         raise WatchdogError(f"not a canonical absolute SSH rollback path: {path}")
-    for parent in reversed(path.parents):
-        _trusted(parent.lstat(), parent, directory=True)
-    _trusted(path.lstat(), path, directory=directory)
+    parts = path.parts[1:] if directory else path.parts[1:-1]
+
+    def check(depth: int, info: os.stat_result) -> None:
+        _trusted(info, Path("/", *parts[:depth]), directory=True)
+
+    root = os.open("/", os.O_PATH | os.O_NOFOLLOW | os.O_DIRECTORY | os.O_CLOEXEC)
+    try:
+        with open_dir(root, parts, check=check, path_only=True) as (fd, info):
+            if directory:
+                return info
+            # Metadata only: an executable need not be readable.
+            leaf = os.stat(path.name, dir_fd=fd, follow_symlinks=False)
+            _trusted(leaf, path, directory=False)
+            return leaf
+    except NotADirectoryError as exc:
+        raise WatchdogError(f"untrusted SSH rollback path: {path}") from exc
+    finally:
+        os.close(root)
 
 
 def _trusted_tree(path: Path, *, source_only: bool = False) -> None:
@@ -208,12 +224,14 @@ def _state_dir(*, create: bool = False) -> Iterator[int | None]:
     if path.anchor != "/" or ".." in path.parts or not path.name:
         raise WatchdogError(f"not a canonical absolute SSH rollback path: {path}")
     try:
-        _trusted_path(path.parent, directory=True)
+        checked = _trusted_path(path.parent, directory=True)
         parent = os.open(path.parent, flags)
         try:
             ancestor = os.fstat(parent)
             _trusted(ancestor, path.parent, directory=True)
-            if not os.path.samestat(ancestor, path.parent.lstat()):
+            if not os.path.samestat(ancestor, checked) or not os.path.samestat(
+                ancestor, path.parent.lstat()
+            ):
                 raise WatchdogError("SSH rollback parent directory changed")
             if create:
                 try:
@@ -369,8 +387,8 @@ def _launcher() -> list[str]:
                 raise WatchdogError(f"unsafe systemd argument: {path}")
         _trusted_path(_PYTHON_ROOT, directory=True)
         _trusted_tree(_PYTHON_ROOT)
-        _trusted_path(_PYTHON, directory=False)
-        if not _PYTHON.stat().st_mode & stat.S_IXUSR:
+        executable = _trusted_path(_PYTHON, directory=False)
+        if not executable.st_mode & stat.S_IXUSR:
             raise WatchdogError(f"not executable: {_PYTHON}")
         _trusted_path(_PACKAGE, directory=True)
         _trusted_tree(_PACKAGE, source_only=True)
@@ -944,7 +962,7 @@ def main(op: str, txid: str) -> int:
     """Only the isolated bootstrap calls this entry point."""
     if op not in {"probe", "expire"} or not _ID.fullmatch(txid):
         return 64
-    from lhm.modules.ssh import expire_watchdog
+    from lhm.modules.ssh_recovery import expire_watchdog
 
     if op == "probe":
         if not callable(expire_watchdog):

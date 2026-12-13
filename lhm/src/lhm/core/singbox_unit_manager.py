@@ -1,10 +1,7 @@
 """Bounded PID 1 unit evidence for the separate sing-box disk and identity proof."""
 
 import json
-import os
 import re
-import selectors
-import subprocess
 from collections.abc import Collection, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -12,7 +9,7 @@ from dataclasses import dataclass, replace
 from pathlib import PurePosixPath
 from time import monotonic
 
-from lhm.core.runner import Runner, _default_exec, _kill_tree
+from lhm.core.runner import Runner, StreamError
 
 _BUS = "org.freedesktop.systemd1"
 _MANAGER = "/org/freedesktop/systemd1"
@@ -257,54 +254,6 @@ def _time_left(deadline: float) -> float:
     return remaining
 
 
-def _stream_capture(
-    argv: list[str], timeout: float | None, *, max_output: int | None = None
-) -> subprocess.CompletedProcess[str]:
-    if timeout is None:
-        raise ManagerEvidenceError("PID 1 unit evidence requires a deadline")
-    deadline = monotonic() + timeout
-    proc = subprocess.Popen(
-        argv,
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        start_new_session=True,
-    )
-    assert proc.stdout is not None and proc.stderr is not None
-    buffers = (bytearray(), bytearray())
-    budget = _MAX_OUTPUT if max_output is None else max_output
-    try:
-        with selectors.DefaultSelector() as pipes:
-            pipes.register(proc.stdout, selectors.EVENT_READ, buffers[0])
-            pipes.register(proc.stderr, selectors.EVENT_READ, buffers[1])
-            while pipes.get_map():
-                events = pipes.select(_time_left(deadline))
-                if not events:
-                    raise ManagerEvidenceError("PID 1 unit evidence deadline exceeded")
-                for key, _ in events:
-                    chunk = os.read(key.fd, min(65536, budget + 1))
-                    if not chunk:
-                        pipes.unregister(key.fileobj)
-                    elif len(chunk) > budget:
-                        raise ManagerEvidenceError("PID 1 unit evidence output exceeds its bound")
-                    else:
-                        key.data.extend(chunk)
-                        budget -= len(chunk)
-        try:
-            result = proc.wait(timeout=_time_left(deadline))
-        except subprocess.TimeoutExpired:
-            raise ManagerEvidenceError("PID 1 unit evidence deadline exceeded") from None
-    except BaseException:
-        _kill_tree(proc)
-        raise
-    finally:
-        proc.stdout.close()
-        proc.stderr.close()
-    return subprocess.CompletedProcess(
-        argv, result, buffers[0].decode("utf-8"), buffers[1].decode("utf-8")
-    )
-
-
 @dataclass
 class _ProofWindow:
     deadline: float
@@ -356,12 +305,7 @@ class _Bus:
         self.window = _ACTIVE_PROOF.get() or _ProofWindow(
             monotonic() + timeout, _MAX_PROOF_OUTPUT, _MAX_PROOF_CALLS
         )
-        # Keep the explicit exec_fn test seam, but never use unbounded capture in production.
-        execute = self._capture if runner.exec_fn is _default_exec else runner.exec_fn
-        self.runner = replace(runner, exec_fn=execute, history=[], planned=[], verbose=False)
-
-    def _capture(self, argv: list[str], timeout: float | None) -> subprocess.CompletedProcess[str]:
-        return _stream_capture(argv, timeout, max_output=min(_MAX_OUTPUT, self.window.bytes_left))
+        self.runner = replace(runner, history=[], planned=[], verbose=False)
 
     def check_deadline(self) -> float:
         return _time_left(self.window.deadline)
@@ -374,8 +318,9 @@ class _Bus:
         self.window.calls_left -= 1
         call_deadline = min(monotonic() + _CALL_TIMEOUT, self.window.deadline)
         timeout = min(_CALL_TIMEOUT, _time_left(call_deadline))
+        limit = min(_MAX_OUTPUT, self.window.bytes_left)
         try:
-            result = self.runner.run(
+            result = self.runner.stream(
                 [
                     "/usr/bin/env",
                     "-i",
@@ -389,23 +334,25 @@ class _Bus:
                 ],
                 check=False,
                 timeout=timeout,
-                preserve_newlines=True,
+                max_stdout=limit,
+                max_stderr=limit,
+                max_output=limit,
             )
-        except ManagerEvidenceError:
-            raise
-        except subprocess.TimeoutExpired:
-            raise ManagerEvidenceError("PID 1 unit evidence deadline exceeded") from None
-        except (OSError, ValueError):
+        except StreamError as exc:
+            if str(exc) == "stream timeout":
+                raise ManagerEvidenceError("PID 1 unit evidence deadline exceeded") from None
+            if str(exc) == "stream output limit exceeded":
+                raise ManagerEvidenceError("PID 1 unit evidence output exceeds its bound") from None
             raise ManagerEvidenceError("could not query PID 1 unit evidence") from None
         _time_left(call_deadline)
         self.runner.history.clear()
-        size = len(result.stdout.encode("utf-8")) + len(result.stderr.encode("utf-8"))
-        if size > min(_MAX_OUTPUT, self.window.bytes_left):
-            raise ManagerEvidenceError("PID 1 unit evidence output exceeds its bound")
-        self.window.bytes_left -= size
+        self.window.bytes_left -= len(result.stdout) + len(result.stderr)
         if not result.ok or result.stderr:
             raise ManagerEvidenceError("could not query PID 1 unit evidence")
-        return result.stdout
+        try:
+            return result.stdout.decode("utf-8")
+        except UnicodeDecodeError:
+            raise ManagerEvidenceError("could not query PID 1 unit evidence") from None
 
     def call(
         self, dest: str, path: str, interface: str, method: str, signature: str, *args: str

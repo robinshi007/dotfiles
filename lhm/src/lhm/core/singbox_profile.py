@@ -141,10 +141,6 @@ def _websocket_profile(inbounds: list[object]) -> tuple[dict[str, str], set[str]
     return paths, credentials
 
 
-def _proxy_paths(inbounds: list[object]) -> dict[str, str]:
-    return _websocket_profile(inbounds)[0]
-
-
 def _pairs(pairs: list[tuple[str, object]]) -> dict[str, object]:
     obj: dict[str, object] = {}
     for key, value in pairs:
@@ -233,7 +229,7 @@ def _parse_reality(
 
 def _parse_inbounds(
     inbounds: list[object], public_key: str | None = None
-) -> tuple[tuple[str, str], set[str], RealityFields | None]:
+) -> tuple[dict[str, str], set[str], RealityFields | None]:
     ws: list[object] = []
     reality: dict[str, object] | None = None
     tags: set[str] = set()
@@ -260,20 +256,32 @@ def _parse_inbounds(
     for path in paths.values():
         credentials.update((path, path[1:]))
     return (
-        (paths["vless"], paths["trojan"]),
+        paths,
         credentials,
         _parse_reality(reality, credentials, public_key) if reality is not None else None,
     )
 
 
+def parse_proxy_inbounds(
+    inbounds: list[object], *, managed: bool = True, public_key: str | None = None
+) -> tuple[dict[str, str], RealityFields | None]:
+    """Require the managed pair for profiles; plain services may use a WS subset."""
+    if not managed:
+        paths, _ = _websocket_profile(inbounds)
+        return paths, None
+    paths, _, reality = _parse_inbounds(inbounds, public_key)
+    return paths, reality
+
+
 def extract_paths(data: bytes) -> tuple[str, str]:
     """Return exact WS paths in VLESS, Trojan order without returning credentials."""
-    return _parse_inbounds(_load_config(data)[1])[0]
+    paths, _ = parse_proxy_inbounds(_load_config(data)[1])
+    return paths["vless"], paths["trojan"]
 
 
 def extract_reality(data: bytes, *, public_key: str | None = None) -> RealityFields | None:
     """Validate the inbound profile; refuse a purported public key matching a secret."""
-    return _parse_inbounds(_load_config(data)[1], public_key)[2]
+    return parse_proxy_inbounds(_load_config(data)[1], public_key=public_key)[1]
 
 
 def add_reality(

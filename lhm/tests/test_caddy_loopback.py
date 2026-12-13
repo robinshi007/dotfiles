@@ -5,17 +5,21 @@ import http.client
 import json
 import os
 import socket
+import stat
+import struct
 import subprocess
 from collections.abc import Iterator
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from time import monotonic, sleep
 from typing import NamedTuple
+from unittest.mock import patch
 
 import pytest
 
+from lhm.core import caddy_files, caddy_probe, caddy_runtime
+from lhm.core.caddy_config import CaddyError
 from lhm.core.runner import Runner
-from lhm.modules import caddy
 
 CAPTURE = Path(__file__).parent / "fixtures" / "caddy-2.6-loopback.json"
 SITE = "app.example.test"
@@ -38,6 +42,52 @@ def capture() -> Capture:
 
 
 @pytest.mark.parametrize(
+    ("mode", "uid_delta", "gid_delta"),
+    [
+        (stat.S_IFREG | 0o600, 0, 0),
+        (stat.S_IFSOCK | 0o660, 0, 0),
+        (stat.S_IFSOCK | 0o600, 1, 0),
+        (stat.S_IFSOCK | 0o600, 0, 1),
+    ],
+)
+def test_caller_runtime_refuses_unsafe_socket(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: int, uid_delta: int, gid_delta: int
+) -> None:
+    monkeypatch.setattr(caddy_files, "ADMIN_SOCKET", tmp_path / "admin.sock")
+    with patch.object(Path, "lstat") as metadata, patch.object(socket, "socket") as connect:
+        metadata.return_value.st_mode = mode
+        metadata.return_value.st_uid = os.geteuid() + uid_delta
+        metadata.return_value.st_gid = os.getegid() + gid_delta
+        with pytest.raises(CaddyError, match="unsafe lab admin socket"):
+            caddy_runtime.caller_runtime_fingerprint(123)
+        connect.assert_not_called()
+
+
+def test_caller_runtime_checks_peer_and_returns_only_fingerprint(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capture: Capture
+) -> None:
+    admin = tmp_path / "admin.sock"
+    monkeypatch.setattr(caddy_files, "ADMIN_SOCKET", admin)
+    with (
+        patch.object(Path, "lstat", autospec=True) as metadata,
+        patch.object(socket, "socket") as sock,
+    ):
+        metadata.return_value.st_mode = stat.S_IFSOCK | 0o600
+        metadata.return_value.st_uid = os.geteuid()
+        metadata.return_value.st_gid = os.getegid()
+        conn = sock.return_value.__enter__.return_value
+        conn.getsockopt.return_value = struct.pack("3i", 123, os.geteuid(), os.getegid())
+        with pytest.raises(CaddyError, match="not owned"):
+            caddy_runtime.caller_runtime_fingerprint(124)
+        conn.sendall.assert_not_called()
+        conn.recv.side_effect = [b"HTTP/1.0 200 OK\r\n\r\n" + capture.runtime.encode(), b""]
+        digest = caddy_runtime.caller_runtime_fingerprint(123)
+        metadata.assert_called_with(admin)
+        conn.connect.assert_called_with(str(admin))
+        assert digest == caddy_runtime.config_fingerprint(capture.adapted)
+
+
+@pytest.mark.parametrize(
     ("old", "new"),
     [
         ('"status_code":308', '"status_code":307'),
@@ -50,7 +100,7 @@ def capture() -> Capture:
 def test_runtime_comparator_rejects_drift_in_caddy_capture(
     monkeypatch: pytest.MonkeyPatch, capture: Capture, old: str, new: str
 ) -> None:
-    def execute(cmd: list[str], timeout: float) -> subprocess.CompletedProcess[str]:
+    def execute(cmd: list[str], timeout: float | None) -> subprocess.CompletedProcess[str]:
         inv = "1234567890abcdef" * 2
         info = f"LoadState=loaded\nActiveState=active\nMainPID=123\nInvocationID={inv}\n"
         value = info if cmd[0] == "systemctl" else capture.adapted
@@ -61,16 +111,16 @@ def test_runtime_comparator_rejects_drift_in_caddy_capture(
         return capture.runtime
 
     runner = Runner(exec_fn=execute)
-    expected = caddy._expected(runner, Path("/tmp/lhm-caddy/Caddyfile"))
+    expected = caddy_runtime._expected(runner, Path("/tmp/lhm-caddy/Caddyfile"))
     assert capture.adapted != capture.runtime  # Caddy reorders object keys.
-    monkeypatch.setattr(caddy, "_runtime_json", read_active)
-    _, wire = caddy._verify_runtime(runner, expected)
+    monkeypatch.setattr(caddy_runtime, "_runtime_json", read_active)
+    _, wire = caddy_runtime.verify_runtime(runner, expected)
     assert wire == hashlib.sha256(capture.runtime.encode()).hexdigest()
     altered = capture.runtime.replace(old, new, 1)
     assert altered != capture.runtime
-    monkeypatch.setattr(caddy, "_runtime_json", lambda _: altered)
-    with pytest.raises(caddy.CaddyError, match="running Caddy config differs"):
-        caddy._verify_runtime(runner, expected)
+    monkeypatch.setattr(caddy_runtime, "_runtime_json", lambda _: altered)
+    with pytest.raises(CaddyError, match="running Caddy config differs"):
+        caddy_runtime.verify_runtime(runner, expected)
 
 
 def _port() -> int:
@@ -90,11 +140,13 @@ def disposable_caddy(monkeypatch: pytest.MonkeyPatch) -> Iterator[tuple[str, int
     with TemporaryDirectory(prefix="lhm-caddy-", dir="/tmp/opencode") as workspace:
         root = Path(workspace)
         config = root / "Caddyfile"
-        monkeypatch.setattr(caddy, "ADMIN_SOCKET", root / "admin.sock")
-        monkeypatch.setattr(caddy, "ACCESS_LOG", root / "access.log")
+        monkeypatch.setattr(caddy_files, "ADMIN_SOCKET", root / "admin.sock")
+        monkeypatch.setattr(caddy_runtime, "_admin_owner", lambda: (os.getuid(), os.getgid()))
+        monkeypatch.setattr(caddy_runtime, "_check_admin_ancestors", lambda: None)
+        monkeypatch.setattr(caddy_files, "ACCESS_LOG", root / "access.log")
         plain, tls = _port(), _port()
         assert plain != tls
-        rendered = caddy.desired_conf(site=SITE, upstream="127.0.0.1:19000")
+        rendered = caddy_files.desired_conf(site=SITE, upstream="127.0.0.1:19000")
         rendered = rendered.replace(
             "auto_https disable_redirects",
             f"auto_https disable_redirects\n\tskip_install_trust\n\tdefault_bind 127.0.0.1"
@@ -118,7 +170,7 @@ def disposable_caddy(monkeypatch: pytest.MonkeyPatch) -> Iterator[tuple[str, int
             )
             try:
                 deadline = monotonic() + 5
-                while not caddy.ADMIN_SOCKET.is_socket():
+                while not caddy_files.ADMIN_SOCKET.is_socket():
                     assert proc.poll() is None and monotonic() < deadline
                     sleep(0.025)
                 yield adapted, proc.pid, plain
@@ -136,17 +188,17 @@ def test_real_caddy_runtime_and_redirects_on_loopback(
     capture: Capture,
 ) -> None:
     adapted, pid, port = disposable_caddy
-    runtime = caddy._runtime_json(pid)
-    assert caddy._fingerprint(runtime) == caddy._fingerprint(adapted)
-    with pytest.raises(caddy.CaddyError, match="not owned"):
-        caddy._runtime_json(pid + 1)
+    runtime = caddy_runtime._runtime_json(pid)
+    assert caddy_runtime.config_fingerprint(runtime) == caddy_runtime.config_fingerprint(adapted)
+    with pytest.raises(CaddyError, match="not owned"):
+        caddy_runtime._runtime_json(pid + 1)
 
-    def local_redirect(cmd: list[str], timeout: float) -> subprocess.CompletedProcess[str]:
+    def local_redirect(cmd: list[str], timeout: float | None) -> subprocess.CompletedProcess[str]:
         assert cmd[0] == "curl" and "--ipv4" in cmd and cmd[-1].startswith("http://127.0.0.1/")
         url = cmd[-1].replace("http://127.0.0.1/", f"http://127.0.0.1:{port}/", 1)
         return subprocess.run([*cmd[:-1], url], text=True, capture_output=True, timeout=timeout)
 
-    caddy._verify_route(Runner(exec_fn=local_redirect), SITE)
+    caddy_probe.verify_route(Runner(exec_fn=local_redirect), SITE)
     for case in capture.requests:
         conn = http.client.HTTPConnection("127.0.0.1", port, timeout=3)
         try:

@@ -1,4 +1,4 @@
-"""Read a single-site WAF policy and compare trusted observations; no enforcement."""
+"""Read a single-site WAF policy; no enforcement."""
 
 import hashlib
 import json
@@ -6,17 +6,16 @@ import os
 import re
 import socket
 from dataclasses import dataclass
-from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Literal
 
 from lhm.core import maintenance
+from lhm.core.fs_trust import open_regular
 
 POLICY_PATH = Path("/etc/lhm/waf.json")
 APPSEC_ADDRESS = "127.0.0.1:7422"
 # The Caddy setup commonly uses 8080 for the application upstream.
 LAPI_ADDRESS = "127.0.0.1:8081"
-EVIDENCE_MAX_AGE = timedelta(minutes=1)
 _MAX_POLICY_BYTES = 16_384
 _MAX_INT64 = 2**63 - 1
 _MAX_WINDOW_SECONDS = _MAX_INT64 // 1_000_000_000
@@ -37,8 +36,6 @@ _REQUIRED = {
     "artifact_sha256",
     "expected_modules",
 }
-
-WafStatus = Literal["missing", "stale", "mismatched", "unverifiable", "evidence-match"]
 
 
 class PolicyError(ValueError):
@@ -117,13 +114,9 @@ class WafPolicy:
             raise PolicyError("WAF policy requires distinct expected module IDs")
         object.__setattr__(self, "expected_modules", tuple(sorted(self.expected_modules)))
 
-    def matches(self, *, site: str, path: str, method: str) -> bool:
-        """Compare a canonical hostname and raw path (not decoded, excluding the query)."""
-        return (site, path, method) == (self.site, self.route, self.method)
-
     @property
     def fingerprint(self) -> str:
-        """Bind evidence to all effective policy inputs, including fixed listeners."""
+        """Bind the lab candidate to all effective policy inputs, including fixed listeners."""
         values = (
             self.version,
             self.site,
@@ -183,11 +176,15 @@ def _read_policy(parent: int, name: str) -> bytes | None:
         return None
     if not maintenance._trusted_file(named):
         raise PolicyError("untrusted WAF policy file")
-    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
-    with os.fdopen(os.open(name, flags, dir_fd=parent), "rb") as handle:
-        opened = os.fstat(handle.fileno())
+
+    def check(opened: os.stat_result) -> None:
         if not os.path.samestat(named, opened) or not maintenance._trusted_file(opened):
             raise PolicyError("untrusted WAF policy file")
+
+    with (
+        open_regular(parent, name, check=check) as (fd, opened),
+        os.fdopen(fd, "rb", closefd=False) as handle,
+    ):
         data = handle.read(_MAX_POLICY_BYTES + 1)
         after = os.stat(name, dir_fd=parent, follow_symlinks=False)
         if not os.path.samestat(opened, after) or opened.st_ctime_ns != after.st_ctime_ns:
@@ -205,51 +202,3 @@ def read_policy(path: Path = POLICY_PATH) -> WafPolicy | None:
     except (OSError, ValueError):
         raise PolicyError("cannot safely read WAF policy") from None
     return None if data is None else _decode(data)
-
-
-@dataclass(frozen=True, kw_only=True, repr=False)
-class WafEvidence:
-    """Measurements from a trusted runtime observer, never from policy JSON.
-
-    The observer must verify live provenance and policy identity before setting
-    verified; copying expected values or inspecting disk configuration is not verification.
-    """
-
-    observed_at: datetime
-    policy_fingerprint: str
-    artifact_sha256: str
-    modules: tuple[str, ...]
-    verified: bool = False
-
-
-def evidence_status(
-    policy: WafPolicy | None, evidence: WafEvidence | None, *, now: datetime
-) -> WafStatus:
-    """Compare recent, policy-bound observations; a match never proves protection."""
-    if policy is None or evidence is None:
-        return "missing"
-    if (
-        evidence.verified is not True
-        or not _digest(evidence.policy_fingerprint)
-        or not _digest(evidence.artifact_sha256)
-        or not _modules(evidence.modules)
-    ):
-        return "unverifiable"
-    try:
-        observed_at = evidence.observed_at
-        if now.utcoffset() is None or observed_at.utcoffset() is None:
-            return "unverifiable"
-        age = now.astimezone(UTC) - observed_at.astimezone(UTC)
-    except (AttributeError, OverflowError, TypeError, ValueError):
-        return "unverifiable"
-    if age < timedelta(0):
-        return "unverifiable"
-    if age >= EVIDENCE_MAX_AGE:
-        return "stale"
-    if (
-        evidence.policy_fingerprint != policy.fingerprint
-        or evidence.artifact_sha256 != policy.artifact_sha256
-        or tuple(sorted(evidence.modules)) != policy.expected_modules
-    ):
-        return "mismatched"
-    return "evidence-match"

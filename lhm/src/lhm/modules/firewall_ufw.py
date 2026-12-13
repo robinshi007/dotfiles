@@ -5,13 +5,13 @@ import os
 import re
 import shlex
 import socket
-import stat
 from contextlib import ExitStack
 from dataclasses import dataclass, field, replace
 from ipaddress import IPv4Address
 from pathlib import Path
 from typing import Literal
 
+from lhm.core import fs_trust
 from lhm.core.network import Family
 from lhm.core.runner import Runner
 
@@ -113,25 +113,19 @@ def settings(runner: Runner) -> Settings | None:
 
 def _read_trusted_sysctl(path: Path) -> str | None:
     """Open a small regular file through root-owned, nonsymlink path components."""
-    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC
+
+    def trusted(info: os.stat_result) -> None:
+        if info.st_uid != 0 or info.st_mode & 0o022:
+            raise PermissionError("unsafe sysctl path")
+
     try:
         with ExitStack() as opened:
-            parent = os.open("/", flags | os.O_DIRECTORY)
-            opened.callback(os.close, parent)
-            for part in path.parts[1:-1]:
-                info = os.fstat(parent)
-                if info.st_uid != 0 or info.st_mode & 0o022:
-                    return None
-                parent = os.open(part, flags | os.O_DIRECTORY, dir_fd=parent)
-                opened.callback(os.close, parent)
-            info = os.fstat(parent)
-            if info.st_uid != 0 or info.st_mode & 0o022:
-                return None
-            fd = os.open(path.name, flags | os.O_NONBLOCK, dir_fd=parent)
-            opened.callback(os.close, fd)
-            info = os.fstat(fd)
-            if not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022:
-                return None
+            root = os.open("/", os.O_RDONLY | os.O_NOFOLLOW | os.O_DIRECTORY | os.O_CLOEXEC)
+            opened.callback(os.close, root)
+            parent, _ = opened.enter_context(
+                fs_trust.open_dir(root, path.parts[1:-1], check=lambda _, st: trusted(st))
+            )
+            fd, _ = opened.enter_context(fs_trust.open_regular(parent, path.name, check=trusted))
             with os.fdopen(fd, "rb", closefd=False) as handle:
                 raw = handle.read(_SYSCTL_MAX_BYTES + 1)
             if len(raw) <= _SYSCTL_MAX_BYTES:
@@ -511,10 +505,9 @@ def audit_runtime_rule(
     if user is None:
         if family == 4 and (baseline := _without_ipv4_reject_prefix(table)) is not None:
             user = _active_user_chain(baseline, family)
-            if (
-                user is not None
-                and user_coverage(user, [rule], safe_logging_chain=safe_log) == {rule}
-            ):
+            if user is not None and user_coverage(user, [rule], safe_logging_chain=safe_log) == {
+                rule
+            }:
                 return "allowed-with-restrictions"
         # An exception can prove the underlying allow, never missing/denied drift.
         return None

@@ -1,6 +1,7 @@
 """Audit module: auditd, /etc/audit/rules.d/99-lhm.rules and augenrules."""
 
 from pathlib import Path
+from typing import TypedDict
 
 from lhm.core.checks import probe_service
 from lhm.core.confirm import confirm_once
@@ -63,9 +64,7 @@ def apply_audit(runner: Runner) -> list[StepResult]:
     skip_load = not file_needed and active
 
     plan = ["Plan (audit):"]
-    plan.append(
-        f"  - install {PACKAGE}" if not installed else f"  - {PACKAGE} already installed"
-    )
+    plan.append(f"  - install {PACKAGE}" if not installed else f"  - {PACKAGE} already installed")
     plan.append(
         f"  - write {RULES_DROPIN} (backup existing file)"
         if file_needed
@@ -174,7 +173,17 @@ def apply_audit(runner: Runner) -> list[StepResult]:
     return results
 
 
-def inspect(runner: Runner, *, probe_package: bool = True) -> dict[str, object]:
+class _Inspection(TypedDict):
+    package: str
+    installed: bool | None
+    active: bool | None
+    rules: str
+    rules_current: bool
+    immutable: bool
+    auditctl_status: str
+
+
+def inspect(runner: Runner, *, probe_package: bool = True) -> _Inspection:
     """Read-only state used by ``query audit`` and ``check``."""
     try:
         installed = AptBackend(runner).pkg_installed(PACKAGE) if probe_package else None

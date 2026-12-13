@@ -3,10 +3,12 @@ import json
 import os
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Literal
 
 import pytest
 
 from lhm.modules import docker_policy as policy
+from lhm.modules.exposure import DockerPort, Inventory
 
 
 def _rule(**changes: object) -> dict[str, object]:
@@ -24,7 +26,9 @@ def _payload(*rules: dict[str, object], version: object = 1) -> bytes:
     return json.dumps({"version": version, "rules": rules}).encode()
 
 
-def _publication(ip: str = "192.0.2.10", port: int = 8443, proto: str = "tcp") -> dict:
+def _publication(
+    ip: str = "192.0.2.10", port: int = 8443, proto: Literal["tcp", "udp"] = "tcp"
+) -> DockerPort:
     return {
         "container_port": 443,
         "proto": proto,
@@ -39,13 +43,17 @@ def _publication(ip: str = "192.0.2.10", port: int = 8443, proto: str = "tcp") -
     }
 
 
-def _inventory() -> dict:
+def _inventory() -> Inventory:
     return {
+        "listeners_status": "unknown",
+        "listeners": [],
+        "caddy": {},
+        "internet_reachability": "unknown",
         "docker": {
             "status": "observed",
             "firewall_backend": "iptables",
             "routing": "nat_only",
-            "containers": [{"networking": "bridge", "ports": [_publication()]}],
+            "containers": [{"name": None, "networking": "bridge", "ports": [_publication()]}],
         },
         "firewall": {
             "docker_user": {"ipv4": "observed", "ipv6": "absent"},
@@ -148,6 +156,152 @@ def trusted_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     return root
 
 
+@pytest.mark.parametrize(
+    ("ports", "count", "diagnostic"),
+    [
+        ([_publication()], 1, "bridge_publication_unverified"),
+        ([_publication(port=443)], 0, "no_exact_publication"),
+        ([_publication("0.0.0.0")], 0, "wildcard_publication"),
+        ([_publication(), _publication()], 2, "ambiguous_publication"),
+    ],
+)
+def test_offline_claims_never_prove_prerequisites(
+    trusted_dir: Path, ports: list[DockerPort], count: int, diagnostic: str
+) -> None:
+    report = _inventory()
+    report["docker"]["containers"] = [
+        {"name": str(i), "networking": "bridge", "ports": [port]} for i, port in enumerate(ports)
+    ]
+    path = trusted_dir / "report.json"
+    path.write_text(json.dumps(report))
+    path.chmod(0o600)
+    preview = policy.plan(policy.parse_policy(_payload(_rule())), policy.load_exposure(path))
+    assert preview["status"] == "blocked"
+    assert preview["enforcement_verified"] is False
+    assert preview["internet_reachability"] == "unknown"
+    [rule] = preview["rules"]
+    assert rule["matched_publications"] == count
+    assert {
+        diagnostic,
+        "docker_inventory_unverified",
+        "local_interface_ip_unverified",
+        "nat_only_routing_unverified",
+        "forward_hook_unverified",
+        "firewall_backend_unverified",
+    } <= set(rule["blockers"])
+
+
+@pytest.mark.parametrize("status", ["absent", "missing"])
+def test_offline_unavailable_docker_requires_empty_containers(
+    trusted_dir: Path, status: Literal["absent", "missing"]
+) -> None:
+    report = _inventory()
+    report["docker"]["status"] = status
+    path = trusted_dir / "snapshot.json"
+    path.touch(mode=0o600)
+    path.write_text(json.dumps(report))
+    with pytest.raises(policy.PolicyError):
+        policy.load_exposure(path)
+    report["docker"]["containers"] = []
+    path.write_text(json.dumps(report))
+    assert not policy.load_exposure(path)["docker"]["containers"]
+
+
+def test_offline_partial_inventory(trusted_dir: Path) -> None:
+    report = _inventory()
+    report["docker"]["containers"][0]["networking"] = "unknown"
+    path = trusted_dir / "snapshot.json"
+    path.touch(mode=0o600)
+    path.write_text(json.dumps(report))
+    with pytest.raises(policy.PolicyError):
+        policy.load_exposure(path)
+    for status in ("unknown", "permission_denied"):
+        report["docker"]["status"] = status
+        path.write_text(json.dumps(report))
+        snapshot = policy.load_exposure(path)
+        assert snapshot["docker"]["status"] == "unknown"
+        assert snapshot["docker"]["containers"][0]["ports"] == [_publication()]
+
+
+def test_offline_binding_identity(trusted_dir: Path) -> None:
+    report = _inventory()
+    container = report["docker"]["containers"][0]
+    path = trusted_dir / "snapshot.json"
+    path.touch(mode=0o600)
+    exposed = DockerPort(container_port=443, proto="tcp", kind="exposed_only", host=None)
+    v6 = _publication("2001:db8::1")
+    other_target = _publication("2001:db8::1")
+    other_target["container_port"] = 444
+    for ports in (
+        [exposed, v6],
+        [v6, exposed],
+        [v6, _publication("[2001:0DB8:0:0:0:0:0:1]")],
+        [v6, other_target],
+    ):
+        container["ports"] = ports
+        path.write_text(json.dumps(report))
+        with pytest.raises(policy.PolicyError):
+            policy.load_exposure(path)
+    container["ports"] = [
+        v6,
+        _publication("2001:db8::2"),
+        _publication("2001:db8::1", port=8444),
+        _publication("2001:db8::1", proto="udp"),
+        DockerPort(container_port=443, proto="tcp", kind="routing_unknown", host=None),
+        DockerPort(container_port=444, proto="tcp", kind="exposed_only", host=None),
+    ]
+    path.write_text(json.dumps(report))
+    assert policy.load_exposure(path)["docker"]["containers"][0]["ports"] == container["ports"]
+    container["ports"] = [exposed, _publication(proto="udp")]
+    path.write_text(json.dumps(report))
+    assert policy.load_exposure(path)["docker"]["containers"][0]["ports"] == container["ports"]
+
+
+def test_invalid_offline_reports(trusted_dir: Path) -> None:
+    path = trusted_dir / "report.json"
+    path.touch(mode=0o600)
+    report = _inventory()
+    docker = report["docker"]
+    [container] = docker["containers"]
+    [port] = container["ports"]
+    host = port["host"]
+    assert host is not None
+    for bad in (
+        b"\xff",
+        b'{"docker":null,' + json.dumps(report).encode()[1:],
+        b" " * 1_048_576 + json.dumps(report).encode(),
+        json.dumps({**report, "version": 2}).encode(),
+        json.dumps({**report, "docker": {**docker, "containers": [container] * 33}}).encode(),
+    ):
+        path.write_bytes(bad)
+        with pytest.raises(policy.PolicyError):
+            policy.load_exposure(path)
+    for ports in (
+        None,
+        [port] * 257,
+        [port, port],
+        [{**port, "kind": "unsupported"}],
+        [{**port, "container_port": True}],
+        [{**port, "host": None}],
+        [{**port, "kind": "exposed_only"}],
+        *[
+            [{**port, "host": {**host, key: value}}]
+            for key, value in (
+                ("address", "bad"),
+                ("port", False),
+                ("family", "ipv6"),
+                ("scope", "wildcard"),
+                ("proto", "udp"),
+                ("extra", 0),
+            )
+        ],
+    ):
+        bad_container = {**container, "ports": ports}
+        path.write_text(json.dumps({**report, "docker": {**docker, "containers": [bad_container]}}))
+        with pytest.raises(policy.PolicyError):
+            policy.load_exposure(path)
+
+
 def test_file_loader_requires_trusted_regular_file(trusted_dir: Path) -> None:
     conf = trusted_dir / "policy.json"
     conf.write_bytes(_payload(_rule()))
@@ -172,6 +326,32 @@ def test_file_loader_requires_trusted_regular_file(trusted_dir: Path) -> None:
         policy.load_policy(conf)
 
 
+@pytest.mark.skipif(os.geteuid() == 0, reason="root bypasses directory read permissions")
+def test_file_loader_traverses_search_only_ancestor(
+    trusted_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ancestor = trusted_dir / "search-only"
+    ancestor.mkdir()
+    path = ancestor / "policy.json"
+    path.write_bytes(_payload(_rule()))
+    path.chmod(0o600)
+    # The fixture's rglob needs directory read access; reopen the pin without listing.
+    monkeypatch.setattr(
+        policy, "_reopen_pinned", lambda fd, _: os.open(f"/proc/self/fd/{fd}", os.O_RDONLY)
+    )
+    ancestor.chmod(0o711)
+    expected = policy.parse_policy(path.read_bytes())
+    assert policy.load_policy(path) == expected
+    # As the scratch owner, remove our own read bit to exercise a 0711 non-owner's access.
+    ancestor.chmod(0o111)
+    try:
+        with pytest.raises(PermissionError):
+            os.listdir(ancestor)
+        assert policy.load_policy(path) == expected
+    finally:
+        ancestor.chmod(0o700)
+
+
 def test_file_loader_rejects_symlinked_ancestor(trusted_dir: Path) -> None:
     subdir = trusted_dir / "subdir"
     subdir.mkdir(mode=0o700)
@@ -181,6 +361,29 @@ def test_file_loader_rejects_symlinked_ancestor(trusted_dir: Path) -> None:
     alias.symlink_to(subdir, target_is_directory=True)
     with pytest.raises(policy.PolicyError):
         policy.load_policy(alias / conf.name)
+
+
+def test_file_loader_rejects_directory_swap_before_open(
+    trusted_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    parent = trusted_dir / "policy-parent"
+    replacement = trusted_dir / "replacement"
+    for directory in (parent, replacement):
+        directory.mkdir(mode=0o700)
+        (directory / "policy.json").write_bytes(_payload(_rule()))
+    actual_open = os.open
+
+    def swap(name: Path | str, flags: int, *, dir_fd: int | None = None) -> int:
+        if name == parent.name:
+            parent.rename(trusted_dir / "old")
+            replacement.rename(parent)
+        assert name != "policy.json", "a replaced ancestor must block the leaf open"
+        return actual_open(name, flags, dir_fd=dir_fd)
+
+    monkeypatch.setattr(os, "open", swap)
+    with pytest.raises(policy.PolicyError, match="cannot safely read"):
+        policy.load_policy(parent / "policy.json")
+    assert (trusted_dir / "old").is_dir()
 
 
 def test_file_loader_rejects_public_ancestor_above_private_child(trusted_dir: Path) -> None:
@@ -234,9 +437,7 @@ def test_file_loader_checks_open_fd_filesystem_before_read(
     monkeypatch.setattr(policy.os, "fdopen", forbid_reader)
     with pytest.raises(policy.PolicyError, match="filesystem type"):
         policy.load_policy(path)
-    with pytest.raises(policy.PolicyError, match="filesystem type"):
-        policy.load_inventory(path)
-    assert len(checked) == 2
+    assert len(checked) == 1
     with pytest.raises(OSError):
         os.fstat(checked[-1])
 
@@ -383,14 +584,28 @@ def test_linux_filesystem_probe_uses_fstatfs_on_given_fd(
             policy._filesystem_type(321)
 
 
-def test_optional_inventory_loader_rejects_duplicate_keys(trusted_dir: Path) -> None:
-    snapshot = trusted_dir / "snapshot.json"
-    snapshot.write_text(json.dumps(_inventory()))
-    snapshot.chmod(0o600)
-    assert policy.load_inventory(snapshot) == _inventory()
-    snapshot.write_text('{"docker":{"routing":"nat_only","routing":"routed"}}')
-    with pytest.raises(policy.PolicyError, match="duplicate"):
-        policy.load_inventory(snapshot)
+@pytest.mark.parametrize(
+    "invalid",
+    [
+        None,
+        {"kind": "exposed_only"},
+        {**_publication(), "container_port": True},
+        _publication("192.0.2.10%eth0"),
+        _publication(port=True),
+        {
+            **_publication(),
+            "proto": "unknown",
+            "host": {**(_publication()["host"] or {}), "proto": "unknown"},
+        },
+    ],
+)
+def test_malformed_sibling_blocks_valid_publication(invalid: object) -> None:
+    # Deliberately corrupt decoded external JSON, not a typed DockerPort.
+    inventory = json.loads(json.dumps(_inventory()))
+    inventory["docker"]["containers"][0]["ports"].append(invalid)
+    report = policy.plan(policy.parse_policy(_payload(_rule())), inventory)
+    assert report["rules"][0]["matched_publications"] == 1
+    assert report["rules"][0]["blockers"] == ["docker_inventory_unverified"]
 
 
 def test_exact_match_is_scoped_intent_only() -> None:
@@ -421,10 +636,62 @@ def test_exact_match_is_scoped_intent_only() -> None:
     json.dumps(report)
 
 
+def test_interface_addresses_parsed_once_per_plan(monkeypatch: pytest.MonkeyPatch) -> None:
+    rules = policy.parse_policy(_payload(_rule(), _rule(published_port=9443)))
+    inventory = _inventory()
+    inventory["docker"]["containers"][0]["ports"].append(_publication(port=9443))
+    parsed: list[object] = []
+    original = policy._ip
+
+    def track(value: object) -> policy._IP | None:
+        parsed.append(value)
+        return original(value)
+
+    monkeypatch.setattr(policy, "_ip", track)
+    assert policy.plan(rules, inventory)["status"] == "planned"
+    assert parsed == ["192.0.2.10"]
+    assert "local_interfaces" in inventory
+    inventory["local_interfaces"]["addresses"]["eth0"] = ["192.0.2.11"]
+    assert policy.plan(rules, inventory)["status"] == "blocked"
+    assert parsed == ["192.0.2.10", "192.0.2.11"]
+
+
+@pytest.mark.parametrize("mapped", ["::ffff:192.0.2.10", "[::ffff:0.0.0.0]", "::ffff:0:0"])
+def test_mapped_publication_blocks_both_families_only_on_same_port_and_proto(mapped: str) -> None:
+    inventory = _inventory()
+    inventory["docker"]["containers"][0]["ports"] += [
+        _publication(mapped),
+        _publication("2001:db8::10"),
+        _publication(port=9443),
+        _publication(proto="udp"),
+    ]
+    assert "local_interfaces" in inventory
+    inventory["local_interfaces"]["addresses"]["eth0"].append("2001:db8::10")
+    inventory["firewall"]["docker_user"]["ipv6"] = "observed"
+    inventory["firewall"]["docker_user_forward_hook"]["ipv6"] = "observed"
+    rules = policy.parse_policy(
+        _payload(
+            _rule(),
+            _rule(published_ip="2001:db8::10", source_cidrs=["2001:db8:1::/48"]),
+            _rule(published_port=9443),
+            _rule(proto="udp"),
+        )
+    )
+    report = policy.plan(rules, inventory)
+    assert report["status"] == "blocked"
+    assert [rule["blockers"] for rule in report["rules"]] == [
+        ["ambiguous_publication"],
+        ["ambiguous_publication"],
+        [],
+        [],
+    ]
+
+
 def test_ipv6_match_requires_its_own_hook_evidence() -> None:
     ip = "2001:db8::10"
     inventory = _inventory()
     inventory["docker"]["containers"][0]["ports"] = [_publication(ip)]
+    assert "local_interfaces" in inventory
     inventory["local_interfaces"]["addresses"]["eth0"] = ["2001:0db8:0:0::10"]
     rules = policy.parse_policy(_payload(_rule(published_ip=ip, source_cidrs=["2001:db8:1::/48"])))
     assert policy.plan(rules, inventory)["rules"][0]["blockers"] == ["forward_hook_unverified"]
@@ -437,6 +704,11 @@ def test_ipv6_match_requires_its_own_hook_evidence() -> None:
     ("location", "value", "blocker"),
     [
         (("local_interfaces", "status"), "unknown", "local_interface_ip_unverified"),
+        (
+            ("local_interfaces", "addresses"),
+            {"eth0": ["192.0.2.10", None]},
+            "local_interface_ip_unverified",
+        ),
         (
             ("local_interfaces", "addresses"),
             {"eth1": ["192.0.2.10"]},
@@ -457,7 +729,7 @@ def test_ipv6_match_requires_its_own_hook_evidence() -> None:
 def test_missing_or_unsupported_evidence_blocks_plan(
     location: tuple[str, str], value: object, blocker: str
 ) -> None:
-    inventory = _inventory()
+    inventory = json.loads(json.dumps(_inventory()))
     group, field = location
     inventory[group][field] = value
     report = policy.plan(policy.parse_policy(_payload(_rule())), inventory)
@@ -472,9 +744,9 @@ def test_unmatched_and_ambiguous_publication_paths_are_not_treated_as_exact() ->
     containers[0]["ports"] += [
         _publication(),
         _publication("0.0.0.0"),
-        {"kind": "routing_unknown", "host": None},
+        {"container_port": 443, "proto": "tcp", "kind": "routing_unknown", "host": None},
     ]
-    containers += [{"networking": "host", "ports": []}]
+    containers += [{"name": None, "networking": "host", "ports": []}]
     report = policy.plan(policy.parse_policy(_payload(_rule())), inventory)
     assert report["status"] == "blocked"
     assert report["rules"][0]["matched_publications"] == 2
@@ -507,6 +779,7 @@ def test_inconsistent_inventory_does_not_supply_an_exact_publication() -> None:
     rules = policy.parse_policy(_payload(_rule()))
     inventory = _inventory()
     record = inventory["docker"]["containers"][0]["ports"][0]
+    assert record["host"] is not None
     record["host"]["proto"] = "udp"
     record["host"]["address"] = "host; ignored"
     report = policy.plan(rules, inventory)
@@ -532,7 +805,7 @@ def test_inconsistent_inventory_does_not_supply_an_exact_publication() -> None:
 def test_concrete_publication_requires_consistent_family_and_scope(
     metadata: dict[str, object],
 ) -> None:
-    inventory = _inventory()
+    inventory = json.loads(json.dumps(_inventory()))
     host = inventory["docker"]["containers"][0]["ports"][0]["host"]
     host.update(metadata)
     report = policy.plan(policy.parse_policy(_payload(_rule())), inventory)
@@ -560,8 +833,8 @@ def test_concrete_publication_requires_consistent_family_and_scope(
 def test_wildcard_collides_only_with_relevant_endpoint_families(
     address: str, family: str | None, scope: str, blocked_families: set[str]
 ) -> None:
-    inventory = _inventory()
-    wildcard = _publication(address)
+    inventory = json.loads(json.dumps(_inventory()))
+    wildcard = json.loads(json.dumps(_publication(address)))
     wildcard["host"].update(family=family, scope=scope)
     inventory["docker"]["containers"][0]["ports"] += [_publication("2001:db8::10"), wildcard]
     inventory["local_interfaces"]["addresses"]["eth0"].append("2001:db8::10")

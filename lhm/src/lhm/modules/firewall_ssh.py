@@ -6,18 +6,14 @@ import sys
 from dataclasses import dataclass
 from ipaddress import IPv4Address, IPv6Address, ip_address, ip_interface
 from os import geteuid, getuid
-from pathlib import Path
-from stat import S_ISREG
 
 from lhm.core import checks, network, userkeys
 from lhm.core.runner import Runner
 from lhm.modules import ssh, ssh_auth
 from lhm.modules import ssh_session as session
 
-_SUDO = Path("/usr/bin/sudo")
 _SS = "/usr/bin/ss"
 _OWNER = re.compile(r'\("([^"]+)",pid=([1-9][0-9]*),fd=([0-9]+)\)')
-_SOCKET = re.compile(r"socket:\[([1-9][0-9]*)\]")
 type Address = IPv4Address | IPv6Address
 type Endpoint = tuple[Address, int]
 type Identity = tuple[int, int]
@@ -78,34 +74,6 @@ def _tty() -> Identity:
     return foreground_terminal()
 
 
-def _controlling_tty(proc: session._Process) -> tuple[int, int]:
-    fields = session._read(proc.fd, "stat", 4096).rpartition(b") ")[2].split()
-    return int(fields[3]), int(fields[4])
-
-
-def _socket_fds(proc: session._Process) -> set[int]:
-    directory = os.open("fd", os.O_RDONLY | os.O_DIRECTORY, dir_fd=proc.fd)
-    try:
-        sockets = set()
-        for name in os.listdir(directory):
-            match = _SOCKET.fullmatch(os.readlink(name, dir_fd=directory))
-            if match is not None:
-                sockets.add(int(match[1]))
-        return sockets
-    finally:
-        os.close(directory)
-
-
-def _trusted_binary(path: Path, proc_exe: os.stat_result) -> bool:
-    info = session.file_stat(path, follow_symlinks=False)
-    return (
-        S_ISREG(info.st_mode)
-        and info.st_uid == 0
-        and not info.st_mode & 0o022
-        and os.path.samestat(info, proc_exe)
-    )
-
-
 def _bound_sockets(runner: Runner) -> set[checks.SshEndpoint]:
     endpoints: set[checks.SshEndpoint] = set()
     for unit in ("ssh.socket", "sshd.socket"):
@@ -137,31 +105,6 @@ def _unmap(address: Address) -> Address:
     return address.ipv4_mapped or address if isinstance(address, IPv6Address) else address
 
 
-def _listener_owner(name: str, pid: int, fd: str, inode: int, netns: Identity) -> bool:
-    path = session._PROC / str(pid)
-    directory = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-    try:
-        proc = session._Process.read(directory, pid)
-        if not session._uid(directory, 0):
-            return False
-        if name != "systemd":
-            title = session._read(directory, "cmdline", 4096).partition(b"\0")[0]
-            if not re.fullmatch(rb"sshd: .+ \[listener\](?: .+)?", title) or not _trusted_binary(
-                session._SSHD["sshd"], session.file_stat("exe", dir_fd=directory)
-            ):
-                return False
-        if os.readlink(f"fd/{fd}", dir_fd=directory) != f"socket:[{inode}]":
-            return False
-        if (
-            _identity(session.file_stat("ns/net", dir_fd=directory)) != netns
-            or session._Process.read(directory, pid) != proc
-        ):
-            raise ValueError("SSH listener owner changed or is in another network namespace")
-        return True
-    finally:
-        os.close(directory)
-
-
 def _matches(bound: str, local: Address) -> bool:
     if bound == "*":
         return True  # ss renders IPv6 dual-stack wildcard as '*', IPv6-only as '[::]'.
@@ -186,10 +129,10 @@ def _owners(runner: Runner) -> dict[str, set[tuple[str, int, str]]]:
 
 
 def _live(
-    runner: Runner, monitor: session._Process, worker: session._Process, netns: Identity
+    runner: Runner, login: session.SudoTransport
 ) -> tuple[tuple[int, str, Endpoint, Endpoint], frozenset[_Listener]]:
     activated = _bound_sockets(runner)
-    monitor_sockets, worker_sockets = _socket_fds(monitor), _socket_fds(worker)
+    monitor_sockets, worker_sockets = login.socket_inodes()
     shared_sockets = monitor_sockets & worker_sockets
     session_sockets = monitor_sockets | worker_sockets
     owners = _owners(runner)
@@ -226,11 +169,10 @@ def _live(
         bind = (address, port)
         all_bindings.append((address, port, inode))
         for name, pid, fd in owners.get(local, ()):
-            daemon = name == "sshd" and pid == monitor.parent and pid > 1
             socket_unit = name == "systemd" and pid == 1 and bind in activated
-            if not daemon and not socket_unit:
+            if name != "sshd" and not socket_unit:
                 continue
-            if not _listener_owner(name, pid, fd, inode, netns):
+            if not login.owns_listener(name, pid, fd, inode):
                 continue
             if "%" in address:
                 raise ValueError("scoped SSH listeners are unsupported")
@@ -244,7 +186,7 @@ def _live(
     transport = transports[0]
     _, _, (local_ip, local_port), (peer_ip, peer_port) = transport
     local_ip, peer_ip = _unmap(local_ip), _unmap(peer_ip)
-    interfaces = network._interfaces(runner)
+    interfaces = network.read_interfaces(runner)
     assigned = {
         _unmap(ip_interface(address).ip)
         for interface in interfaces or ()
@@ -283,7 +225,8 @@ def _live(
             parsed[3],
         ) != (peer_ip, peer_port, local_ip, local_port):
             raise ValueError("SSH_CONNECTION disagrees with the authenticated TCP transport")
-    if _socket_fds(monitor) != monitor_sockets or _socket_fds(worker) != worker_sockets:
+    current = login.socket_inodes()
+    if next(current) != monitor_sockets or next(current) != worker_sockets:
         raise ValueError("SSH transport changed during verification")
     return transport, frozenset(listeners)
 
@@ -294,45 +237,16 @@ def capture(runner: Runner) -> Evidence:
         tty = _tty()
         if getuid() != 0 or geteuid() != 0:
             raise ValueError("run lhm directly with sudo from an interactive SSH login")
-        account = ssh._sudo_invoker(runner, operation="firewall changes")
+        account = ssh.sudo_invoker(runner, operation="firewall changes")
         if account is None:
             raise ValueError("a non-root sudo invoker is required")
-        boot = session._boot_id()
-        with session._ancestry(boot, account) as chain:
-            if len(chain) < 5 or not _trusted_binary(
-                _SUDO, session.file_stat("exe", dir_fd=chain[1].fd)
-            ):
-                raise ValueError("run lhm directly with sudo from an interactive SSH login")
-            monitor, worker, login = chain[-1], chain[-2], chain[-3]
-            # An SSH exec without a PTY also calls setsid(), but has no controlling tty.
-            login_tty = _controlling_tty(login)
-            if (
-                login_tty[0] != login.pid
-                or login_tty[1] == 0
-                or not any(
-                    _controlling_tty(proc) == login_tty
-                    and _trusted_binary(_SUDO, session.file_stat("exe", dir_fd=proc.fd))
-                    for proc in chain[1:-2]
-                )
-            ):
-                raise ValueError("the OpenSSH login did not allocate a controlling terminal")
-            netns = _identity((session._PROC / "1/ns/net").stat())
-            if any(
-                _identity(session.file_stat("ns/net", dir_fd=proc.fd)) != netns for proc in chain
-            ):
-                raise ValueError("SSH and firewall are not in the system network namespace")
-            transport, listeners = _live(runner, monitor, worker, netns)
+        with session.sudo_transport(account) as login:
+            transport, listeners = _live(runner, login)
             if _tty() != tty:
                 raise ValueError("foreground SSH terminal changed")
-            return Evidence(
-                boot,
-                account,
-                tuple((proc.pid, proc.tick) for proc in chain),
-                tty,
-                netns,
-                transport,
-                listeners,
-            )
+        return Evidence(
+            login.boot_id, account, login.ancestry, tty, login.netns, transport, listeners
+        )
     except (OSError, ValueError, IndexError, ssh.SshError, userkeys.UserKeysError) as exc:
         raise session.SshSessionError(f"cannot verify a live SSH recovery path: {exc}") from exc
 

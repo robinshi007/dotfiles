@@ -10,6 +10,11 @@ TEMPLATE = "ssh-hardening.conf.tmpl"
 DEFAULT_PORT = 22345
 USER_RE = re.compile(r"[a-z_][a-z0-9_-]{0,31}")
 
+
+class SshError(ValueError):
+    """Raised when the user name or public key is not acceptable."""
+
+
 # First shipped layout, before the explicit authentication and key-path settings.
 _LEGACY_TEMPLATE = """# ===== lhm ssh hardening drop-in =====
 # Managed by lhm. Remove this file to revert. sshd_config.d drop-ins take

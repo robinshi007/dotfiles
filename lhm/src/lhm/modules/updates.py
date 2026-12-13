@@ -42,7 +42,6 @@ PACKAGE = "unattended-upgrades"
 TOOLS = ("ca-certificates", "curl", "gnupg", "git", "tmux", "vim")
 HTTPS_PACKAGE = "apt-transport-https"
 NEEDRESTART = "needrestart"
-TEMPLATE = "unattended-upgrades.conf.tmpl"
 SOURCE_TEMPLATE = "apt-security.sources.tmpl"
 APT_CONF = Path("/etc/apt/apt.conf.d/51-lhm")
 CONTROL_PATH = Path("/run/lhm-apt-control")
@@ -54,19 +53,6 @@ NO_MANUAL_UPGRADE = (
 )
 PENDING_MAINTENANCE = "maintenance setup is incomplete; retry the same maintenance configuration"
 ERRORS = (CommandError, DistroError, OSError, ValueError)
-
-
-def _read_conf() -> str | None:
-    try:
-        return APT_CONF.read_text(encoding="utf-8")
-    except FileNotFoundError:
-        return None
-
-
-def desired_conf(patterns: tuple[str, ...]) -> str:
-    return render_template(TEMPLATE) + "".join(
-        f'Unattended-Upgrade::Origins-Pattern:: "{pattern}";\n' for pattern in patterns
-    )
 
 
 def _installed(runner: Runner, package: str) -> bool:
@@ -139,7 +125,7 @@ def inspect(runner: Runner, *, probe_package: bool = True) -> dict[str, object]:
         "packages": {},
         "apt_conf": str(APT_CONF),
         "apt_conf_current": None,
-        "apt_legacy_conf_current": False,
+        "apt_legacy_conf_current": None,  # Retained for JSON compatibility; no longer inspected.
         "apt_policy_security_only": None,
         "apt_legacy_policy_security_only": None,
         "apt_downloads_isolated": None,
@@ -190,29 +176,16 @@ def inspect(runner: Runner, *, probe_package: bool = True) -> dict[str, object]:
         state["security_sources"] = sorted(uris)
         if uris:
             try:
-                sites = apt.verify(uris)
+                apt.verify(uris)
                 state["security_index_verified"] = True
-                patterns = tuple(apt.release.pattern(site) for site in sites)
             except (CommandError, DistroError, OSError, ValueError) as exc:
                 state["security_source_error"] = str(exc)
                 state["security_index_verified"] = False
-                patterns = ()
-            legacy = _read_conf()
-            if legacy is not None:
-                try:
-                    _verify_policy(runner.capture(["apt-config", "dump"]), patterns)
-                    state["apt_legacy_policy_security_only"] = True
-                    state["apt_legacy_conf_current"] = legacy == desired_conf(patterns)
-                except (CommandError, DistroError, OSError, ValueError) as exc:
-                    state["apt_legacy_policy_security_only"] = False
-                    state["apt_legacy_policy_error"] = str(exc)
             try:
                 if policy_error is not None:
                     return state
                 _verify_automatic(apt, uris, policy)
                 state["apt_downloads_isolated"] = True
-                if state["apt_legacy_policy_security_only"] is False:
-                    raise DistroError(str(state["apt_legacy_policy_error"]))
                 state["apt_policy_security_only"] = True
                 state["apt_conf_current"] = True
             except PermissionError:
@@ -242,29 +215,6 @@ def _write_source(path: Path, release: Release, components: tuple[str, ...]) -> 
             components=" ".join(components),
         ),
     )
-
-
-def _verify_policy(dump: str, patterns: tuple[str, ...]) -> None:
-    effective = []
-    for line in dump.splitlines():
-        if not line.lower().startswith(
-            ("unattended-upgrade::allowed-origins", "unattended-upgrade::origins-pattern")
-        ):
-            continue
-        match = re.fullmatch(
-            r'Unattended-Upgrade::(Allowed-Origins|Origins-Pattern)(::)? "([^"]*)";',
-            line,
-            re.IGNORECASE,
-        )
-        if match is None:
-            raise DistroError("cannot verify effective unattended-upgrades origin policy")
-        name, child, value = match.groups()
-        if name.lower() == "origins-pattern" and child:
-            effective.append(value)
-        elif value:
-            raise DistroError("effective unattended-upgrades origin policy is not security-only")
-    if not patterns or sorted(effective) != sorted(patterns):
-        raise DistroError("effective unattended-upgrades origin policy is not security-only")
 
 
 def _reject_admin_exclusions(runner: Runner) -> None:
@@ -327,7 +277,7 @@ def _verify_automatic(
         verify_maintenance_timer(apt.runner, policy.calendar)
     _reject_admin_exclusions(apt.runner)
     with isolated_view(apt, uris, probe=True) as view:
-        _verify_policy(view.verify_config(), view.patterns)
+        view.verify_config()
 
 
 def _security_upgrade(
@@ -338,7 +288,7 @@ def _security_upgrade(
 ) -> None:
     with isolated_view(apt, uris, window=window) as view:
         view.refresh()
-        _verify_policy(view.verify_config(), view.patterns)
+        view.verify_config()
         _reject_admin_exclusions(apt.runner)
         view.security_upgrade()
 
@@ -647,10 +597,7 @@ class UpdatesModule:
     @staticmethod
     def _verify_configuration(apt: AptSecurity, uris: set[str]) -> None:
         with isolated_view(apt, uris, probe=True) as view:
-            _verify_policy(view.verify_config(), view.patterns)
-            if _read_conf() is not None:
-                # Keep legacy/local host policy intact and report a conflict.
-                _verify_policy(apt.runner.capture(["apt-config", "dump"]), view.patterns)
+            view.verify_config()
 
     def _configure_automatic(
         self,

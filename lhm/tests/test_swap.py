@@ -15,7 +15,7 @@ from lhm import cli
 from lhm.core.confirm import BYPASS_ENV
 from lhm.core.mutations import mutation_mode
 from lhm.core.report import Status
-from lhm.core.runner import Runner
+from lhm.core.runner import Runner, StreamRequest
 from lhm.modules import swap
 
 _GIB = 1 << 30
@@ -60,16 +60,17 @@ class Host:
             info.write(mount.encode() + b" " + target + b" rw - ext4 /dev/vda1 rw\n")
 
     def exec(self, cmd: list[str], timeout: float | None) -> subprocess.CompletedProcess[str]:
-        program = Path(cmd[4]).name
-        if program == "bash":
-            assert cmd[5:8] == ["-o", "pipefail", "-c"]
-            assert cmd[8] == (
-                '{ /usr/bin/systemctl --root="$1" --no-pager --no-legend --full list-unit-files'
-                f" 2>&1 1>&3 | /usr/bin/head -c {swap._UNITS_LIMIT + 1} >&2; }} 3>&1"
-                f" | /usr/bin/head -c {swap._UNITS_LIMIT + 1}"
-            )
-            assert cmd[9:] == ["lhm-swap-inventory", str(self.root)]
+        if cmd[0] == "/usr/bin/systemctl":
+            assert cmd[1:] == [
+                f"--root={self.root}",
+                "--no-pager",
+                "--no-legend",
+                "--full",
+                "list-unit-files",
+            ]
             program = "systemctl"
+        else:
+            program = Path(cmd[4]).name
         self.commands.append(program)
         assert timeout == {"systemctl": 20.0, "dd": 180.0}.get(program, 5.0)
         self.before(program)
@@ -113,8 +114,14 @@ class Host:
         self.after(program)
         return subprocess.CompletedProcess(cmd, self.failure.get(program, 0), stdout, stderr)
 
+    def probe(self, request: StreamRequest) -> subprocess.CompletedProcess[bytes]:
+        result = self.exec(request.cmd, request.timeout)
+        return subprocess.CompletedProcess(
+            request.cmd, result.returncode, result.stdout.encode(), result.stderr.encode()
+        )
+
     def run(self, *, dry_run: bool = False) -> list[swap.StepResult]:
-        return swap.apply(Runner(exec_fn=self.exec, dry_run=dry_run))
+        return swap.apply(Runner(exec_fn=self.exec, stream_fn=self.probe, dry_run=dry_run))
 
 
 @pytest.fixture
@@ -313,20 +320,36 @@ def test_real_offline_inventory_with_ordinary_unit_and_swap_conflict(host: Host)
     units.mkdir(parents=True)
     (units / "fixture.service").write_text("[Service]\nExecStart=/bin/true\n")
 
-    def offline_only(cmd: list[str], timeout: float | None) -> subprocess.CompletedProcess[str]:
-        assert cmd[4:8] == ["/bin/bash", "-o", "pipefail", "-c"]
-        assert 'systemctl --root="$1"' in cmd[8]
-        assert cmd[9:] == ["lhm-swap-inventory", str(host.root)]
-        assert host.root != Path("/")
-        return subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=timeout)
-
-    runner = Runner(dry_run=True, exec_fn=offline_only)
+    assert swap._SWAP.parent == host.root != Path("/")
+    runner = Runner(dry_run=True)
     assert swap.apply(runner)[0].status is Status.PLANNED
     (units / "absent.swap").write_text("[Swap]\nWhat=/absent\n")
     result = swap.apply(runner)[0]
     assert result.status is Status.FAIL
     assert "inactive or unverifiable persistent swap" in result.detail
     assert not host.target.exists()
+
+
+@pytest.mark.parametrize(
+    ("out", "err", "message"),
+    [
+        (b"fixture.service \xff -\n", b"", "invalid"),
+        (b"fixture.service static -\r", b"", "incomplete"),
+        (b"x" * (swap._UNITS_LIMIT + 1), b"", "byte limit"),
+        (b"", b"x" * (swap._UNITS_LIMIT + 1), "byte limit"),
+        (b"", b"\xff", "cannot establish"),
+    ],
+)
+def test_raw_inventory_is_fail_closed(host: Host, out: bytes, err: bytes, message: str) -> None:
+    def probe(request: StreamRequest) -> subprocess.CompletedProcess[bytes]:
+        assert request.cmd[1] == f"--root={host.root}"
+        assert request.env == {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL": "C"}
+        return subprocess.CompletedProcess(request.cmd, 0, out, err)
+
+    with mutation_mode(dry_run=True):
+        result = swap.apply(Runner(stream_fn=probe, exec_fn=host.exec))[0]
+    assert result.status is Status.FAIL and message in result.detail
+    assert not host.commands and not host.target.exists()
 
 
 @pytest.mark.parametrize(
@@ -374,13 +397,13 @@ def test_slow_unit_inventory_can_finish_within_its_own_budget(host: Host) -> Non
     host.units = "fixture.service static -\n"
     budgets: list[float | None] = []
 
-    def slow(cmd: list[str], timeout: float | None) -> subprocess.CompletedProcess[str]:
-        budgets.append(timeout)
-        if timeout is not None and timeout <= 6.345:
-            return subprocess.CompletedProcess(cmd, 124, "", "")
-        return host.exec(cmd, timeout)
+    def slow(request: StreamRequest) -> subprocess.CompletedProcess[bytes]:
+        budgets.append(request.timeout)
+        if request.timeout <= 6.345:
+            return subprocess.CompletedProcess(request.cmd, 124, b"", b"")
+        return host.probe(request)
 
-    assert swap.apply(Runner(dry_run=True, exec_fn=slow))[0].status is Status.PLANNED
+    assert swap.apply(Runner(dry_run=True, stream_fn=slow))[0].status is Status.PLANNED
     assert budgets == [20.0]
 
 
@@ -516,7 +539,9 @@ def test_cli_rejects_xfs_before_plan_skip_or_mutation(
     monkeypatch.setattr(swap, "locked_target", unexpected)
     monkeypatch.setattr(swap, "confirm_once", unexpected)
     monkeypatch.setattr(cli, "is_root", lambda: True)
-    monkeypatch.setattr(cli, "Runner", lambda **kwargs: Runner(exec_fn=host.exec, **kwargs))
+    monkeypatch.setattr(
+        cli, "Runner", lambda **kwargs: Runner(exec_fn=host.exec, stream_fn=host.probe, **kwargs)
+    )
     flags = ["--dry-run"] if dry_run else []
 
     assert cli.main(["apply", "swap", "--json", *flags]) == cli.EXIT_FAIL

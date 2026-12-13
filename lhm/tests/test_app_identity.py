@@ -535,6 +535,13 @@ def test_no_untrusted_parent_or_linked_proof_is_accepted(host: Host, kind: str) 
         inspect_identity(_APP, unit=_UNIT)
 
 
+def test_receipt_must_remain_private(host: Host) -> None:
+    host.apply()
+    host.receipt.chmod(0o640)
+    with pytest.raises(IdentityError, match="untrusted app identity input"):
+        inspect_identity(_APP, unit=_UNIT)
+
+
 def test_inspection_preserves_untrusted_passwd_diagnostic(host: Host) -> None:
     (host.etc / "passwd").chmod(0o664)
     with pytest.raises(IdentityError, match="untrusted app identity input"):

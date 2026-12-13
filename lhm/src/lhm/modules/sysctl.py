@@ -1,6 +1,7 @@
 """sysctl module: kernel hardening drop-in, reload and spot checks."""
 
 from pathlib import Path
+from typing import TypedDict
 
 from lhm.core import checks
 from lhm.core.confirm import confirm_once
@@ -51,9 +52,7 @@ def spot_values(runner: Runner) -> dict[str, str | None]:
 
 def _tolerated(stderr: str) -> bool:
     lines = [line for line in stderr.splitlines() if line.strip()]
-    return bool(lines) and all(
-        any(key in line for key in OPTIONAL_KEYS) for line in lines
-    )
+    return bool(lines) and all(any(key in line for key in OPTIONAL_KEYS) for line in lines)
 
 
 def _verify(runner: Runner) -> StepResult:
@@ -73,8 +72,10 @@ def _verify(runner: Runner) -> StepResult:
 def apply_sysctl(runner: Runner) -> list[StepResult]:
     desired = desired_conf()
     file_needed = _read_conf() != desired
-    drift = True if runner.dry_run else any(
-        spot_values(runner)[key] != want for key, want in SPOT_CHECKS.items()
+    drift = (
+        True
+        if runner.dry_run
+        else any(spot_values(runner)[key] != want for key, want in SPOT_CHECKS.items())
     )
 
     plan = ["Plan (sysctl):"]
@@ -89,8 +90,7 @@ def apply_sysctl(runner: Runner) -> list[StepResult]:
         else "  - live values already correct (skip sysctl --system)"
     )
     plan.append(
-        "  - verify kernel.kptr_restrict=2, kernel.dmesg_restrict=1, "
-        "net.ipv4.conf.all.rp_filter=1"
+        "  - verify kernel.kptr_restrict=2, kernel.dmesg_restrict=1, net.ipv4.conf.all.rp_filter=1"
     )
     plan.append(
         f"  - note: {OPTIONAL_KEYS[0]} is absent on some kernels; that warning is tolerated"
@@ -160,9 +160,20 @@ def apply_sysctl(runner: Runner) -> list[StepResult]:
     return results
 
 
-def inspect() -> dict[str, object]:
+class _SpotCheck(TypedDict):
+    want: str
+    current: str | None
+
+
+class _Inspection(TypedDict):
+    dropin: str
+    dropin_current: bool
+    spot_checks: dict[str, _SpotCheck]
+
+
+def inspect() -> _Inspection:
     """Read-only state used by ``query sysctl`` and ``check`` (no root needed)."""
-    spot = {
+    spot: dict[str, _SpotCheck] = {
         key: {"want": want, "current": checks.sysctl_value(key)}
         for key, want in SPOT_CHECKS.items()
     }

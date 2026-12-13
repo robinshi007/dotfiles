@@ -6,6 +6,14 @@ qualified LHM deployment. Its handler is `lhm_appsec_strict`
 not registered. Nothing here changes the managed Caddy configuration,
 activation gate, or production traffic.
 
+The only LHM candidate today is the pinned stock preview. Both inventories
+reject a mix of stock and strict AppSec handlers. The strict lab is unvalidated
+outside its bodyless HTTP/1 GET checks, not a second production flavor.
+Only after real disposable-VM validation and integrated qualification should
+one reviewed builder and template replace the stock target. Keep the module,
+source, replacement and artifact checks; require secure key delivery and
+verified routing parity before considering any change to the activation gate.
+
 ## Response contract
 
 The [CrowdSec protocol](https://docs.crowdsec.net/docs/appsec/protocol#response-code)
@@ -55,32 +63,33 @@ go mod download "$module@v0.15.0"
 go mod download github.com/pires/go-proxyproto@v0.15.0
 ```
 
-Then, from this directory and using the verified cache, preferably offline:
-
-```sh
-out=/absolute/path/to/a-new-trial-build-directory
-sh build.sh "$out"
-GOPROXY=off GONOPROXY=none GOSUMDB=off GOTOOLCHAIN=local go test -race ./...
-(cd "$out/src" && GOPROXY=off GONOPROXY=none GOSUMDB=off GOTOOLCHAIN=local GOWORK=off CGO_ENABLED=0 \
-    GOTMPDIR="$out/tmp" go test -mod=readonly ./lhm-trial)
-"$out/caddy" list-modules | grep -F http.handlers.lhm_appsec_strict
-```
-
 The build checks the v0.15.0 source zip SHA-256, then applies a local patch to
 the pinned bouncer (`4a6ce1d3094dbfd270fecf2a91aaab81663d0cb4`) and builds
 against Caddy v2.11.7, adding only the pinned indirect dependency needed
 by Caddy's `reverse_proxy`.
 The build fixes `linux/amd64`, `GOAMD64=v1`, disabled CGO and Go 1.27.4; it
-uses `go env GOMODCACHE`, not a machine-specific cache path. From this
-directory, verify the reviewed manifest and the reproducible build before
-staging either artifact in a VM bundle:
+uses `go env GOMODCACHE`, not a machine-specific cache path.
+
+First verify independent approval of the exact source revision and all three
+pins below. **Stop if approval is missing** (including for the current source;
+see the mismatch below). From this directory with the verified cache, preferably
+offline, run the entire block. No tests, product execution or VM staging are
+permitted unless all three hashes match exactly.
 
 ```sh
+(
+out=/absolute/path/to/a-new-trial-build-directory
+sh build.sh "$out" || exit 1
 printf '%s  %s\n' \
   7f84eeb9c2331bf8920a64ff7c0dbc95d1721a8ba2fe7174ac5c52ff418a3780 artifact-sha256.json \
   57a07bb41e7e9397a3cb9d3d24570f37d0933c2df0fef606c66bb407ffaa340a "$out/caddy" \
   f6b2f349c2972bc07bf37c780186b852b8bbaef6e8c563192b5db44497db9106 trial/Caddyfile |
-  sha256sum --check
+  sha256sum --check --strict || exit 1
+"$out/caddy" list-modules | grep -F http.handlers.lhm_appsec_strict || exit 1
+GOPROXY=off GONOPROXY=none GOSUMDB=off GOTOOLCHAIN=local go test -race ./... || exit 1
+(cd "$out/src" && GOPROXY=off GONOPROXY=none GOSUMDB=off GOTOOLCHAIN=local GOWORK=off CGO_ENABLED=0 \
+    GOTMPDIR="$out/tmp" go test -mod=readonly ./lhm-trial)
+)
 ```
 
 Do not stage a mismatch or update pins to match a replacement. Use the
@@ -93,7 +102,12 @@ allow, zero on all other cases, zero AppSec hits for rejected inbound metadata,
 and zero hits at a redirect target. It needs
 no CrowdSec services, credentials, external shell calls, or public network.
 
-In the offline Go 1.27.4 build and loopback-only checks, the Caddy binary,
+**Current build mismatch:** With Go 1.27.4, `a057d44` reproduced the approved
+Caddy SHA-256 (`57a07bb4…`). After `1048f3f` changed the idle connection pool
+in `strict.go`, two builds of the current source with the same Go 1.27.4
+produced `03d4289e…`. The current binary is refused pending independent review.
+
+In the earlier offline Go 1.27.4 build and loopback-only checks, the Caddy binary,
 artifact manifest, and trial Caddyfile matched the pinned SHA-256 digests.
 Caddy listed `http.handlers.lhm_appsec_strict`; the strict package and Caddy
 route tests passed 17 and 14 subtests, respectively. The full target VM trial

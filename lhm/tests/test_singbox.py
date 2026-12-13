@@ -11,12 +11,18 @@ from pathlib import Path
 
 import pytest
 
+from lhm.core import app_identity, singbox_service_host, singbox_startup
+from lhm.core import singbox_artifact as artifact
+from lhm.core import singbox_service as service
+from lhm.core import singbox_versions as versions
 from lhm.core.mutations import mutation_mode
 from lhm.core.report import Status
 from lhm.core.runner import Runner
 from lhm.core.singbox_artifact import SingBoxArtifact, SingBoxManifest, SingBoxRelease
 from lhm.core.singbox_service import ServiceError, ServicePlan, StartupCheckpoint
 from lhm.modules import singbox
+from lhm.modules import singbox_checks as checks
+from lhm.modules import singbox_store as store
 
 
 def _no_command(cmd: list[str], _timeout: float | None) -> subprocess.CompletedProcess[str]:
@@ -25,15 +31,15 @@ def _no_command(cmd: list[str], _timeout: float | None) -> subprocess.CompletedP
 
 @pytest.fixture
 def host(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
-    monkeypatch.setattr(singbox, "_FS_ROOT", tmp_path)
-    monkeypatch.setattr(singbox, "_ROOT_UID", os.geteuid())
-    monkeypatch.setattr(singbox, "_ROOT_GID", os.getegid())
-    monkeypatch.setattr(singbox, "CLIENT_BINARY", tmp_path / "usr/local/bin/sing-box")
+    monkeypatch.setattr(store, "FS_ROOT", tmp_path)
+    monkeypatch.setattr(store, "ROOT_UID", os.geteuid())
+    monkeypatch.setattr(store, "ROOT_GID", os.getegid())
+    monkeypatch.setattr(store, "CLIENT_BINARY", tmp_path / "usr/local/bin/sing-box")
     monkeypatch.setattr(
-        singbox, "SERVICE_BINARY", tmp_path / "usr/local/libexec/lhm/sing-box/sing-box"
+        store, "SERVICE_BINARY", tmp_path / "usr/local/libexec/lhm/sing-box/sing-box"
     )
-    monkeypatch.setattr(singbox, "UNIT_FILE", tmp_path / "etc/systemd/system/sing-box.service")
-    monkeypatch.setattr(singbox, "STATE_DIR", tmp_path / "var/lib/lhm/sing-box")
+    monkeypatch.setattr(store, "UNIT_FILE", tmp_path / "etc/systemd/system/sing-box.service")
+    monkeypatch.setattr(store, "STATE_DIR", tmp_path / "var/lib/lhm/sing-box")
     monkeypatch.setattr(singbox, "is_root", lambda: True)
     monkeypatch.setattr(singbox, "confirm_once", lambda _plan: True)
     return tmp_path
@@ -61,10 +67,11 @@ def test_dry_run_does_not_inspect_host(
     def no_effect(*_args: object, **_kwargs: object) -> None:
         pytest.fail("dry-run touched the host")
 
-    for name in ("is_root", "confirm_once", "_select", "_directory"):
+    for name in ("is_root", "confirm_once", "_select"):
         monkeypatch.setattr(singbox, name, no_effect)
-    monkeypatch.setattr(singbox.artifact, "discover_latest_stable", no_effect)
-    monkeypatch.setattr(singbox.artifact, "acquire_singbox", no_effect)
+    monkeypatch.setattr(store, "check_directory", no_effect)
+    monkeypatch.setattr(artifact, "discover_latest_stable", no_effect)
+    monkeypatch.setattr(artifact, "acquire_singbox", no_effect)
     with mutation_mode(dry_run=not runner_dry):
         (result,) = singbox.lifecycle(
             Runner(dry_run=runner_dry, exec_fn=_no_command),
@@ -86,24 +93,33 @@ def test_declined_client_install_does_not_create_lock_or_state(
 
 
 def test_foreign_client_is_not_adopted(host: Path) -> None:
-    path = singbox.CLIENT_BINARY
-    singbox._directory(path.parent, create=True)
+    path = store.CLIENT_BINARY
+    store.check_directory(path.parent, create=True)
     path.write_bytes(b"foreign executable")
     path.chmod(0o755)
     for action in ("install", "update", "uninstall"):
         (result,) = singbox.lifecycle(Runner(exec_fn=_no_command), action=action, mode="client")
         assert result.status is Status.FAIL
         assert "unmanaged" in result.detail
-        assert not singbox.STATE_DIR.exists()
+        assert not store.STATE_DIR.exists()
         assert path.read_bytes() == b"foreign executable"
 
 
 def test_client_rejects_group_writable_ancestor(host: Path) -> None:
-    singbox._directory(singbox.CLIENT_BINARY.parent, create=True)
+    store.check_directory(store.CLIENT_BINARY.parent, create=True)
     (host / "usr").chmod(0o775)
     (result,) = singbox.lifecycle(Runner(exec_fn=_no_command), action="install")
     assert result.status is Status.FAIL and "unsafe directory" in result.detail
-    assert not singbox.STATE_DIR.exists()
+    assert not store.STATE_DIR.exists()
+
+
+def test_state_creation_refuses_symlink_ancestor(host: Path) -> None:
+    target = host / "other"
+    target.mkdir()
+    (host / "var").symlink_to(target, target_is_directory=True)
+    with pytest.raises(singbox.SingboxError, match="unsafe directory"):
+        store.check_directory(store.STATE_DIR, create=True)
+    assert not list(target.iterdir())
 
 
 class Releases:
@@ -115,7 +131,7 @@ class Releases:
     def pin(self) -> SingBoxRelease:
         return SingBoxRelease(self.version, "amd64", 42, self.digest(self.version.encode()))
 
-    def discover(self) -> SingBoxRelease:
+    def discover(self, *, runner: Runner) -> SingBoxRelease:
         self.discoveries += 1
         version = self.latest or self.version
         return SingBoxRelease(version, "amd64", 42, self.digest(version.encode()), 12, 34)
@@ -125,8 +141,10 @@ class Releases:
         return hashlib.sha256(content).hexdigest()
 
     @contextmanager
-    def acquire(self, release: SingBoxRelease | None = None) -> Iterator[SingBoxArtifact]:
-        path = singbox._FS_ROOT / "verified-artifact"
+    def acquire(
+        self, release: SingBoxRelease | None, *, runner: Runner
+    ) -> Iterator[SingBoxArtifact]:
+        path = store.FS_ROOT / "verified-artifact"
         pin = release or self.pin()
         binary = pin.version.encode()
         path.write_bytes(binary)
@@ -155,9 +173,9 @@ class Releases:
 @pytest.fixture
 def releases(host: Path, monkeypatch: pytest.MonkeyPatch) -> Releases:
     fake = Releases()
-    monkeypatch.setattr(singbox.artifact, "stable_release", fake.pin)
-    monkeypatch.setattr(singbox.artifact, "discover_latest_stable", fake.discover)
-    monkeypatch.setattr(singbox.artifact, "acquire_singbox", fake.acquire)
+    monkeypatch.setattr(artifact, "stable_release", fake.pin)
+    monkeypatch.setattr(artifact, "discover_latest_stable", fake.discover)
+    monkeypatch.setattr(artifact, "acquire_singbox", fake.acquire)
     return fake
 
 
@@ -170,11 +188,11 @@ def test_client_lifecycle_uses_inference_no_service_and_one_download_per_pin(
 
     (result,) = singbox.lifecycle(runner, action="install")
     assert result.status is Status.CHANGED
-    assert singbox.CLIENT_BINARY.read_bytes() == b"1.1.0"
-    assert singbox.CLIENT_BINARY.stat().st_mode & 0o777 == 0o755
-    assert not singbox.SERVICE_BINARY.exists()
-    assert not singbox.UNIT_FILE.exists()
-    assert not (singbox._FS_ROOT / "etc").exists()
+    assert store.CLIENT_BINARY.read_bytes() == b"1.1.0"
+    assert store.CLIENT_BINARY.stat().st_mode & 0o777 == 0o755
+    assert not store.SERVICE_BINARY.exists()
+    assert not store.UNIT_FILE.exists()
+    assert not (store.FS_ROOT / "etc").exists()
 
     for action in ("install", "update"):
         (result,) = singbox.lifecycle(runner, action=action)
@@ -184,26 +202,26 @@ def test_client_lifecycle_uses_inference_no_service_and_one_download_per_pin(
     releases.version = "1.2.0"
     (result,) = singbox.lifecycle(runner, action="update")
     assert result.status is Status.CHANGED
-    assert singbox.CLIENT_BINARY.read_bytes() == b"1.2.0"
+    assert store.CLIENT_BINARY.read_bytes() == b"1.2.0"
     assert releases.downloads == 2
 
     (result,) = singbox.lifecycle(runner, action="uninstall")
     assert result.status is Status.CHANGED
-    assert not singbox.CLIENT_BINARY.exists()
-    assert not singbox._receipt_path("client").exists()
-    assert not singbox._pending("client").exists()
+    assert not store.CLIENT_BINARY.exists()
+    assert not store.receipt_path("client").exists()
+    assert not store.pending("client").exists()
 
 
 def test_client_binary_drift_is_never_replaced(releases: Releases) -> None:
     runner = Runner(exec_fn=_no_command)
     (result,) = singbox.lifecycle(runner, action="install")
     assert result.status is Status.CHANGED
-    singbox.CLIENT_BINARY.write_bytes(b"changed externally")
+    store.CLIENT_BINARY.write_bytes(b"changed externally")
     releases.version = "1.2.0"
     for action in ("install", "update", "uninstall"):
         (result,) = singbox.lifecycle(runner, action=action, mode="client")
         assert result.status is Status.FAIL and "ownership receipt" in result.detail
-    assert singbox.CLIENT_BINARY.read_bytes() == b"changed externally"
+    assert store.CLIENT_BINARY.read_bytes() == b"changed externally"
     assert releases.downloads == 1
 
 
@@ -213,7 +231,7 @@ def test_update_resolves_latest_once_and_rollback_is_offline(
     runner = Runner(exec_fn=_no_command)
     releases.latest = "1.10.0"
     assert singbox.lifecycle(runner, action="install")[0].status is Status.CHANGED
-    assert singbox.CLIENT_BINARY.read_bytes() == b"1.1.0"
+    assert store.CLIENT_BINARY.read_bytes() == b"1.1.0"
     assert singbox.lifecycle(runner, action="update", rollback=True)[0].status is Status.FAIL
     assert releases.discoveries == 0
 
@@ -224,7 +242,7 @@ def test_update_resolves_latest_once_and_rollback_is_offline(
 
     monkeypatch.setattr(singbox, "confirm_once", confirm)
     assert singbox.lifecycle(runner, action="update")[0].status is Status.CHANGED
-    assert singbox.CLIENT_BINARY.read_bytes() == b"1.10.0"
+    assert store.CLIENT_BINARY.read_bytes() == b"1.10.0"
     assert releases.downloads == 2 and releases.discoveries == 1
 
     releases.latest = "1.10.0"
@@ -233,7 +251,7 @@ def test_update_resolves_latest_once_and_rollback_is_offline(
 
     monkeypatch.setattr(singbox, "confirm_once", lambda _plan: True)
     assert singbox.lifecycle(runner, action="update", rollback=True)[0].status is Status.CHANGED
-    assert singbox.CLIENT_BINARY.read_bytes() == b"1.1.0"
+    assert store.CLIENT_BINARY.read_bytes() == b"1.1.0"
     assert releases.downloads == 2 and releases.discoveries == 2
     releases.latest = "1.9.0"
     assert singbox.lifecycle(runner, action="update")[0].status is Status.FAIL
@@ -247,20 +265,21 @@ def test_rejected_artifact_never_begins_update(
 ) -> None:
     runner = Runner(exec_fn=_no_command)
     assert singbox.lifecycle(runner, action="install")[0].status is Status.CHANGED
-    receipt = singbox._receipt_path("client").read_bytes()
+    receipt = store.receipt_path("client").read_bytes()
     releases.latest = "1.2.0"
 
-    def reject_proof(release: SingBoxRelease) -> None:
+    def reject_proof(release: SingBoxRelease, *, runner: Runner) -> None:
+        assert runner.exec_fn is _no_command
         assert release.version == "1.2.0"
-        raise singbox.artifact.SingBoxArtifactError("invalid release asset proof")
+        raise artifact.SingBoxArtifactError("invalid release asset proof")
 
-    monkeypatch.setattr(singbox.artifact, "acquire_singbox", reject_proof)
+    monkeypatch.setattr(artifact, "acquire_singbox", reject_proof)
     (result,) = singbox.lifecycle(runner, action="update")
     assert result.status is Status.FAIL and "invalid release asset proof" in result.detail
-    assert singbox._receipt_path("client").read_bytes() == receipt
-    assert singbox.CLIENT_BINARY.read_bytes() == b"1.1.0"
-    assert not singbox._pending("client").exists()
-    assert not singbox._versions_path("client").exists()
+    assert store.receipt_path("client").read_bytes() == receipt
+    assert store.CLIENT_BINARY.read_bytes() == b"1.1.0"
+    assert not store.pending("client").exists()
+    assert not store.versions_path("client").exists()
 
 
 @pytest.mark.parametrize("fault", ["payload", "symlink", "wrong-mode"])
@@ -269,31 +288,31 @@ def test_untrusted_history_blocks_switch_without_download(releases: Releases, fa
     assert singbox.lifecycle(runner, action="install")[0].status is Status.CHANGED
     releases.latest = "1.2.0"
     assert singbox.lifecycle(runner, action="update")[0].status is Status.CHANGED
-    store = singbox._versions_path("client")
+    history_path = store.versions_path("client")
     if fault == "payload":
-        store.write_bytes(store.read_bytes()[:-1] + b"x")
+        history_path.write_bytes(history_path.read_bytes()[:-1] + b"x")
     elif fault == "wrong-mode":
-        store.chmod(0o640)
+        history_path.chmod(0o640)
     else:
-        real = store.with_suffix(".real")
-        store.rename(real)
-        store.symlink_to(real)
+        real = history_path.with_suffix(".real")
+        history_path.rename(real)
+        history_path.symlink_to(real)
     releases.latest = "1.3.0"
     for rollback in (False, True):
         assert (
             singbox.lifecycle(runner, action="update", rollback=rollback)[0].status is Status.FAIL
         )
-    assert singbox.CLIENT_BINARY.read_bytes() == b"1.2.0"
-    assert not singbox._pending("client").exists()
+    assert store.CLIENT_BINARY.read_bytes() == b"1.2.0"
+    assert not store.pending("client").exists()
     assert releases.discoveries == 1 and releases.downloads == 2
 
 
 def test_orphan_history_blocks_install_without_reusing_previous(releases: Releases) -> None:
     runner = Runner(exec_fn=_no_command)
-    singbox._atomic(singbox._versions_path("client"), b"orphan", 0o600)
+    store.atomic(store.versions_path("client"), b"orphan", 0o600)
     (result,) = singbox.lifecycle(runner, action="install")
     assert result.status is Status.FAIL and "orphaned" in result.detail
-    assert releases.downloads == 0 and not singbox.CLIENT_BINARY.exists()
+    assert releases.downloads == 0 and not store.CLIENT_BINARY.exists()
 
 
 def test_uninstall_clears_history_and_reinstall_uses_fresh_pin(releases: Releases) -> None:
@@ -301,11 +320,11 @@ def test_uninstall_clears_history_and_reinstall_uses_fresh_pin(releases: Release
     assert singbox.lifecycle(runner, action="install")[0].status is Status.CHANGED
     releases.latest = "1.2.0"
     assert singbox.lifecycle(runner, action="update")[0].status is Status.CHANGED
-    assert singbox._versions_path("client").exists()
+    assert store.versions_path("client").exists()
     assert singbox.lifecycle(runner, action="uninstall")[0].status is Status.CHANGED
-    assert not singbox._versions_path("client").exists()
+    assert not store.versions_path("client").exists()
     assert singbox.lifecycle(runner, action="install")[0].status is Status.CHANGED
-    assert singbox.CLIENT_BINARY.read_bytes() == b"1.1.0"
+    assert store.CLIENT_BINARY.read_bytes() == b"1.1.0"
     assert singbox.lifecycle(runner, action="update", rollback=True)[0].status is Status.FAIL
 
 
@@ -318,19 +337,17 @@ def test_history_binding_cannot_be_dropped_or_substituted_after_rollback(
     releases.latest = "1.10.0"
     assert singbox.lifecycle(runner, action="update")[0].status is Status.CHANGED
     assert singbox.lifecycle(runner, action="update", rollback=True)[0].status is Status.CHANGED
-    store = singbox._versions_path("client")
-    receipt_path = singbox._receipt_path("client")
+    history_path = store.versions_path("client")
+    receipt_path = store.receipt_path("client")
     receipt = json.loads(receipt_path.read_bytes())
-    assert receipt["versions_sha256"] == Releases.digest(store.read_bytes())
+    assert receipt["versions_sha256"] == Releases.digest(history_path.read_bytes())
     if fault == "missing":
-        store.unlink()
+        history_path.unlink()
     elif fault == "substituted":
-        current = singbox.versions.Release(
+        current = versions.Release(
             receipt["version"], receipt["archive_sha256"], receipt["binary_sha256"]
         )
-        store.write_bytes(
-            singbox.versions.encode(singbox.versions.History.initial(current), "client")
-        )
+        history_path.write_bytes(versions.encode(versions.History.initial(current), "client"))
     else:
         del receipt["versions_sha256"]
         receipt_path.write_text(json.dumps(receipt))
@@ -344,8 +361,8 @@ def test_history_binding_cannot_be_dropped_or_substituted_after_rollback(
         (result,) = singbox.lifecycle(runner, action=action, mode="client", rollback=rollback)
         assert result.status is Status.FAIL and "version history" in result.detail
     assert releases.discoveries == 1 and releases.downloads == 2
-    assert singbox.CLIENT_BINARY.read_bytes() == b"1.1.0"
-    assert not singbox._pending("client").exists()
+    assert store.CLIENT_BINARY.read_bytes() == b"1.1.0"
+    assert not store.pending("client").exists()
 
 
 def test_history_binding_is_checked_on_commit_readback(
@@ -353,18 +370,18 @@ def test_history_binding_is_checked_on_commit_readback(
 ) -> None:
     runner = Runner(exec_fn=_no_command)
     assert singbox.lifecycle(runner, action="install")[0].status is Status.CHANGED
-    atomic = singbox._atomic
-    store = singbox._versions_path("client")
+    atomic = store.atomic
+    history_path = store.versions_path("client")
 
     def alter_history(path: Path, content: bytes, mode: int, *, replace: bool = True) -> None:
-        atomic(path, b" " + content if path == store else content, mode, replace=replace)
+        atomic(path, b" " + content if path == history_path else content, mode, replace=replace)
 
-    monkeypatch.setattr(singbox, "_atomic", alter_history)
+    monkeypatch.setattr(store, "atomic", alter_history)
     releases.latest = "1.2.0"
     (result,) = singbox.lifecycle(runner, action="update")
     assert result.status is Status.FAIL and "unresolved" in result.detail
-    assert singbox._pending("client").exists()
-    assert singbox._backup("client").read_bytes() == b"1.1.0"
+    assert store.pending("client").exists()
+    assert store.backup("client").read_bytes() == b"1.1.0"
 
 
 def test_failed_history_write_retains_journal_and_old_generation(
@@ -374,27 +391,27 @@ def test_failed_history_write_retains_journal_and_old_generation(
     assert singbox.lifecycle(runner, action="install")[0].status is Status.CHANGED
     releases.latest = "1.2.0"
     assert singbox.lifecycle(runner, action="update")[0].status is Status.CHANGED
-    store = singbox._versions_path("client")
-    old_history = store.read_bytes()
-    old_receipt = json.loads(singbox._receipt_path("client").read_bytes())
-    atomic = singbox._atomic
+    history_path = store.versions_path("client")
+    old_history = history_path.read_bytes()
+    old_receipt = json.loads(store.receipt_path("client").read_bytes())
+    atomic = store.atomic
 
     def fail_history(path: Path, content: bytes, mode: int, *, replace: bool = True) -> None:
-        if path == store:
+        if path == history_path:
             raise OSError(errno.ENOSPC, "history write failed")
         atomic(path, content, mode, replace=replace)
 
-    monkeypatch.setattr(singbox, "_atomic", fail_history)
+    monkeypatch.setattr(store, "atomic", fail_history)
     releases.latest = "1.3.0"
     (result,) = singbox.lifecycle(runner, action="update")
     assert result.status is Status.FAIL and "unresolved" in result.detail
-    journal = json.loads(singbox._pending("client").read_bytes())["versions"]
+    journal = json.loads(store.pending("client").read_bytes())["versions"]
     assert journal["old_receipt"] == old_receipt
     assert journal["new_receipt"]["version"] == "1.3.0"
     assert journal["old_history_sha256"] == Releases.digest(old_history)
-    assert singbox._version_backups("client")[0].read_bytes() == old_history
-    assert singbox._backup("client").read_bytes() == b"1.2.0"
-    assert singbox.CLIENT_BINARY.read_bytes() == b"1.3.0"
+    assert store.version_backups("client")[0].read_bytes() == old_history
+    assert store.backup("client").read_bytes() == b"1.2.0"
+    assert store.CLIENT_BINARY.read_bytes() == b"1.3.0"
     assert singbox.lifecycle(runner, action="uninstall", mode="client")[0].status is Status.FAIL
 
 
@@ -404,7 +421,7 @@ def test_client_verifies_capability_and_metadata_on_pinned_fd(
 ) -> None:
     runner = Runner(exec_fn=_no_command)
     assert singbox.lifecycle(runner, action="install")[0].status is Status.CHANGED
-    client = singbox.CLIENT_BINARY
+    client = store.CLIENT_BINARY
     original = client.stat()
     getxattr = os.getxattr
     calls = 0
@@ -427,12 +444,12 @@ def test_client_verifies_capability_and_metadata_on_pinned_fd(
     assert result.status is Status.FAIL
     assert "capabilities" in result.detail if fault != "changed" else "changed" in result.detail
     assert calls == (2 if fault == "changed" else 1)
-    assert client.exists() and not singbox._pending("client").exists()
+    assert client.exists() and not store.pending("client").exists()
 
 
 def test_existing_pending_state_blocks_only_its_mode(releases: Releases) -> None:
     runner = Runner(exec_fn=_no_command)
-    singbox._atomic(singbox._pending("service"), b"pending", 0o600)
+    store.atomic(store.pending("service"), b"pending", 0o600)
     (result,) = singbox.lifecycle(runner, action="install", mode="service")
     assert result.status is Status.FAIL and "unresolved" in result.detail
     (result,) = singbox.lifecycle(runner, action="install")
@@ -468,42 +485,42 @@ class ServiceHost:
         ]
 
     def preflight(self, _runner: Runner, *, config: Path | None, root: Path) -> ServicePlan:
-        assert root == singbox._FS_ROOT
-        present = singbox.UNIT_FILE.exists()
+        assert root == store.FS_ROOT
+        present = store.UNIT_FILE.exists()
         return ServicePlan(not present, not present, not present, config, "digest", None, None)
 
     def provision(
         self, _runner: Runner, plan: ServicePlan, *, confirmed: bool, binary: Path, root: Path
     ) -> ServicePlan:
-        assert confirmed and plan.create_unit and root == singbox._FS_ROOT
-        assert singbox._pending("service").exists()
-        assert not singbox.SERVICE_BINARY.exists()
+        assert confirmed and plan.create_unit and root == store.FS_ROOT
+        assert store.pending("service").exists()
+        assert not store.SERVICE_BINARY.exists()
         assert self.staged(root, binary) == b"1.1.0"
         self.events.append("provision")
-        singbox._atomic(singbox.UNIT_FILE, b"[Unit]\nDescription=fake sing-box unit\n", 0o644)
+        store.atomic(store.UNIT_FILE, b"[Unit]\nDescription=fake sing-box unit\n", 0o644)
         for path in self.retained:
-            singbox._atomic(path, b"retained", 0o600)
+            store.atomic(path, b"retained", 0o600)
         return ServicePlan(False, False, False, None, "digest", None, None)
 
     def staged(self, root: Path, binary: Path) -> bytes:
         candidate = root / binary.relative_to("/")
-        assert candidate.parent.parent == singbox.SERVICE_BINARY.parent
+        assert candidate.parent.parent == store.SERVICE_BINARY.parent
         assert candidate.parent.stat().st_mode & 0o777 == 0o755
         assert candidate.stat().st_mode & 0o777 == 0o755
         return candidate.read_bytes()
 
-    def verify(self, _runner: Runner, *, root: Path, binary: Path = singbox.service.BINARY) -> None:
-        assert root == singbox._FS_ROOT
+    def verify(self, _runner: Runner, *, root: Path, binary: Path = service.BINARY) -> None:
+        assert root == store.FS_ROOT
         self.events.append("check")
-        if binary != singbox.service.BINARY:
-            installed = singbox.SERVICE_BINARY.read_bytes()
+        if binary != service.BINARY:
+            installed = store.SERVICE_BINARY.read_bytes()
             assert self.staged(root, binary) == {b"1.1.0": b"1.2.0", b"1.2.0": b"1.1.0"}[installed]
-            assert not singbox._pending("service").exists()
+            assert not store.pending("service").exists()
         if self.fail_check:
             raise ServiceError("config check failed")
 
     def verify_uninstall(self, _runner: Runner, *, root: Path) -> None:
-        assert root == singbox._FS_ROOT
+        assert root == store.FS_ROOT
         if self.uninstall_conflict:
             raise ServiceError("vendor unit conflict")
 
@@ -511,18 +528,18 @@ class ServiceHost:
         self.verify(runner, root=root, binary=binary)
 
     def readiness_checkpoint(self, _runner: Runner, *, root: Path) -> StartupCheckpoint:
-        assert root == singbox._FS_ROOT
+        assert root == store.FS_ROOT
         return StartupCheckpoint((1, 2), 0)
 
     def verify_ready(
         self, _runner: Runner, *, root: Path, invocation_id: str, checkpoint: StartupCheckpoint
     ) -> str:
-        assert root == singbox._FS_ROOT
+        assert root == store.FS_ROOT
         assert self.active == "active" and invocation_id == f"{self.invocation:032x}"
         assert checkpoint == StartupCheckpoint((1, 2), 0)
-        assert singbox._pending("service").exists()
+        assert store.pending("service").exists()
         if self.installed == b"1.2.0":
-            assert singbox._backup("service").exists()
+            assert store.backup("service").exists()
         self.events.append("ready")
         if self.startup_error and self.installed == b"1.2.0":
             raise ServiceError("sing-box emitted an error during startup")
@@ -531,17 +548,17 @@ class ServiceHost:
         return invocation_id
 
     def run(self, cmd: list[str], _timeout: float | None) -> subprocess.CompletedProcess[str]:
-        assert cmd[: len(singbox._SYSTEMCTL)] == list(singbox._SYSTEMCTL)
-        args = cmd[len(singbox._SYSTEMCTL) :]
+        assert cmd[: len(checks.SYSTEMCTL)] == list(checks.SYSTEMCTL)
+        args = cmd[len(checks.SYSTEMCTL) :]
         job_mode = args[:1] == ["--job-mode=fail"]
         if job_mode:
             args = args[1:]
         action = args[0]
         assert job_mode == (action in {"enable", "stop", "try-restart"})
-        present = singbox.UNIT_FILE.exists() or self.foreign_unit
-        binary = singbox.SERVICE_BINARY
+        present = store.UNIT_FILE.exists() or self.foreign_unit
+        binary = store.SERVICE_BINARY
         if action == "show":
-            fragment = str(singbox.service.UNIT_PATH) if present else ""
+            fragment = str(service.UNIT_PATH) if present else ""
             if self.foreign_unit:
                 fragment = "/usr/lib/systemd/system/sing-box.service"
             props = {
@@ -564,12 +581,12 @@ class ServiceHost:
             return subprocess.CompletedProcess(cmd, 0 if present else 1, rows, "")
 
         self.events.append(action)
-        assert singbox._pending("service").exists()
+        assert store.pending("service").exists()
         assert binary.exists()
         if action == "enable":
             assert args[1:] == ["--now", "--", "sing-box.service"] and present
             if self.events.count("enable") == 1:
-                assert not singbox._receipt_path("service").exists()
+                assert not store.receipt_path("service").exists()
             self.enabled = "enabled"
             if not self.ineffective_start:
                 self.active = "active"
@@ -617,15 +634,15 @@ def service_host(host: Path, releases: Releases, monkeypatch: pytest.MonkeyPatch
         "passwd: files\ngroup: files\nshadow: files\ngshadow: files\n"
     )
     (host / "etc/nsswitch.conf").chmod(0o600)
-    monkeypatch.setattr(singbox.service, "_ROOT_UID", os.geteuid())
-    monkeypatch.setattr(singbox.service.app_identity, "_ROOT_UID", os.geteuid())
-    monkeypatch.setattr(singbox.service, "preflight", fake.preflight)
-    monkeypatch.setattr(singbox.service, "provision", fake.provision)
-    monkeypatch.setattr(singbox.service, "verify", fake.verify)
-    monkeypatch.setattr(singbox.service, "verify_candidate", fake.verify_candidate)
-    monkeypatch.setattr(singbox.service, "verify_uninstall", fake.verify_uninstall)
-    monkeypatch.setattr(singbox.service, "readiness_checkpoint", fake.readiness_checkpoint)
-    monkeypatch.setattr(singbox.service, "verify_ready", fake.verify_ready)
+    monkeypatch.setattr(singbox_service_host, "ROOT_UID", os.geteuid())
+    monkeypatch.setattr(app_identity, "_ROOT_UID", os.geteuid())
+    monkeypatch.setattr(service, "preflight", fake.preflight)
+    monkeypatch.setattr(service, "provision", fake.provision)
+    monkeypatch.setattr(service, "verify", fake.verify)
+    monkeypatch.setattr(service, "verify_candidate", fake.verify_candidate)
+    monkeypatch.setattr(service, "verify_uninstall", fake.verify_uninstall)
+    monkeypatch.setattr(service, "readiness_checkpoint", fake.readiness_checkpoint)
+    monkeypatch.setattr(service, "verify_ready", fake.verify_ready)
     return fake
 
 
@@ -635,13 +652,13 @@ def test_service_install_reinstall_and_uninstall_order(service_host: ServiceHost
     assert result.status is Status.CHANGED, result.detail
     assert fake.events == ["provision", "daemon-reload", "enable", "ready"]
     assert fake.active == "active" and fake.enabled == "enabled"
-    assert not singbox.CLIENT_BINARY.exists()
+    assert not store.CLIENT_BINARY.exists()
     assert fake.lifecycle("install") is Status.SKIPPED
     assert fake.events[-1] == "check"
     assert fake.lifecycle("uninstall", mode=None) is Status.CHANGED
     assert fake.events[-3:] == ["stop", "disable", "daemon-reload"]
-    assert not singbox.UNIT_FILE.exists()
-    assert not singbox.SERVICE_BINARY.exists()
+    assert not store.UNIT_FILE.exists()
+    assert not store.SERVICE_BINARY.exists()
     assert all(path.read_bytes() == b"retained" for path in fake.retained)
 
 
@@ -652,7 +669,7 @@ def test_dual_mode_inference_requires_explicit_type(service_host: ServiceHost) -
     assert fake.lifecycle("update", mode=None) is Status.FAIL
     assert fake.lifecycle("uninstall", mode=None) is Status.FAIL
     assert fake.lifecycle("uninstall", mode="client") is Status.CHANGED
-    assert singbox.SERVICE_BINARY.exists() and fake.active == "active"
+    assert store.SERVICE_BINARY.exists() and fake.active == "active"
 
 
 def test_service_install_refuses_foreign_systemd_unit(service_host: ServiceHost) -> None:
@@ -660,7 +677,7 @@ def test_service_install_refuses_foreign_systemd_unit(service_host: ServiceHost)
     fake.foreign_unit = True
     assert fake.lifecycle("install") is Status.FAIL
     assert fake.events == []
-    assert not singbox.STATE_DIR.exists()
+    assert not store.STATE_DIR.exists()
 
 
 def test_reinstall_reenables_stopped_service_without_redownload(
@@ -683,12 +700,12 @@ def test_repeat_service_install_refuses_missing_bound_history(
     assert fake.lifecycle("install") is Status.CHANGED
     releases.latest = "1.2.0"
     assert fake.lifecycle("update") is Status.CHANGED
-    singbox._versions_path("service").unlink()
+    store.versions_path("service").unlink()
     fake.active = active
     fake.events.clear()
     assert fake.lifecycle("install") is Status.FAIL
     assert fake.events == [] and fake.active == active
-    assert not singbox._pending("service").exists()
+    assert not store.pending("service").exists()
 
 
 def test_service_install_verifies_active_state_before_receipt(service_host: ServiceHost) -> None:
@@ -696,8 +713,8 @@ def test_service_install_verifies_active_state_before_receipt(service_host: Serv
     fake.ineffective_start = True
     assert fake.lifecycle("install") is Status.FAIL
     assert fake.events[-1] == "enable"
-    assert singbox._pending("service").exists()
-    assert not singbox._receipt_path("service").exists()
+    assert store.pending("service").exists()
+    assert not store.receipt_path("service").exists()
     assert fake.lifecycle("install") is Status.FAIL
 
 
@@ -707,8 +724,8 @@ def test_uninstall_requires_verified_stop_before_disable(service_host: ServiceHo
     fake.ineffective_stop = True
     assert fake.lifecycle("uninstall") is Status.FAIL
     assert fake.events[-1] == "stop"
-    assert singbox._pending("service").exists()
-    assert singbox.UNIT_FILE.exists() and singbox.SERVICE_BINARY.exists()
+    assert store.pending("service").exists()
+    assert store.UNIT_FILE.exists() and store.SERVICE_BINARY.exists()
 
 
 def test_uninstall_requires_verified_disable_before_removing_unit(
@@ -719,8 +736,8 @@ def test_uninstall_requires_verified_disable_before_removing_unit(
     fake.ineffective_disable = True
     assert fake.lifecycle("uninstall") is Status.FAIL
     assert fake.events[-2:] == ["stop", "disable"]
-    assert singbox._pending("service").exists()
-    assert singbox.UNIT_FILE.exists() and singbox.SERVICE_BINARY.exists()
+    assert store.pending("service").exists()
+    assert store.UNIT_FILE.exists() and store.SERVICE_BINARY.exists()
 
 
 @pytest.mark.parametrize("when", ["pending", "stop", "daemon-reload"])
@@ -730,18 +747,18 @@ def test_uninstall_refuses_replaced_receipt_before_further_destruction(
     fake = service_host
     assert fake.lifecycle("install") is Status.CHANGED
     fake.events.clear()
-    path = singbox._receipt_path("service")
+    path = store.receipt_path("service")
     data = json.loads(path.read_bytes())
     data["version"] = "1.2.0"
     changed = json.dumps(data).encode()
-    begin = singbox._begin
+    begin = store.begin
 
     def change_at_begin(
         action: str,
         mode: str,
-        old: singbox._Installed,
+        old: store.Installed,
         *,
-        profile: singbox._ProfileReceipt | None,
+        profile: store.ProfileReceipt | None,
     ) -> None:
         begin(action, mode, old, profile=profile)
         if when == "pending":
@@ -753,7 +770,7 @@ def test_uninstall_refuses_replaced_receipt_before_further_destruction(
             path.write_bytes(changed)
         return result
 
-    monkeypatch.setattr(singbox, "_begin", change_at_begin)
+    monkeypatch.setattr(store, "begin", change_at_begin)
     (result,) = singbox.lifecycle(Runner(exec_fn=run), action="uninstall")
     assert result.status is Status.FAIL and "receipt changed" in result.detail
     expected = {
@@ -762,9 +779,9 @@ def test_uninstall_refuses_replaced_receipt_before_further_destruction(
         "daemon-reload": ["stop", "disable", "daemon-reload"],
     }
     assert fake.events == expected[when]
-    assert path.read_bytes() == changed and singbox.SERVICE_BINARY.exists()
-    assert singbox.UNIT_FILE.exists() == (when != "daemon-reload")
-    assert singbox._pending("service").exists()
+    assert path.read_bytes() == changed and store.SERVICE_BINARY.exists()
+    assert store.UNIT_FILE.exists() == (when != "daemon-reload")
+    assert store.pending("service").exists()
 
 
 @pytest.mark.parametrize("active", ["active", "inactive", "failed"])
@@ -780,13 +797,13 @@ def test_service_update_keeps_runtime_policy(
     expected = ["check", "try-restart", "ready"] if active == "active" else ["check"]
     assert fake.events[4:] == expected
     assert fake.active == active and fake.enabled == "disabled"
-    assert singbox.SERVICE_BINARY.read_bytes() == b"1.2.0"
+    assert store.SERVICE_BINARY.read_bytes() == b"1.2.0"
     fake.events.clear()
     (result,) = singbox.lifecycle(Runner(exec_fn=fake.run), action="update", rollback=True)
     assert result.status is Status.CHANGED
     assert fake.events == expected
     assert fake.active == active and fake.enabled == "disabled"
-    assert singbox.SERVICE_BINARY.read_bytes() == b"1.1.0"
+    assert store.SERVICE_BINARY.read_bytes() == b"1.1.0"
 
 
 def test_update_restores_on_attributed_candidate_startup_error(
@@ -800,9 +817,9 @@ def test_update_restores_on_attributed_candidate_startup_error(
     assert result.status is Status.FAIL and "restored" in result.detail
     assert fake.events[4:] == ["check", "try-restart", "ready", "try-restart", "ready"]
     assert fake.active == "active" and fake.enabled == "enabled"
-    assert singbox.SERVICE_BINARY.read_bytes() == b"1.1.0"
-    assert not singbox._pending("service").exists()
-    assert not singbox._versions_path("service").exists()
+    assert store.SERVICE_BINARY.read_bytes() == b"1.1.0"
+    assert not store.pending("service").exists()
+    assert not store.versions_path("service").exists()
 
 
 def test_nonzero_restart_with_new_failed_invocation_and_error_is_not_attributable(
@@ -817,14 +834,14 @@ def test_nonzero_restart_with_new_failed_invocation_and_error_is_not_attributabl
         assert invocation == f"{fake.invocation:032x}"
         raise ServiceError("sing-box emitted an error during startup")
 
-    monkeypatch.setattr(singbox.service, "_startup_journal", foreign_error)
+    monkeypatch.setattr(singbox_startup, "_startup_journal", foreign_error)
     (result,) = singbox.lifecycle(Runner(exec_fn=fake.run), action="update")
     assert result.status is Status.FAIL and "unresolved" in result.detail
     assert fake.events[4:] == ["check", "try-restart"]
     assert fake.active == "failed" and fake.invocation == 2
-    assert singbox.SERVICE_BINARY.read_bytes() == b"1.2.0"
-    assert singbox._backup("service").read_bytes() == b"1.1.0"
-    assert singbox._pending("service").exists()
+    assert store.SERVICE_BINARY.read_bytes() == b"1.2.0"
+    assert store.backup("service").read_bytes() == b"1.1.0"
+    assert store.pending("service").exists()
 
 
 @pytest.mark.parametrize("fault", ["failed", "timeout", "stopped", "disabled", "job"])
@@ -833,15 +850,15 @@ def test_uncertain_update_preserves_backup_and_never_restarts_again(
 ) -> None:
     fake = service_host
     assert fake.lifecycle("install") is Status.CHANGED
-    old_receipt = singbox._receipt_path("service").read_bytes()
+    old_receipt = store.receipt_path("service").read_bytes()
     fake.update_fault = fault
     releases.version = "1.2.0"
     (result,) = singbox.lifecycle(Runner(exec_fn=fake.run), action="update")
     assert result.status is Status.FAIL
     assert fake.events[4:] == ["check", "try-restart"]
-    assert singbox._receipt_path("service").read_bytes() == old_receipt
-    assert singbox._pending("service").exists()
-    assert singbox._backup("service").read_bytes() == b"1.1.0"
+    assert store.receipt_path("service").read_bytes() == old_receipt
+    assert store.pending("service").exists()
+    assert store.backup("service").read_bytes() == b"1.1.0"
     assert "unresolved" in result.detail and fake.lifecycle("uninstall") is Status.FAIL
     if fault == "stopped":
         assert fake.active == "inactive"
@@ -858,8 +875,8 @@ def test_invalid_update_config_never_restarts_service(
     releases.version = "1.2.0"
     assert fake.lifecycle("update") is Status.FAIL
     assert fake.events[4:] == ["check"]
-    assert singbox.SERVICE_BINARY.read_bytes() == b"1.1.0"
-    assert not singbox._pending("service").exists()
+    assert store.SERVICE_BINARY.read_bytes() == b"1.1.0"
+    assert not store.pending("service").exists()
 
 
 @pytest.mark.parametrize("action", ["install", "update"])
@@ -872,7 +889,7 @@ def test_service_noop_still_checks_the_current_config(
     assert fake.lifecycle(action) is Status.FAIL
     assert fake.events[4:] == ["check"]
     assert releases.downloads == 1
-    assert not singbox._pending("service").exists()
+    assert not store.pending("service").exists()
 
 
 def test_uninstall_preflight_prevents_actions_on_unit_path_conflict(
@@ -883,8 +900,8 @@ def test_uninstall_preflight_prevents_actions_on_unit_path_conflict(
     fake.uninstall_conflict = True
     assert fake.lifecycle("uninstall") is Status.FAIL
     assert fake.events[4:] == []
-    assert fake.active == "active" and singbox.UNIT_FILE.exists()
-    assert not singbox._pending("service").exists()
+    assert fake.active == "active" and store.UNIT_FILE.exists()
+    assert not store.pending("service").exists()
 
 
 def test_update_needs_stable_readiness_to_clear_backup(
@@ -897,8 +914,8 @@ def test_update_needs_stable_readiness_to_clear_backup(
     releases.version = "1.2.0"
     assert fake.lifecycle("update") is Status.FAIL
     assert fake.events[4:] == ["check", "try-restart", "ready"]
-    assert singbox._pending("service").exists()
-    assert singbox._backup("service").read_bytes() == b"1.1.0"
+    assert store.pending("service").exists()
+    assert store.backup("service").read_bytes() == b"1.1.0"
 
 
 def test_update_safely_restores_previous_active_runtime_on_receipt_write_failure(
@@ -909,19 +926,19 @@ def test_update_safely_restores_previous_active_runtime_on_receipt_write_failure
     fake = service_host
     assert fake.lifecycle("install") is Status.CHANGED
     releases.version = "1.2.0"
-    atomic = singbox._atomic
-    old_receipt = singbox._receipt_path("service").read_bytes()
+    atomic = store.atomic
+    old_receipt = store.receipt_path("service").read_bytes()
 
     def fail_new_receipt(path: Path, content: bytes, mode: int, *, replace: bool = True) -> None:
-        if path == singbox._receipt_path("service") and content != old_receipt:
+        if path == store.receipt_path("service") and content != old_receipt:
             raise OSError(errno.ENOSPC, "receipt commit failed")
         atomic(path, content, mode, replace=replace)
 
-    monkeypatch.setattr(singbox, "_atomic", fail_new_receipt)
+    monkeypatch.setattr(store, "atomic", fail_new_receipt)
     (result,) = singbox.lifecycle(Runner(exec_fn=fake.run), action="update", mode="service")
     assert result.status is Status.FAIL and "restored" in result.detail
     assert fake.events[4:] == ["check", "try-restart", "ready", "try-restart", "ready"]
     assert fake.active == "active" and fake.installed == b"1.1.0"
-    assert singbox.SERVICE_BINARY.read_bytes() == b"1.1.0"
-    assert not singbox._pending("service").exists()
-    assert not singbox._backup("service").exists()
+    assert store.SERVICE_BINARY.read_bytes() == b"1.1.0"
+    assert not store.pending("service").exists()
+    assert not store.backup("service").exists()

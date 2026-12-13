@@ -1,6 +1,7 @@
 """Exercise sing-box lifecycle parsing and dispatch without host operations."""
 
 import json
+import sys
 from pathlib import Path
 
 import pytest
@@ -10,6 +11,7 @@ from lhm.core.mutations import mutations_allowed
 from lhm.core.report import Status, StepResult
 from lhm.core.runner import Runner
 from lhm.core.singbox_reality import RealitySettings
+from lhm.modules import singbox
 
 DOMAIN_FLAGS = ["--vless-domain", "vless.example.org", "--trojan-domain", "trojan.example.org"]
 SERVICE_PROFILE = ["install", "sing-box", "--type", "service", *DOMAIN_FLAGS]
@@ -174,7 +176,7 @@ def test_dry_run_dispatch_and_json(
         return [StepResult("sing-box", Status.PLANNED)]
 
     monkeypatch.setattr(cli, "is_root", no_root_check)
-    monkeypatch.setattr(cli.singbox_module, "lifecycle", lifecycle)
+    monkeypatch.setattr(singbox, "lifecycle", lifecycle)
 
     assert cli.main([*argv, "--json"]) == cli.EXIT_OK
     output = capsys.readouterr()
@@ -191,7 +193,7 @@ def test_real_invocation_requires_root(
         pytest.fail("non-root invocation reached the module")
 
     monkeypatch.setattr(cli, "is_root", lambda: False)
-    monkeypatch.setattr(cli.singbox_module, "lifecycle", unexpected)
+    monkeypatch.setattr(singbox, "lifecycle", unexpected)
     assert cli.main([action, "sing-box"]) == cli.EXIT_FAIL
     assert f"{action} requires root" in capsys.readouterr().err
 
@@ -241,9 +243,9 @@ def test_reality_dispatch_and_display_mask(
         return [StepResult("sing-box", Status.PLANNED)]
 
     for name in ("stdin", "stdout", "stderr"):
-        monkeypatch.setattr(getattr(cli.sys, name), "isatty", lambda name=name: name != redirect)
+        monkeypatch.setattr(getattr(sys, name), "isatty", lambda name=name: name != redirect)
     monkeypatch.setattr(cli, "is_root", lambda: True)
-    monkeypatch.setattr(cli.singbox_module, "lifecycle", lifecycle)
+    monkeypatch.setattr(singbox, "lifecycle", lifecycle)
     assert cli.main([*argv, *flags]) == cli.EXIT_OK
 
 
@@ -257,7 +259,7 @@ def test_ordinary_lifecycle_does_not_pass_rollback(
         assert "rollback" not in kwargs
         return [StepResult("sing-box", Status.PLANNED)]
 
-    monkeypatch.setattr(cli.singbox_module, "lifecycle", lifecycle)
+    monkeypatch.setattr(singbox, "lifecycle", lifecycle)
     assert cli.main([action, "sing-box", "--dry-run"]) == cli.EXIT_OK
 
 
@@ -267,7 +269,7 @@ def test_only_explicit_update_rollback_passes_rollback(monkeypatch: pytest.Monke
         assert kwargs == {"action": "update", "mode": "service", "rollback": True}
         return [StepResult("sing-box", Status.PLANNED)]
 
-    monkeypatch.setattr(cli.singbox_module, "lifecycle", lifecycle)
+    monkeypatch.setattr(singbox, "lifecycle", lifecycle)
     assert cli.main(["update", "sing-box", "--rollback", "--type", "service", "--dry-run"]) == (
         cli.EXIT_OK
     )
@@ -302,6 +304,6 @@ def test_live_result_uses_module_confirmation_and_status(
 
     monkeypatch.setattr(cli, "is_root", lambda: True)
     monkeypatch.setattr(cli, "confirm_once", unexpected)
-    monkeypatch.setattr(cli.singbox_module, "lifecycle", lifecycle)
+    monkeypatch.setattr(singbox, "lifecycle", lifecycle)
     assert cli.main(["install", "sing-box", "--type", "client"]) == exit_code
     assert f"{status:<8} sing-box" in capsys.readouterr().out

@@ -11,10 +11,10 @@ from pathlib import Path
 import pytest
 
 from lhm import cli
-from lhm.core import network
+from lhm.core import caddy_files, caddy_runtime, network, recovery_console
 from lhm.core.confirm import BYPASS_ENV
 from lhm.core.runner import Runner
-from lhm.modules import caddy, firewall, firewall_install_guard, firewall_ssh, ssh, ssh_watchdog
+from lhm.modules import firewall, firewall_install_guard, firewall_ssh, ssh, ssh_watchdog
 
 SITE = "app.example.com"
 CADDY_PID = 99
@@ -37,7 +37,7 @@ class Host:
         self.rules: list[str] = []
         self.mutations: list[list[str]] = []
 
-    def __call__(self, cmd: list[str], timeout: float) -> subprocess.CompletedProcess[str]:
+    def __call__(self, cmd: list[str], timeout: float | None) -> subprocess.CompletedProcess[str]:
         if tuple(cmd[-4:]) == firewall_install_guard.QUERY:
             return subprocess.CompletedProcess(cmd, 0, "install ok installed\t0.36.2-9\n", "")
         rc, out, err = 0, "", ""
@@ -47,7 +47,7 @@ class Host:
             case ["systemctl", "is-active", "ssh.socket" | "sshd.socket"]:
                 rc, out = 4, "inactive\n"
             case ["systemctl", "show", "--property=UnitPath", "--value"]:
-                out = f"{caddy.INSTALL_HOLD.parent.parent} {self.vendor_unit.parent}\n"
+                out = f"{caddy_files.INSTALL_HOLD.parent.parent} {self.vendor_unit.parent}\n"
             case [
                 "systemctl",
                 "show",
@@ -55,7 +55,7 @@ class Host:
                 properties,
                 "caddy.service",
             ] if properties.startswith("--property=ExecStart,"):
-                binary, config = caddy.CADDY_BINARY, caddy.CADDYFILE
+                binary, config = caddy_files.CADDY_BINARY, caddy_files.CADDYFILE
                 out = (
                     f"User=caddy\nFragmentPath={self.vendor_unit}\nDropInPaths=\n"
                     "ExecCondition=\nExecStartPre=\nExecStartPost=\nExecStop=\nExecStopPost=\n"
@@ -85,8 +85,8 @@ class Host:
                     for port, fd, inode in ((80, 7, 401), (443, 8, 402))
                 )
             case [binary, "adapt", "--config", config, "--adapter", "caddyfile"]:
-                assert binary == str(caddy.CADDY_BINARY)
-                assert Path(config) == caddy.CADDYFILE
+                assert binary == str(caddy_files.CADDY_BINARY)
+                assert Path(config) == caddy_files.CADDYFILE
                 out = ADAPTED
             case ["curl", *options, url] if url.startswith("http://127.0.0.1/"):
                 assert "--header" in options and f"Host: {SITE}" in options
@@ -115,6 +115,8 @@ class Host:
                         "COMMIT",
                     ]
                 )
+            case ["/usr/sbin/nft", "-j", "list", "chains"]:
+                out = '{"nftables":[]}'
             case ["iptables" | "ip6tables" as tool, "-w", "2", "-S"]:
                 assert self.ipv6 or tool == "iptables"
                 out = self._runtime_filter("ufw6" if tool == "ip6tables" else "ufw")
@@ -186,6 +188,7 @@ class Host:
         pytest.param(False, 443, ("80/tcp", "443/tcp"), id="ipv4-only-matches"),
     ],
 )
+@pytest.mark.usefixtures("trusted_ufw_config")
 def test_apply_firewall_uses_live_managed_caddy(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -195,19 +198,21 @@ def test_apply_firewall_uses_live_managed_caddy(
 ) -> None:
     config = tmp_path / "caddy" / "Caddyfile"
     config.parent.mkdir(mode=0o700)
-    monkeypatch.setattr(caddy, "CADDYFILE", config)
+    monkeypatch.setattr(caddy_files, "CADDYFILE", config)
     install_hold = tmp_path / "units" / "caddy.service.d" / "zz-lhm-install-hold.conf"
     install_hold.parent.parent.mkdir(mode=0o700)
     install_hold.parent.mkdir(mode=0o700)
-    monkeypatch.setattr(caddy, "INSTALL_HOLD", install_hold)
-    monkeypatch.setattr(caddy, "ADMIN_SOCKET", tmp_path / "admin.sock")
-    monkeypatch.setattr(caddy, "ACCESS_LOG", tmp_path / "access.log")
-    monkeypatch.setattr(caddy, "ROOT_UID", os.geteuid())
-    config.write_text(caddy.desired_conf(site=SITE, upstream="127.0.0.1:8080"), encoding="utf-8")
+    monkeypatch.setattr(caddy_files, "INSTALL_HOLD", install_hold)
+    monkeypatch.setattr(caddy_files, "ADMIN_SOCKET", tmp_path / "admin.sock")
+    monkeypatch.setattr(caddy_files, "ACCESS_LOG", tmp_path / "access.log")
+    monkeypatch.setattr(caddy_files, "ROOT_UID", os.geteuid())
+    config.write_text(
+        caddy_files.desired_conf(site=SITE, upstream="127.0.0.1:8080"), encoding="utf-8"
+    )
     config.chmod(0o644)
     binary = tmp_path / "caddy-bin"
     binary.touch(mode=0o700)
-    monkeypatch.setattr(caddy, "CADDY_BINARY", binary)
+    monkeypatch.setattr(caddy_files, "CADDY_BINARY", binary)
     vendor_unit = tmp_path / "vendor-units" / "caddy.service"
     vendor_unit.parent.mkdir(mode=0o700)
     vendor_unit.write_text(
@@ -217,7 +222,7 @@ def test_apply_firewall_uses_live_managed_caddy(
         encoding="utf-8",
     )
     vendor_unit.chmod(0o644)
-    monkeypatch.setattr(caddy, "VENDOR_UNIT_DIRS", (vendor_unit.parent,))
+    monkeypatch.setattr(caddy_files, "VENDOR_UNIT_DIRS", (vendor_unit.parent,))
     proc = tmp_path / "proc"
     netns = proc / "1/ns/net"
     netns.parent.mkdir(parents=True)
@@ -226,7 +231,7 @@ def test_apply_firewall_uses_live_managed_caddy(
         namespace = proc / member / "ns/net"
         namespace.parent.mkdir(parents=True)
         namespace.hardlink_to(netns)
-    monkeypatch.setattr(caddy, "PROC", proc)
+    monkeypatch.setattr(caddy_files, "PROC", proc)
 
     runtime = tmp_path / "running.json"
     servers = {"http": {"listen": [":80"]}, "https": {"listen": [f":{runtime_port}"]}}
@@ -240,7 +245,7 @@ def test_apply_firewall_uses_live_managed_caddy(
         runtime_pids.append(pid)
         return runtime.read_text(encoding="utf-8")
 
-    monkeypatch.setattr(caddy, "_runtime_json", read_admin_socket)
+    monkeypatch.setattr(caddy_runtime, "_runtime_json", read_admin_socket)
     ipv6_conf = tmp_path / "ipv6"
     (ipv6_conf / "default").mkdir(parents=True)
     (ipv6_conf / "default" / "disable_ipv6").write_text("0\n", encoding="ascii")
@@ -255,7 +260,7 @@ def test_apply_firewall_uses_live_managed_caddy(
             raise OSError(errno.EAFNOSUPPORT, "Address family not supported by protocol")
 
         monkeypatch.setattr(socket, "socket", unavailable_socket)
-    monkeypatch.setattr(firewall, "UFW_LOCK_TARGET", tmp_path / "ufw.conf")
+    monkeypatch.setattr(firewall, "UFW_LOCK_TARGET", tmp_path / "lhm-firewall")
     ssh_config = tmp_path / "sshd_config.d"
     ssh_config.mkdir(mode=0o700)
     monkeypatch.setattr(ssh, "SSHD_DROPIN", ssh_config / "99-lhm.conf")
@@ -289,7 +294,7 @@ def test_apply_firewall_uses_live_managed_caddy(
     monkeypatch.setattr(sys.stdin, "isatty", lambda: True)
     monkeypatch.setattr("builtins.input", approve)
     monkeypatch.setattr(firewall_ssh, "foreground_terminal", lambda: (1, 1))
-    monkeypatch.setattr(ssh, "_local_recovery_console", lambda: True)
+    monkeypatch.setattr(recovery_console, "is_local_recovery_console", lambda: True)
 
     def make_runner(*, dry_run: bool, verbose: bool) -> Runner:
         return Runner(dry_run=dry_run, verbose=verbose, exec_fn=host)

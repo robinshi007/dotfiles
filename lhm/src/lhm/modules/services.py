@@ -4,6 +4,7 @@ import sys
 from collections.abc import Sequence
 from dataclasses import dataclass
 from fnmatch import fnmatch
+from typing import TypedDict
 
 from lhm.core import checks
 from lhm.core.report import Status, StepResult, render_table
@@ -132,8 +133,7 @@ def _final_confirm(plan: Sequence[str]) -> bool:
     """Ask for one confirmation after collecting the unit selection."""
     if not sys.stdin.isatty():
         print(
-            "lhm: refusing to continue: stdin is not a TTY "
-            "(re-run interactively or use --dry-run)",
+            "lhm: refusing to continue: stdin is not a TTY (re-run interactively or use --dry-run)",
             file=sys.stderr,
         )
         return False
@@ -170,9 +170,7 @@ def apply_cleanup_services(runner: Runner, *, select: str = "") -> list[StepResu
 
     print(ports_text)
     print()
-    rows = [
-        [str(index), item.unit, item.package] for index, item in enumerate(items, start=1)
-    ]
+    rows = [[str(index), item.unit, item.package] for index, item in enumerate(items, start=1)]
     print(render_table(["#", "unit", "package"], rows))
     print("Select units to disable (numbers, 'all', or 'none'); packages stay installed.")
 
@@ -219,7 +217,12 @@ def apply_cleanup_services(runner: Runner, *, select: str = "") -> list[StepResu
     return [*results, StepResult("verify", Status.OK, "selected units disabled")]
 
 
-def inspect(runner: Runner) -> dict[str, object]:
+class _Inspection(TypedDict):
+    candidates: list[dict[str, str]]
+    protected_patterns: list[str]
+
+
+def inspect(runner: Runner) -> _Inspection:
     _, items = listing(runner)
     return {
         "candidates": [{"unit": item.unit, "package": item.package} for item in items],

@@ -12,7 +12,7 @@ import pytest
 
 from lhm.core.mutations import mutation_mode
 from lhm.core.runner import Runner
-from lhm.modules import ssh
+from lhm.modules import ssh_recovery
 from lhm.modules import ssh_watchdog as watchdog
 
 NOW = 44_000.0
@@ -186,9 +186,9 @@ def fake_runner(layout: Path) -> FakeRunner:
     ) -> Runner:
         effective_directory = ""
 
-        def execute(cmd: list[str], timeout: float) -> subprocess.CompletedProcess[str]:
+        def execute(cmd: list[str], timeout: float | None) -> subprocess.CompletedProcess[str]:
             nonlocal effective_directory
-            assert 0 < timeout <= 10
+            assert timeout is not None and 0 < timeout <= 10
             if cmd[0] == str(watchdog._PYTHON):
                 assert not layout.exists() or watchdog.current() is None
                 assert cmd[1:5] == ["-I", "-S", "-B", "-c"]
@@ -383,7 +383,44 @@ def test_stale_id_cannot_change_marker_or_stop_timer(fake_runner: FakeRunner) ->
     assert not any("stop" in result.cmd for result in runner.history)
 
 
-@pytest.mark.parametrize("bad", ["link", "writable", "symbol", "ancestor", "bytecode"])
+def test_runtime_path_checks_need_search_but_not_read_access(
+    layout: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    layout.parent.chmod(0o711)
+    watchdog._PYTHON.chmod(0o111)
+    original = os.open
+
+    def open_path(path: str, flags: int, mode: int = 0o777, *, dir_fd: int | None = None) -> int:
+        if path == layout.parent.name:
+            assert dir_fd is not None and flags & os.O_PATH and flags & os.O_NOFOLLOW
+        return original(path, flags, mode, dir_fd=dir_fd)
+
+    monkeypatch.setattr(os, "open", open_path)
+    assert watchdog._launcher()[0] == str(watchdog._PYTHON)
+
+
+def test_runtime_rejects_replaced_trusted_ancestor(
+    layout: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    package = watchdog._PACKAGE
+    original = os.open
+
+    def replace_on_open(
+        path: str, flags: int, mode: int = 0o777, *, dir_fd: int | None = None
+    ) -> int:
+        if path == package.name and dir_fd is not None:
+            package.rename(layout.parent / "old-src")
+            package.mkdir(mode=0o755)
+        return original(path, flags, mode, dir_fd=dir_fd)
+
+    monkeypatch.setattr(os, "open", replace_on_open)
+    with pytest.raises(watchdog.WatchdogError, match="changed during open"):
+        watchdog._launcher()
+
+
+@pytest.mark.parametrize(
+    "bad", ["link", "writable", "symbol", "ancestor", "bytecode", "linked-parent", "linked-python"]
+)
 def test_untrusted_runtime_never_executes(
     layout: Path, fake_runner: FakeRunner, monkeypatch: pytest.MonkeyPatch, bad: str
 ) -> None:
@@ -396,6 +433,16 @@ def test_untrusted_runtime_never_executes(
     elif bad == "bytecode":
         bytecode = watchdog._PACKAGE / "lhm/modules/ssh.pyc"
         bytecode.touch(mode=0o600)
+    elif bad == "linked-parent":
+        alias = layout.parent / "alias"
+        alias.symlink_to(layout.parent, target_is_directory=True)
+        monkeypatch.setattr(watchdog, "_PACKAGE", alias / "src")
+        with pytest.raises(watchdog.WatchdogError, match="untrusted SSH rollback path"):
+            watchdog._trusted_path(watchdog._PACKAGE, directory=True)
+    elif bad == "linked-python":
+        alias = layout.parent / "python-link"
+        alias.symlink_to(watchdog._PYTHON)
+        monkeypatch.setattr(watchdog, "_PYTHON", alias)
     else:
         layout.parent.chmod(0o777)
     runner = fake_runner()
@@ -492,7 +539,7 @@ def test_bootstrap_dispatches_only_valid_expiry(
         seen.append(txid)
         return 75
 
-    monkeypatch.setattr(ssh, "expire_watchdog", expire, raising=False)
+    monkeypatch.setattr(ssh_recovery, "expire_watchdog", expire)
     assert watchdog.main("other", TXID) == 64
     assert watchdog.main("expire", "../bad") == 64
     assert watchdog.main("probe", TXID) == 0

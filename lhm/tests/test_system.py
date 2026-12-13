@@ -53,6 +53,17 @@ def test_ipv6_module_disable_and_missing_procfs() -> None:
     assert network.read_ipv6_capability() == "disabled"
 
 
+def test_read_interfaces_rejects_malformed_address_after_valid_address() -> None:
+    addresses = [
+        {"family": "inet", "local": "192.0.2.10", "prefixlen": 24},
+        {"family": "inet6", "local": "192.0.2.11", "prefixlen": 24},
+    ]
+    output = json.dumps([{"ifname": "eth0", "addr_info": addresses}])
+    fake = FakeExec([("ip -j address show", 0, output, "")])
+    assert network.read_interfaces(Runner(exec_fn=fake)) is None
+    assert fake.calls == [["ip", "-j", "address", "show"]]
+
+
 def test_ipv6_enabled_without_addresses_or_default_routes() -> None:
     _ipv6_flag("default", "0")
     fake = FakeExec([("ip -j", 0, "[]", "")])
@@ -396,4 +407,5 @@ def test_public_ipv6_is_observed_even_if_ipv4_fails() -> None:
         ]
     )
     state = network.inspect(Runner(exec_fn=fake), public_ip=True)
+    assert "public_ip" in state
     assert state["public_ip"] == {"ipv4": None, "ipv6": "2001:4860::8888"}

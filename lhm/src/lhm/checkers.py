@@ -29,6 +29,7 @@ from lhm.modules import (
 from lhm.modules import (
     ssh as ssh_module,
 )
+from lhm.modules import ssh_config
 from lhm.modules import (
     sysctl as sysctl_module,
 )
@@ -107,11 +108,9 @@ def check_ssh(runner: Runner) -> tuple[bool | None, str]:
     elif effective["passwordauthentication"] != "no":
         problems.append(f"passwordauthentication {effective['passwordauthentication']}")
     if effective.get("kbdinteractiveauthentication") == "yes" and not (
-        ssh_module._requires_publickey_everywhere(effective)
+        ssh_config.requires_publickey_everywhere(effective)
     ):
-        problems.append(
-            f"kbdinteractiveauthentication {effective['kbdinteractiveauthentication']}"
-        )
+        problems.append(f"kbdinteractiveauthentication {effective['kbdinteractiveauthentication']}")
     if effective.get("permitemptypasswords") == "yes":
         problems.append(f"permitemptypasswords {effective['permitemptypasswords']}")
     if problems:
@@ -204,9 +203,7 @@ def check_sandbox(runner: Runner) -> tuple[bool, str]:
     if len(problems) == len(installed):
         return False, "no sandbox drop-ins present"
     return not problems, (
-        "sandbox drop-ins current"
-        if not problems
-        else "differs: " + ", ".join(problems)
+        "sandbox drop-ins current" if not problems else "differs: " + ", ".join(problems)
     )
 
 

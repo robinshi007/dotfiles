@@ -11,6 +11,12 @@ from lhm.core.distro import DistroError
 from lhm.core.runner import Runner
 
 
+@pytest.fixture(autouse=True)
+def trusted_root(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(apt_timer, "_TRUST_ROOT", tmp_path)
+    monkeypatch.setattr(apt_timer, "_ROOT_UID", os.geteuid())
+
+
 @pytest.mark.parametrize(
     "override",
     [
@@ -33,19 +39,22 @@ def test_apt_daily_preserves_unknown_execstart_and_rolls_back(
     monkeypatch.setattr(apt_timer, "HELPER", helper)
     monkeypatch.setattr(apt_timer, "DROPIN", primary)
     monkeypatch.setattr(apt_timer, "DOWNLOAD_DROPIN", download)
-    monkeypatch.setattr(apt_timer, "_trusted_path", lambda *args, **kwargs: None)
-    monkeypatch.setattr(apt_timer, "verify_runtime_tree", lambda path: None)
     monkeypatch.setattr(
-        apt_timer, "runtime_identity", lambda root=None: "lhm-apt-security-v1 fixture"
+        apt_timer, "verify_runtime_tree", lambda path, fd: "lhm-apt-security-v3 fixture"
+    )
+    monkeypatch.setattr(
+        apt_timer, "runtime_identity", lambda root=None: "lhm-apt-security-v3 fixture"
     )
     runtime = tmp_path / ".lhm-apt-security.ABCDEF12"
+    runtime.mkdir(mode=0o755)
     helper.write_text(apt_timer.LAUNCHER.format(runtime=runtime), encoding="ascii")
+    helper.chmod(0o755)
     reloads = []
 
-    def exec_fn(cmd: list[str], timeout: float) -> subprocess.CompletedProcess[str]:
+    def exec_fn(cmd: list[str], timeout: float | None) -> subprocess.CompletedProcess[str]:
         out = ""
-        if cmd == [str(helper), "--probe"]:
-            out = "different\n" if override == "fingerprint" else "lhm-apt-security-v1 fixture\n"
+        if cmd in ([str(helper), "--probe"], [str(helper), "--probe", "--windowed"]):
+            out = "different\n" if override == "fingerprint" else "lhm-apt-security-v3 fixture\n"
         elif cmd[1:3] == ["show", "--property=Triggers"]:
             out = "other.service\n" if override == "wrong-trigger" else f"{apt_timer.UNIT}\n"
         elif cmd[1] == "show":
@@ -98,9 +107,9 @@ def test_no_op_root_helper_conflict_stops_before_executing(
     helper = tmp_path / "lhm-apt-security"
     helper.write_text("#!/bin/sh\nexit 0\n", encoding="ascii")
     monkeypatch.setattr(apt_timer, "HELPER", helper)
-    monkeypatch.setattr(apt_timer, "_trusted_path", lambda *args, **kwargs: None)
+    helper.chmod(0o755)
 
-    def unexpected(cmd: list[str], timeout: float) -> subprocess.CompletedProcess[str]:
+    def unexpected(cmd: list[str], timeout: float | None) -> subprocess.CompletedProcess[str]:
         pytest.fail(f"unverified helper or systemd command was executed: {cmd}")
 
     with pytest.raises(DistroError, match="dedicated installer's launcher"):
@@ -116,6 +125,36 @@ def test_timer_refuses_symlinked_or_writable_helper(tmp_path: Path) -> None:
     for path in (checkout, link):
         with pytest.raises(DistroError, match="untrusted"):
             apt_timer._trusted_path(path, executable=True)
+
+
+@pytest.mark.parametrize("mode", [0o644, 0o055, 0o775])
+def test_helper_requires_owner_execute_and_no_other_writers(tmp_path: Path, mode: int) -> None:
+    helper = tmp_path / "helper"
+    helper.touch(mode=0o755)
+    helper.chmod(mode)
+    with pytest.raises(DistroError, match="untrusted"):
+        apt_timer._trusted_path(helper, executable=True)
+
+
+@pytest.mark.parametrize("unsafe", ["symlink-parent", "hardlink", "writable", "fifo"])
+def test_read_and_sync_refuse_untrusted_dropin(tmp_path: Path, unsafe: str) -> None:
+    directory = tmp_path / "units"
+    directory.mkdir(mode=0o755)
+    path = directory / "dropin"
+    if unsafe == "fifo":
+        os.mkfifo(path)
+    else:
+        path.touch(mode=0o644)
+        if unsafe == "symlink-parent":
+            directory.rename(tmp_path / "real")
+            directory.symlink_to(tmp_path / "real")
+        elif unsafe == "hardlink":
+            (directory / "link").hardlink_to(path)
+        else:
+            directory.chmod(0o775)
+    for operation in (apt_timer._dropin_text, apt_timer._sync_path):
+        with pytest.raises(DistroError, match="untrusted"):
+            operation(path)
 
 
 CALENDAR = "Mon *-*-* 03:00:00 UTC"
@@ -151,12 +190,12 @@ class FakeSystemd:
     old_probe: bool = False
     fire_at_stop: bool = False
 
-    def __call__(self, cmd: list[str], timeout: float) -> subprocess.CompletedProcess[str]:
+    def __call__(self, cmd: list[str], timeout: float | None) -> subprocess.CompletedProcess[str]:
         self.calls.append(cmd)
         rc, out = 0, ""
         if cmd[0] == str(self.helper):
-            assert cmd[1:] == ["--probe", "--windowed"]
-            out = "old\n" if self.old_probe else "lhm-apt-security-v2 fixture\n"
+            assert cmd[1:] in (["--probe"], ["--probe", "--windowed"])
+            out = "old\n" if self.old_probe else "lhm-apt-security-v3 fixture\n"
         elif cmd[0] == "busctl":
             out = self.bus(cmd)
         else:
@@ -329,13 +368,18 @@ class FakeSystemd:
 def systemd(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> FakeSystemd:
     helper = tmp_path / "worker"
     runtime = tmp_path / ".lhm-apt-security.ABCDEF12"
+    runtime.mkdir(mode=0o755)
     helper.write_text(apt_timer.LAUNCHER.format(runtime=runtime), encoding="ascii")
+    helper.chmod(0o755)
     monkeypatch.setattr(apt_timer, "HELPER", helper)
-    monkeypatch.setattr(apt_timer, "_trusted_path", lambda *args, **kwargs: None)
-    monkeypatch.setattr(apt_timer, "verify_runtime_tree", lambda path: None)
     monkeypatch.setattr(
-        apt_timer, "runtime_identity", lambda root=None: "lhm-apt-security-v2 fixture"
+        apt_timer, "verify_runtime_tree", lambda path, fd: "lhm-apt-security-v3 fixture"
     )
+    monkeypatch.setattr(
+        apt_timer, "runtime_identity", lambda root=None: "lhm-apt-security-v3 fixture"
+    )
+    units = tmp_path / "units"
+    units.mkdir(mode=0o755)
     paths = {}
     for constant, unit in (
         ("TIMER_DROPIN", apt_timer.TIMER),
@@ -343,7 +387,7 @@ def systemd(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> FakeSystemd:
         ("DROPIN", apt_timer.UNIT),
         ("DOWNLOAD_DROPIN", apt_timer.DOWNLOAD_UNIT),
     ):
-        path = tmp_path / f"{unit}.d" / "51-lhm.conf"
+        path = units / f"{unit}.d" / "51-lhm.conf"
         monkeypatch.setattr(apt_timer, constant, path)
         paths[unit] = path
     return FakeSystemd(helper, paths)
@@ -499,6 +543,25 @@ def test_maintenance_rejects_stale_helper_before_systemd_calls(systemd: FakeSyst
     assert systemd.calls == [[str(systemd.helper), "--probe", "--windowed"]]
 
 
+@pytest.mark.parametrize("windowed", [False, True])
+@pytest.mark.parametrize(
+    "invalid",
+    ["lhm-apt-security-v2 fixture\n", "unknown\n", "lhm-apt-security-v3 fixture\n\n"],
+)
+def test_both_probes_must_match_exactly(systemd: FakeSystemd, windowed: bool, invalid: str) -> None:
+    calls: list[list[str]] = []
+
+    def probe(cmd: list[str], timeout: float | None) -> subprocess.CompletedProcess[str]:
+        calls.append(cmd)
+        out = "lhm-apt-security-v3 fixture\n" if len(calls) == 1 else invalid
+        return subprocess.CompletedProcess(cmd, 0, out, "")
+
+    with pytest.raises(DistroError, match="--upgrade --from"):
+        apt_timer._verify_helper(Runner(exec_fn=probe), windowed=windowed)
+    plain = [str(systemd.helper), "--probe"]
+    assert sorted(calls) == [plain, [*plain, "--windowed"]]
+
+
 @pytest.mark.parametrize("failure", ["triggers", "exec", "start", "enable", "after-start"])
 def test_maintenance_activation_failure_restores_prior_state(
     systemd: FakeSystemd, failure: str
@@ -551,6 +614,7 @@ def test_maintenance_can_replace_legacy_lhm_upgrade_binding(systemd: FakeSystemd
         path = systemd.paths[unit]
         path.parent.mkdir(mode=0o755)
         path.write_text(text)
+        path.chmod(0o644)
         systemd.loaded[unit] = text
     runner = Runner(exec_fn=systemd)
     assert apt_timer.configure_maintenance_timer(runner, CALENDAR)

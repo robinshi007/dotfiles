@@ -26,7 +26,8 @@ from test_singbox_integration import profile_caddy as profile_caddy
 from lhm import cli
 from lhm.core import singbox_profile, singbox_reality, singbox_reality_target, singbox_service
 from lhm.core.runner import Runner
-from lhm.modules import singbox
+from lhm.core.singbox_service_host import CONFIG_STAGE
+from lhm.modules import singbox_store as store
 
 PARAMS = (
     "--reality-endpoint",
@@ -117,7 +118,10 @@ class RealityHost:
         self.host.events.append("tls-proof")
         return ADDRESS
 
-    def keypair(self, fd: int, expected_digest: str) -> singbox_reality.RealityKeypair:
+    def keypair(
+        self, fd: int, expected_digest: str, *, runner: Runner
+    ) -> singbox_reality.RealityKeypair:
+        assert runner.exec_fn == self.execute
         binary = self.host.binary()
         assert os.pread(fd, len(binary) + 1, 0) == binary
         assert hashlib.sha256(binary).hexdigest() == expected_digest
@@ -129,7 +133,7 @@ class RealityHost:
         path = host.path(args[-1])
         if args[-1] == CONFIG:
             return Host.native_check(host, args)
-        assert path == host.path(str(singbox_service._CONFIG_STAGE / "config.json"))
+        assert path == host.path(str(CONFIG_STAGE / "config.json"))
         assert args[-4:-1] == [SERVICE, "check", "--config"]
         assert host.path(PENDING).is_file()
         backup = host.path(BACKUP)
@@ -239,6 +243,30 @@ def test_fresh_and_offline_version_rollback(
     assert reality_host.target_calls == len(reality_host.keys) == 1
 
 
+@pytest.mark.parametrize("active", [False, True])
+@pytest.mark.parametrize("legacy", [False, True])
+def test_reenable_rejects_stale_caddy_before_pending(
+    host: Host,
+    reality_host: RealityHost,
+    profile_caddy: ProfileCaddy,
+    active: bool,
+    legacy: bool,
+) -> None:
+    host.run("install", *FRESH)
+    host.active, host.enabled = active, False
+    host.checked_candidate = host.path(SERVICE).read_bytes()
+    profile_caddy.permissions_ok = legacy
+    profile_caddy.legacy = legacy
+    host.events.clear()
+    detail = host.run("install", *DOMAIN_ARGS, status="FAIL")
+    assert not host.path(PENDING).exists() and "enable" not in host.events
+    assert "Caddyfile" in detail and "retry" in detail
+    profile_caddy.permissions_ok = True
+    profile_caddy.legacy = False
+    host.run("install", *DOMAIN_ARGS)
+    assert host.active and host.enabled and not host.path(PENDING).exists()
+
+
 @pytest.mark.parametrize("drift", [None, "caddy", "config", "profile", "receipt"])
 def test_reenable_rechecks_bindings_at_the_final_start_gate(
     host: Host,
@@ -317,6 +345,10 @@ def test_retrofit_and_idempotence(
     assert reality_host.candidates == [True] and reality_host.keys == [host.path(SERVICE)]
     snapshot = host.snapshot()
     host.run("configure", *ADD, status="SKIPPED")
+    profile_caddy.permissions_ok = False
+    assert "install" in host.run("configure", *ADD, status="FAIL")
+    assert not profile_caddy.permissions_ok
+    profile_caddy.permissions_ok = True
     assert "refusing to replace" in host.run(
         "configure", *ADD[:-1], "other.example.net:443", status="FAIL"
     )
@@ -350,7 +382,7 @@ def test_retrofit_rejection_preserves_previous_config(
     assert not host.path(PENDING).exists() and not host.path(BACKUP).exists()
     if phase in {"known-startup", "late-port"}:
         assert reality_host.candidates == [True, False]
-        assert not host.path(str(singbox_service._CONFIG_STAGE)).exists()
+        assert not host.path(str(CONFIG_STAGE)).exists()
     if phase == "late-port":
         assert "previous config restored" in detail
     assert host.events.count("try-restart") == (2 if phase == "known-startup" else 0)
@@ -503,14 +535,14 @@ def test_unresolved_transaction_blocks_retry(
         elif phase == "missing-listener":
             reality_host.missing_listener = True
         else:
-            write = singbox._atomic
+            write = store.atomic
 
             def write_error(path: Path, content: bytes, mode: int, *, replace: bool = True) -> None:
                 if path == host.path(RECEIPT):
                     raise OSError("fixture could not commit service receipt")
                 write(path, content, mode, replace=replace)
 
-            monkeypatch.setattr(singbox, "_atomic", write_error)
+            monkeypatch.setattr(store, "atomic", write_error)
         assert "unresolved" in host.run("configure", *ADD, status="FAIL")
     assert host.path(PENDING).is_file() and host.path(BACKUP).read_bytes() == old
     assert KEYPAIR.private_key.encode() not in host.path(PENDING).read_bytes()

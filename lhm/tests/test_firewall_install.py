@@ -15,7 +15,7 @@ from typing import TextIO, cast
 import pytest
 
 from lhm import cli
-from lhm.core import apt_security, apt_view, network
+from lhm.core import apt_security, apt_view, network, recovery_console
 from lhm.core.apt_security import AptSecurity
 from lhm.core.confirm import BYPASS_ENV
 from lhm.core.report import Status
@@ -37,6 +37,45 @@ from lhm.modules.ssh_session import SshSessionError
 MISSING = "dpkg-query: no packages found matching ufw\n"
 NOT_INSTALLED = "unknown ok not-installed\t\n"
 ARTIFACT = b"isolated stand-in for the reviewed archive"
+
+
+@pytest.mark.parametrize(("output", "status"), [("", 0), ("pending", 1)])
+def test_isolated_dpkg_audit(output: str, status: int) -> None:
+    script = apt_view.DPKG_AUDIT
+    assert "from lhm" not in script and '"/usr/bin/dpkg"' in script
+    fake = "import os; print(os.environ['AUDIT'])"
+    script = script.replace('"/usr/bin/dpkg"', f"sys.executable, '-I', '-c', {fake!r}")
+    result = Runner().stream(
+        [apt_view.PYTHON, "-I", "-S", "-c", script], env={"AUDIT": output}, check=False
+    )
+    assert result.returncode == status and not result.stdout
+    assert (b"incomplete dpkg state" in result.stderr) == bool(status)
+
+
+def test_guard_query_preserves_environment_and_stdin() -> None:
+    fake = "import os, sys; print(os.environ['LOCK'], sys.stdin.read(), end='')"
+    result = guard._query(apt_view.PYTHON, "-I", "-c", fake, env={"LOCK": "yes"}, data="GET\n")
+    assert (result.returncode, result.stdout, result.stderr) == (0, "yes GET\n", "")
+
+
+def test_guard_reads_binary_tar(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    from lhm.core.runner_process import StreamRequest, StreamResult
+
+    payload = BytesIO()
+    with tarfile.open(fileobj=payload, mode="w") as archive:
+        member = tarfile.TarInfo("binary")
+        member.size = 2
+        archive.addfile(member, BytesIO(b"\xff\x00"))
+
+    def fake(request: StreamRequest, *, embedded: bool) -> StreamResult:
+        assert embedded and request.timeout == 10 and request.env == {"LOCK": "yes"}
+        assert request.cmd == ["/usr/bin/dpkg-deb", "--fsys-tarfile", str(tmp_path)]
+        return StreamResult(0, payload.getvalue())
+
+    monkeypatch.setattr(guard, "run_bounded", fake)
+    with guard._archive_tar(tmp_path, "--fsys-tarfile", {"LOCK": "yes"}) as archive:
+        member_file = archive.extractfile("binary")
+        assert member_file is not None and member_file.read() == b"\xff\x00"
 
 
 @pytest.mark.parametrize(
@@ -65,6 +104,13 @@ def test_package_state(code: int | None, out: str, err: str, state: str) -> None
 def test_fresh_layout_accepts_only_standard_profile(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    assert firewall.UFW_LOCK_TARGET == Path("/run/lhm-firewall")
+    target = tmp_path / firewall.UFW_LOCK_TARGET.relative_to("/")
+    target.parent.mkdir(mode=0o700)
+    with firewall.locked_target(target):
+        assert (tmp_path / "run/.lhm-firewall.lhm.lock").is_file()
+        assert not (tmp_path / "etc/ufw").exists()
+
     def trusted(path: Path, *, directory: bool = False) -> None:
         assert path.is_relative_to(tmp_path)
         assert (path.is_dir() if directory else path.is_file()) and not path.is_symlink()
@@ -133,7 +179,9 @@ class Host:
         )
         hook = root / "missing-only.py"
         scope: dict[str, object] = {"__name__": "ufw_test_hook"}
-        exec(compile(hook.read_text(encoding="utf-8"), str(hook), "exec"), scope)
+        source = hook.read_text(encoding="utf-8")
+        assert "from lhm" not in source
+        exec(compile(source, str(hook), "exec"), scope)
         scope.update(
             _trusted=lambda path, **kwargs: None,
             fresh_layout=lambda: self.profile_exists,
@@ -227,6 +275,8 @@ class Host:
             out = "IPV6=yes\nMANAGE_BUILTINS=no\n"
         elif cmd == ["cat", "/etc/ufw/ufw.conf"]:
             out = f"ENABLED={'yes' if self.post_enabled else 'no'}\n"
+        elif cmd == ["/usr/sbin/nft", "-j", "list", "chains"]:
+            out = '{"nftables":[]}'
         elif cmd == ["ufw", "status", "verbose"]:
             out = (
                 "Status: active\nDefault: deny (incoming), allow (outgoing), disabled (routed)\n"
@@ -251,12 +301,12 @@ class Host:
 
 
 @pytest.fixture
-def host(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Host:
+def host(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, trusted_ufw_config: Path) -> Host:
     host = Host()
     monkeypatch.delenv(BYPASS_ENV, raising=False)
     for var in ("SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY"):
         monkeypatch.delenv(var, raising=False)
-    monkeypatch.setattr(firewall, "UFW_LOCK_TARGET", tmp_path / "ufw.conf")
+    monkeypatch.setattr(firewall, "UFW_LOCK_TARGET", tmp_path / "lhm-firewall")
     monkeypatch.setattr(ssh, "SSHD_DROPIN", tmp_path / "ssh.conf")
     monkeypatch.setattr(ssh_watchdog, "current", lambda: None)
     monkeypatch.setattr(firewall, "confirm_once", host.confirmation)
@@ -264,7 +314,7 @@ def host(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Host:
     monkeypatch.setattr(
         firewall_ssh, "sys", SimpleNamespace(stdin=terminal, stdout=terminal, stderr=object())
     )
-    monkeypatch.setattr(ssh, "sys", SimpleNamespace(stdin=terminal))
+    monkeypatch.setattr(recovery_console, "sys", SimpleNamespace(stdin=terminal))
     monkeypatch.setattr(os, "tcgetpgrp", lambda fd: os.getpgrp())
     monkeypatch.setattr(os, "ttyname", lambda fd: "/dev/tty1" if host.console else "/dev/pts/7")
     monkeypatch.setattr(guard, "require_database", lambda: None)
@@ -303,12 +353,114 @@ def host(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Host:
     return host
 
 
+@pytest.mark.parametrize("ssh_var", ["SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY"])
+def test_recovery_console_rechecks_session(
+    host: Host, monkeypatch: pytest.MonkeyPatch, ssh_var: str
+) -> None:
+    assert recovery_console.is_local_recovery_console()
+    monkeypatch.setenv(ssh_var, "present")
+    assert not recovery_console.is_local_recovery_console()
+    monkeypatch.delenv(ssh_var)
+    host.console = False
+    assert not recovery_console.is_local_recovery_console()
+    host.console = True
+    monkeypatch.setattr(os, "tcgetpgrp", lambda fd: os.getpgrp() + 1)
+    assert not recovery_console.is_local_recovery_console()
+
+
+def test_ufw_install_blocked_by_policy(host: Host, monkeypatch: pytest.MonkeyPatch) -> None:
+    from lhm.modules import docker_persistent
+
+    monkeypatch.setattr(docker_persistent, "read_state", lambda: object())
+    results = firewall.apply_firewall(Runner(exec_fn=host.run), allow=["80/tcp"])
+    assert results[-1].status is Status.FAIL
+    assert host.events == ["confirm install"]
+    assert not host.rules
+
+
+@pytest.mark.parametrize("output", ['{"nftables":[{"chain":{"name":"LHM-orphan"}}]}', "", None])
+def test_bootstrap_requires_nft_evidence_before_apt(host: Host, output: str | None) -> None:
+    def execute(cmd: list[str], timeout: float | None) -> subprocess.CompletedProcess[str]:
+        if cmd[0] == "/usr/sbin/nft":
+            with pytest.raises(BlockingIOError), firewall.locked_target(firewall.UFW_LOCK_TARGET):
+                pytest.fail("unlocked nft probe")
+            return subprocess.CompletedProcess(cmd, int(output is None), output or "", "")
+        return host.run(cmd, timeout)
+
+    results = firewall.apply_firewall(Runner(exec_fn=execute))
+    assert results[-1].status is Status.FAIL
+    assert host.events == ["confirm install"]
+
+
+@pytest.mark.parametrize("orphan", [True, False])
+def test_bootstrap_ignores_legacy_alternative(host: Host, orphan: bool) -> None:
+    def execute(cmd: list[str], timeout: float | None) -> subprocess.CompletedProcess[str]:
+        if cmd[0] == "/usr/sbin/nft":
+            return subprocess.CompletedProcess(cmd, 127, "", "command not found")
+        if cmd == ["/usr/sbin/iptables-nft", "-w", "2", "-S"]:
+            rules = "-P INPUT ACCEPT\n-P OUTPUT ACCEPT\n-P FORWARD ACCEPT\n"
+            if orphan:
+                rules += "-N LHM-orphan\n"
+            return subprocess.CompletedProcess(cmd, 0, rules, "")
+        return host.run(cmd, timeout)
+
+    result = firewall._install_missing(Runner(exec_fn=execute), terminal=None, evidence=None)
+    assert result.status is (Status.FAIL if orphan else Status.CHANGED)
+    assert host.installed != orphan
+
+
+@pytest.mark.parametrize("modules", ["kernel\n", "kernel\nnf_tables\n", ""])
+def test_bare_bootstrap_requires_absent_nf_tables(host: Host, modules: str) -> None:
+    def execute(cmd: list[str], timeout: float | None) -> subprocess.CompletedProcess[str]:
+        if cmd[0] in {"/usr/sbin/nft", "/usr/sbin/iptables-nft"}:
+            return subprocess.CompletedProcess(cmd, 127, "", "command not found")
+        if cmd[0] == "/usr/bin/stat":
+            return subprocess.CompletedProcess(cmd, 0, "sysfs\n", "")
+        if cmd[0] == "/usr/bin/ls":
+            return subprocess.CompletedProcess(cmd, 0, modules, "")
+        return host.run(cmd, timeout)
+
+    result = firewall._install_missing(Runner(exec_fn=execute), terminal=None, evidence=None)
+    assert result.status is (Status.CHANGED if modules == "kernel\n" else Status.FAIL)
+    assert host.installed == (modules == "kernel\n")
+
+
 def test_missing_install_then_fresh_firewall_plan(host: Host) -> None:
     results = firewall.apply_firewall(Runner(exec_fn=host.run), allow=["80/tcp"])
     assert host.events == ["confirm install", "apt update", "apt install", "confirm rules"]
     assert host.rules == ["22345/tcp", "22/tcp", "80/tcp"]
     assert host.post_active and results[0].status is Status.CHANGED
     assert results[-1].status is Status.OK
+
+
+@pytest.mark.parametrize("profile", [False, True])
+def test_bootstrap_holds_both_locks_through_validation(host: Host, profile: bool) -> None:
+    host.profile_exists = profile
+    checked: list[str] = []
+
+    def execute(cmd: list[str], timeout: float | None) -> subprocess.CompletedProcess[str]:
+        if "install" in cmd or cmd[:2] == ["systemctl", "show"]:
+            for target in (ssh.SSHD_DROPIN, firewall.UFW_LOCK_TARGET):
+                with pytest.raises(BlockingIOError), firewall.locked_target(target):
+                    pytest.fail("bootstrap lock missing")
+            checked.append("install" if "install" in cmd else "validate")
+        return host.run(cmd, timeout)
+
+    result = firewall._install_missing(Runner(exec_fn=execute), terminal=None, evidence=None)
+    assert result.status is Status.CHANGED
+    assert checked == ["install", "validate"]
+
+
+@pytest.mark.parametrize("layout", ["absent", "profile", "installed"])
+def test_firewall_contention_prevents_writes(host: Host, layout: str) -> None:
+    host.installed = layout == "installed"
+    host.profile_exists = layout == "profile"
+    with firewall.locked_target(firewall.UFW_LOCK_TARGET):
+        results = firewall.apply_firewall(Runner(exec_fn=host.run), standalone=host.installed)
+    assert results[-1].status is Status.FAIL
+    assert "locked" in results[-1].detail
+    assert host.events == ["confirm rules" if host.installed else "confirm install"]
+    assert not host.rules and not host.post_active
 
 
 @pytest.fixture
@@ -461,7 +613,7 @@ def test_installed_firewall_refuses_env_cleared_reattached_tmux(
     monkeypatch.setattr(firewall_ssh, "getuid", lambda: 0)
     monkeypatch.setattr(firewall_ssh, "geteuid", lambda: 0)
     account = Account("admin", 1000, 1000, Path("/home/admin"))
-    monkeypatch.setattr(ssh, "_sudo_invoker", lambda *args, **kwargs: account)
+    monkeypatch.setattr(ssh, "sudo_invoker", lambda *args, **kwargs: account)
     results = firewall.apply_firewall(runner, standalone=True)
     assert results[-1].status is Status.FAIL and "no supported SSH transport" in results[-1].detail
     assert host.events == initial_events and not host.rules and not host.post_active

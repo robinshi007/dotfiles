@@ -5,7 +5,9 @@ from pathlib import Path
 
 import pytest
 
-from lhm import cli
+from lhm import cli, cli_query
+from lhm.core.runner import Runner
+from lhm.modules import docker_policy, exposure
 
 RULE = {
     "ingress_iface": "eth0",
@@ -25,14 +27,14 @@ def no_host_operations(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(cli, "is_root", unexpected)
     monkeypatch.setattr(cli, "confirm_once", unexpected)
     monkeypatch.setattr(cli, "_handle_apply", unexpected)
-    monkeypatch.setattr(cli.exposure, "inventory", unexpected)
+    monkeypatch.setattr(exposure, "inventory", unexpected)
 
 
 @pytest.fixture
 def policy_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     # The test scratch directory may be under world-writable /tmp.
     # CLI tests use the actual parser but leave path trust checks to the core tests.
-    monkeypatch.setattr(cli.docker_policy, "_trusted", lambda _info: True)
+    monkeypatch.setattr(docker_policy, "_trusted", lambda _info: True)
     return tmp_path / "policy.json"
 
 
@@ -40,6 +42,8 @@ def policy_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     ("args", "message"),
     [
         (["apply", "firewall", "--docker-policy", "missing.json"], "requires --dry-run"),
+        (["apply", "firewall", "--dry-run", "--docker-exposure", "x"], "requires"),
+        (["apply", "firewall", "--docker-policy", "p", "--docker-exposure", "x"], "requires"),
         (
             ["apply", "firewall", "--dry-run", "--allow", "443/tcp", "--docker-policy", "x"],
             "not allowed with argument",
@@ -132,3 +136,76 @@ def test_text_preview_cautions_against_inferring_protection(
     assert "eth0 192.0.2.10 8443/tcp: blocked" in output.out
     assert "198.51.100.0/24" in output.out
     assert "Internet reachability: unknown (not tested)" in output.out
+
+
+@pytest.mark.parametrize("firewall", [True, False])
+def test_offline_formatter_roundtrip(
+    policy_file: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    runner: Runner,
+    firewall: bool,
+) -> None:
+    policy_file.write_text(json.dumps({"version": 1, "rules": [RULE]}))
+    snapshot = policy_file.with_name("exposure.json")
+    routed = [{"HostIp": ip, "HostPort": ""} for ip in ("0.0.0.0", "::")]
+    _, ports = exposure._docker_ports(
+        {
+            "Ports": {
+                "443/tcp": [{"HostIp": "192.0.2.10", "HostPort": "8443"}],
+                "80/tcp": routed,
+                "80/udp": routed,
+            }
+        }
+    )
+    assert ports[1] == ports[2] and ports[3] == ports[4]
+    evidence: exposure.Inventory = {
+        "listeners_status": "observed",
+        "listeners": [],
+        "caddy": {},
+        "firewall": {},
+        "internet_reachability": "unknown",
+        "docker": {
+            "status": "observed",
+            "routing": "unknown",
+            "firewall_backend": "iptables",
+            "containers": [{"name": "web", "networking": "other", "ports": ports}],
+        },
+    }
+    with monkeypatch.context() as patch:
+        patch.setattr(exposure, "inventory", lambda _: evidence)
+        patch.setattr(cli_query, "_query_ufw", lambda _: ([], [], {"available": False}, []))
+        patch.setattr(cli_query.firewall_module, "caddy_ingress", lambda _: [])
+        assert cli_query._query_exposure(runner, firewall=firewall, as_json=True) == cli.EXIT_OK
+    snapshot.write_text(capsys.readouterr().out)
+    projected = docker_policy.load_exposure(snapshot)
+    assert projected["docker"]["containers"][0]["ports"] == [ports[0], ports[1], ports[3]]
+    args = [
+        "--dry-run",
+        "apply",
+        "firewall",
+        "--docker-policy",
+        str(policy_file),
+        "--docker-exposure",
+        str(snapshot),
+    ]
+    assert cli.main([*args, "--json"]) == cli.EXIT_OK
+    preview = json.loads(capsys.readouterr().out)
+    assert preview["host_evidence"] == "offline_snapshot"
+    assert preview["status"] == "blocked"
+    assert preview["rules"][0]["matched_publications"] == 1
+    assert "routed_or_unknown_publication" in preview["rules"][0]["blockers"]
+    assert cli.main(args) == cli.EXIT_OK
+    text = capsys.readouterr().out
+    assert "host_evidence=offline_snapshot" in text
+    assert "Matched publications: 1" in text
+    with pytest.raises(SystemExit) as exc:
+        cli.main([*args, "--docker-exposure", str(snapshot)])
+    assert exc.value.code == cli.EXIT_USAGE
+    capsys.readouterr()
+    snapshot.write_text("{}")
+    assert cli.main([*args, "--json"]) == cli.EXIT_FAIL
+    assert json.loads(capsys.readouterr().out)["status"] == "invalid_exposure"
+    snapshot.unlink()
+    assert cli.main(args) == cli.EXIT_FAIL
+    assert "Docker exposure:" in capsys.readouterr().err

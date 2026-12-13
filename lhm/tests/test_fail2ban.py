@@ -1,24 +1,33 @@
+import base64
 import configparser
 import errno
 import hashlib
 import json
 import os
 import re
+import shlex
 import socket
 import subprocess
+from argparse import Namespace
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, Literal
+from unittest.mock import Mock
 
 import pytest
+from conftest import FakeExec
 
-from lhm.core import caddy_guard
+from lhm.core import caddy_files, caddy_guard, caddy_runtime
 from lhm.core.colors import Color
 from lhm.core.files import locked_target
 from lhm.core.report import Status
 from lhm.core.runner import Runner
-from lhm.modules import caddy, fail2ban
+from lhm.modules import docker_persistent, fail2ban, firewall
+from lhm.modules import fail2ban_client as client
+from lhm.modules import fail2ban_policy as policy
+from lhm.modules import fail2ban_recovery as recovery
 
 JAIL_STATUS = """Status for the jail: sshd
 |- Filter
@@ -54,17 +63,21 @@ def filter_path(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
 
 
 @pytest.fixture
-def files(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+def files(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fake_exec: FakeExec) -> Path:
     """Drop-in, filter, dbfile and the legacy jail.local under one tmp root."""
     root = tmp_path / "etc" / "fail2ban"
+    fake_exec.responses.append(("/usr/sbin/nft -j list chains", 0, '{"nftables":[]}', ""))
+    monkeypatch.setattr(firewall, "UFW_LOCK_TARGET", tmp_path / "lhm-firewall")
+    monkeypatch.setattr(docker_persistent, "_ROOT", tmp_path)
+    monkeypatch.setattr(docker_persistent, "_OWNER", os.geteuid())
     root.parent.mkdir(mode=0o755)
-    monkeypatch.setattr(caddy, "CADDYFILE", root.parent / "caddy" / "Caddyfile")
+    monkeypatch.setattr(caddy_files, "CADDYFILE", root.parent / "caddy" / "Caddyfile")
     monkeypatch.setattr(fail2ban, "JAIL_DROPIN", root / "jail.d" / "99-lhm.local")
     monkeypatch.setattr(fail2ban, "CADDY_FILTER", root / "filter.d" / "caddy-lhm.conf")
     monkeypatch.setattr(
         fail2ban, "CADDY_ACCESS_FILTER", root / "filter.d" / "caddy-lhm-access.conf"
     )
-    monkeypatch.setattr(fail2ban, "CADDY_ACCESS_LOG", tmp_path / "log" / "access.log")
+    monkeypatch.setattr(policy, "CADDY_ACCESS_LOG", tmp_path / "log" / "access.log")
     monkeypatch.setattr(fail2ban, "LEGACY_JAIL_LOCAL", root / "jail.local")
     monkeypatch.setattr(fail2ban, "DBFILE", tmp_path / "lib" / "fail2ban.sqlite3")
     return root
@@ -90,8 +103,8 @@ def _fake_tools(fake_exec: Any, *, active: bool = True) -> None:
 
 
 def test_template_has_strict_sshd_values(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(fail2ban.socket, "gethostname", lambda: "box1")
-    text = fail2ban.desired_conf()
+    monkeypatch.setattr(policy.socket, "gethostname", lambda: "box1")
+    text = policy.desired_conf()
     assert "port = 22345" in text
     assert "mode = aggressive" in text
     assert "maxretry = 3" in text
@@ -114,7 +127,7 @@ def test_template_has_strict_sshd_values(monkeypatch: pytest.MonkeyPatch) -> Non
 
 
 def test_template_renders_caddy_disabled_by_default() -> None:
-    text = fail2ban.desired_conf()
+    text = policy.desired_conf()
     caddy = text.split("[caddy]")[1]
     assert "enabled = false" in caddy
     assert "port = 80,443" in caddy
@@ -125,22 +138,22 @@ def test_template_renders_caddy_disabled_by_default() -> None:
 
 
 def test_template_renders_caddy_enabled() -> None:
-    text = fail2ban.desired_conf(caddy=True, caddy_maxretry="7")
+    text = policy.desired_conf(caddy=True, caddy_maxretry="7")
     caddy = text.split("[caddy]")[1]
     assert "enabled = true" in caddy
     assert "maxretry = 7" in caddy
 
 
 def test_bantime_seconds_helper() -> None:
-    assert fail2ban._seconds("8h") == 28800
-    assert fail2ban._seconds("4w") == 2419200
-    assert fail2ban._seconds("30m") == 1800
-    assert fail2ban._seconds("3600") == 3600
-    assert fail2ban._seconds("soon") is None
+    assert policy.seconds("8h") == 28800
+    assert policy.seconds("4w") == 2419200
+    assert policy.seconds("30m") == 1800
+    assert policy.seconds("3600") == 3600
+    assert policy.seconds("soon") is None
 
 
 def test_caddy_filter_matches_abuse_statuses() -> None:
-    text = fail2ban.desired_caddy_filter()
+    text = policy.desired_caddy_filter()
     assert "datepattern = {NONE}" in text
     assert '"remote_ip":"<HOST>"' in text
     assert "(?:401|403|404|429)" in text
@@ -158,7 +171,7 @@ def _match(pattern: str, line: str) -> str | None:
 def test_caddy_regex_matches_each_status_with_correct_host() -> None:
     import re
 
-    text = fail2ban.desired_caddy_filter()
+    text = policy.desired_caddy_filter()
     body = text.split("failregex =", 1)[1]
     patterns = [" ".join(line.split()) for line in body.strip().splitlines()]
     assert len(patterns) == 2
@@ -186,7 +199,7 @@ def test_caddy_regex_matches_each_status_with_correct_host() -> None:
 
 
 def test_caddy_regex_ignores_benign_lines() -> None:
-    text = fail2ban.desired_caddy_filter()
+    text = policy.desired_caddy_filter()
     body = text.split("failregex =", 1)[1]
     patterns = [" ".join(line.split()) for line in body.strip().splitlines()]
 
@@ -264,7 +277,8 @@ def _access_sample(
 @pytest.mark.parametrize("ts", [1795597219, 1795597219.1, 1795597219.1234567])
 def test_access_filter_uses_only_socket_peer_for_protected_401(ts: float) -> None:
     parser = configparser.ConfigParser()
-    parser.read_string(fail2ban.desired_caddy_filter(protected_paths=("/private", "/other/auth")))
+    paths = ("/private", "/other/auth", "/", "/a.b/")
+    parser.read_string(policy.desired_caddy_filter(protected_paths=paths))
     date = parser["Definition"]["datepattern"].replace("{EPOCH}", r"\d{10,11}\b(?:\.\d{3,6})?")
     fail = parser["Definition"]["failregex"].replace("<ADDR>", r"(?P<ip>[\dA-Fa-f.:]+)")
 
@@ -276,11 +290,74 @@ def test_access_filter_uses_only_socket_peer_for_protected_401(ts: float) -> Non
     assert peer(CADDY_26_401) == "127.0.0.1"
     for ip in ("203.0.113.9", "2001:db8::9"):
         assert peer(_access_sample(ip, ts=ts)) == ip
-        assert peer(_access_sample(ip, path="/other/auth", ts=ts)) == ip
-        for path in ("/private/no", "/private-other", "/%70rivate", "/public"):
+        for path in (
+            "/",
+            "/a%2Eb",
+            "/other/auth",
+            "/PRIVATE",
+            "/%70rivate",
+            "/%50rivate",
+            "//private",
+            "/" * 32 + "private",
+            "/./private",
+            "/private/",
+            "/other//./AUTH/",
+            "/other%2F%2e%2fa%75th",
+        ):
+            assert peer(_access_sample(ip, path=path, ts=ts)) == ip
+        for path in (
+            "",
+            "/axb",
+            "/private/no",
+            "/private-other",
+            "/%2570rivate",
+            "/public",
+            "/../private",
+            "/private%3Fpublic",
+            "/other/auth%2Fextra",
+            "/" * 33 + "private",
+            "/" * 4096 + "private",
+        ):
             assert peer(_access_sample(ip, path=path, ts=ts)) is None
         for status in (200, 403, 404, 429):
             assert peer(_access_sample(ip, status=status, ts=ts)) is None
+            assert peer(_access_sample(ip, path="//%70RIVATE/", status=status, ts=ts)) is None
+
+
+def test_caddy_filter_with_fail2ban_regex(tmp_path: Path) -> None:
+    location = os.environ.get("LHM_TEST_FAIL2BAN_REGEX")
+    if location is None:
+        pytest.skip("set LHM_TEST_FAIL2BAN_REGEX to test the installed regex engine")
+    binary = Path(location)
+    assert binary.is_absolute() and binary.is_file() and os.access(binary, os.X_OK)
+
+    config = tmp_path / "filter.d" / "caddy.conf"
+    config.parent.mkdir()
+    config.write_text(
+        policy.desired_caddy_filter(protected_paths=("/private", "/other/auth")), encoding="utf-8"
+    )
+    lines = [
+        CADDY_26_401,
+        _access_sample("203.0.113.1", path="//%70RIVATE/", ts=1795597219),
+        _access_sample("2001:db8::2", path="/other%2F%2e%2fa%75th", ts=1795597219.1),
+        _access_sample("203.0.113.3", path="/" * 32 + "private", ts=1795597219.1234567),
+        _access_sample("203.0.113.4", path="/" * 33 + "private"),
+        _access_sample("203.0.113.5", path="/public?next=/private"),
+        _access_sample("203.0.113.6", path="//%70RIVATE/", status=403),
+        _access_sample("203.0.113.7", ts=123),
+    ]
+    log = tmp_path / "synthetic.log"
+    log.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    result = subprocess.run(
+        [binary, "-c", tmp_path, "--raw", "--usedns=no", "-o", "ip", log, "caddy"],
+        cwd=tmp_path,
+        env={"HOME": str(tmp_path), "LC_ALL": "C", "TZ": "UTC"},
+        capture_output=True,
+        text=True,
+        timeout=10,
+        check=True,
+    )
+    assert result.stdout.splitlines() == ["127.0.0.1", "203.0.113.1", "2001:db8::2", "203.0.113.3"]
 
 
 def test_invalid_duration_is_refused(fake_exec: Any, files: Path) -> None:
@@ -294,9 +371,13 @@ def test_invalid_duration_is_refused(fake_exec: Any, files: Path) -> None:
 @pytest.mark.parametrize("value", ["0", "0s", "0m", "0h", "0d", "0w"])
 @pytest.mark.parametrize("field", ["bantime", "findtime"])
 def test_zero_duration_is_refused(
-    fake_exec: Any, files: Path, field: str, value: str
+    fake_exec: FakeExec, files: Path, field: Literal["bantime", "findtime"], value: str
 ) -> None:
-    results = fail2ban.apply_fail2ban(Runner(exec_fn=fake_exec), **{field: value})
+    runner = Runner(exec_fn=fake_exec)
+    if field == "bantime":
+        results = fail2ban.apply_fail2ban(runner, bantime=value)
+    else:
+        results = fail2ban.apply_fail2ban(runner, findtime=value)
     assert results[0].status is Status.FAIL
     assert f"invalid {field}" in results[0].detail
     assert "strictly positive" in results[0].detail
@@ -305,8 +386,14 @@ def test_zero_duration_is_refused(
 
 
 @pytest.mark.parametrize("field", ["maxretry", "caddy_maxretry"])
-def test_zero_retry_is_refused(fake_exec: Any, files: Path, field: str) -> None:
-    results = fail2ban.apply_fail2ban(Runner(exec_fn=fake_exec), caddy=True, **{field: "0"})
+def test_zero_retry_is_refused(
+    fake_exec: FakeExec, files: Path, field: Literal["maxretry", "caddy_maxretry"]
+) -> None:
+    runner = Runner(exec_fn=fake_exec)
+    if field == "maxretry":
+        results = fail2ban.apply_fail2ban(runner, caddy=True, maxretry="0")
+    else:
+        results = fail2ban.apply_fail2ban(runner, caddy=True, caddy_maxretry="0")
     assert results[0].status is Status.FAIL
     assert f"invalid {field}" in results[0].detail
     assert "strictly positive" in results[0].detail
@@ -317,9 +404,13 @@ def test_zero_retry_is_refused(fake_exec: Any, files: Path, field: str) -> None:
 @pytest.mark.parametrize("value", ["3h", "3s", "3m", "3d", "3w", "1.5", "-1", "abc", ""])
 @pytest.mark.parametrize("field", ["maxretry", "caddy_maxretry"])
 def test_unit_suffixed_or_non_numeric_retry_is_refused(
-    fake_exec: Any, files: Path, field: str, value: str
+    fake_exec: FakeExec, files: Path, field: Literal["maxretry", "caddy_maxretry"], value: str
 ) -> None:
-    results = fail2ban.apply_fail2ban(Runner(exec_fn=fake_exec), caddy=True, **{field: value})
+    runner = Runner(exec_fn=fake_exec)
+    if field == "maxretry":
+        results = fail2ban.apply_fail2ban(runner, caddy=True, maxretry=value)
+    else:
+        results = fail2ban.apply_fail2ban(runner, caddy=True, caddy_maxretry=value)
     assert results[0].status is Status.FAIL
     assert f"invalid {field}" in results[0].detail
     assert "positive integer" in results[0].detail
@@ -328,7 +419,7 @@ def test_unit_suffixed_or_non_numeric_retry_is_refused(
 
 
 def test_valid_durations_and_retries_still_render() -> None:
-    text = fail2ban.desired_conf(
+    text = policy.desired_conf(
         bantime="3600", findtime="1h", maxretry="7", caddy=True, caddy_maxretry="9"
     )
     sshd = text.split("[sshd]")[1].split("[caddy]")[0]
@@ -342,20 +433,18 @@ def test_legacy_jail_local_is_never_written(fake_exec: Any, files: Path) -> None
     legacy = files / "jail.local"
     legacy.parent.mkdir(parents=True)
     legacy.write_text("[dropbear]\nenabled = true\n", encoding="utf-8")
-    with pytest.raises(fail2ban.JailError, match="refusing to write"):
-        fail2ban._write_managed(legacy, "overwritten")
+    with pytest.raises(policy.JailError, match="refusing to write"):
+        policy.JailFiles(fail2ban.JAIL_DROPIN, legacy).write_managed(legacy, "overwritten")
     assert legacy.read_text(encoding="utf-8") == "[dropbear]\nenabled = true\n"
 
 
 def test_apply_never_writes_the_legacy_jail_local(
     fake_exec: Any, files: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from lhm.modules import fail2ban as module
-
     monkeypatch.setattr(fail2ban, "confirm_once", lambda plan: True)
 
     written: list[Path] = []
-    real = module.write_dropin
+    real = policy.write_dropin
 
     def spy(path: Path, content: str, mode: int | None = None) -> str:
         written.append(Path(path))
@@ -364,12 +453,9 @@ def test_apply_never_writes_the_legacy_jail_local(
     legacy = files / "jail.local"
     legacy.parent.mkdir(parents=True)
     legacy.write_text("[dropbear]\nenabled = true\n", encoding="utf-8")
-    module.write_dropin = spy
-    try:
-        _fake_tools(fake_exec)
-        fail2ban.apply_fail2ban(Runner(exec_fn=fake_exec))
-    finally:
-        module.write_dropin = real
+    monkeypatch.setattr(policy, "write_dropin", spy)
+    _fake_tools(fake_exec)
+    fail2ban.apply_fail2ban(Runner(exec_fn=fake_exec))
     assert written == [files / "jail.d" / "99-lhm.local"]
     assert legacy.read_text(encoding="utf-8") == "[dropbear]\nenabled = true\n"
 
@@ -496,30 +582,30 @@ DIRECT_GENERATION = "1" * 32
 
 
 @pytest.fixture
-def direct_access(files: Path, monkeypatch: pytest.MonkeyPatch) -> fail2ban.DirectAccess:
-    log = fail2ban.CADDY_ACCESS_LOG
+def direct_access(files: Path, monkeypatch: pytest.MonkeyPatch) -> policy.DirectAccess:
+    log = policy.CADDY_ACCESS_LOG
     log.parent.mkdir()
     log.parent.chmod(0o750)
     log.write_text(CADDY_26_401 + "\n", encoding="utf-8")
     log.chmod(0o640)
 
-    def probe(runner: Runner) -> caddy.RunningConfig | None:
+    def probe(runner: Runner) -> caddy_runtime.RunningConfig | None:
         result = runner.run([CADDY_RUNTIME_PROBE], check=False)
         if not result.ok or not result.stdout:
             return None
         digest = hashlib.sha256(result.stdout.encode()).hexdigest()
-        return caddy.RunningConfig("1" * 32, digest, "edge.example", log, digest)
+        return caddy_runtime.RunningConfig("1" * 32, digest, "edge.example", log, digest)
 
-    monkeypatch.setattr(caddy, "running_config_fingerprint", probe)
+    monkeypatch.setattr(caddy_runtime, "running_config_fingerprint", probe)
     monkeypatch.setattr(fail2ban.secrets, "token_hex", lambda size: DIRECT_GENERATION)
-    monkeypatch.setattr(fail2ban.pwd, "getpwnam", lambda name: SimpleNamespace(pw_uid=os.getuid()))
+    monkeypatch.setattr(policy.pwd, "getpwnam", lambda name: SimpleNamespace(pw_uid=os.getuid()))
     monkeypatch.setattr(
         caddy_guard,
         "trusted_log",
         lambda path, uid: path.is_file() and not path.stat().st_mode & 0o022,
     )
     digest = hashlib.sha256(CADDY_RUNTIME.encode()).hexdigest()
-    return fail2ban.DirectAccess(digest, ("/private",), DIRECT_GENERATION)
+    return policy.DirectAccess(digest, ("/private",), DIRECT_GENERATION)
 
 
 def _fake_access_tools(
@@ -530,13 +616,14 @@ def _fake_access_tools(
     missing_rule: bool = False,
     absent: bool = False,
     new_jail: str | None = None,
+    old_jail: str | None = None,
     nft_cleanup: tuple[int, str] = (0, '{"nftables":[]}'),
     mismatch: str | None = None,
 ) -> Runner:
     _fake_tools(fake_exec)
     digest = hashlib.sha256(CADDY_RUNTIME.encode()).hexdigest()
-    policy = fail2ban.DirectAccess(digest, ("/private",), DIRECT_GENERATION)
-    jail = policy.jail
+    direct = policy.DirectAccess(digest, ("/private",), DIRECT_GENERATION)
+    jail = old_jail or direct.jail
     chain = """table inet f2b-table {
     chain f2b-chain {
         type filter hook input priority -1; policy accept;
@@ -549,10 +636,10 @@ def _fake_access_tools(
 """
     if missing_rule:
         chain = chain.replace("udp dport 443 ip6 saddr @addr6-set-caddy-lhm-access-quic reject", "")
-    effective = new_jail or jail
-    chain = chain.replace(fail2ban.ACCESS_JAIL, effective)
+    effective = new_jail or direct.jail
+    chain = chain.replace(policy.ACCESS_JAIL, effective)
     expected_regex = "(?P<ip4>mock-compiled-attested-regex)"
-    guard = fail2ban._access_guard(policy).replace("%%", "%")
+    guard = policy.access_guard(direct).replace("%%", "%")
     fake_exec.responses.extend(
         [
             ("systemctl is-enabled fail2ban", 1, "disabled\n", ""),
@@ -563,7 +650,7 @@ def _fake_access_tools(
             (
                 f"fail2ban-client get {effective} logpath",
                 0,
-                f"Current monitored log file(s):\n`- {fail2ban.CADDY_ACCESS_LOG}\n",
+                f"Current monitored log file(s):\n`- {policy.CADDY_ACCESS_LOG}\n",
                 "",
             ),
             (
@@ -590,7 +677,7 @@ def _fake_access_tools(
         ]
     )
 
-    def execute(cmd: list[str], timeout: float) -> subprocess.CompletedProcess[str]:
+    def execute(cmd: list[str], timeout: float | None) -> subprocess.CompletedProcess[str]:
         result = fake_exec(cmd, timeout)
         if cmd[:2] == ["fail2ban-client", "status"] and cmd[-1] in {jail, effective}:
             queried = cmd[-1]
@@ -611,7 +698,7 @@ def _fake_access_tools(
 def test_auto_caddy_verifies_effective_firewall_and_exact_file(
     fake_exec: Any,
     files: Path,
-    direct_access: fail2ban.DirectAccess,
+    direct_access: policy.DirectAccess,
     monkeypatch: pytest.MonkeyPatch,
     missing_rule: bool,
 ) -> None:
@@ -634,7 +721,7 @@ def test_auto_caddy_verifies_effective_firewall_and_exact_file(
     section = dropin.split(f"[{direct_access.jail}]")[1]
     assert "enabled = true\n" in section
     assert "backend = polling\n" in section
-    assert f"logpath = {fail2ban.CADDY_ACCESS_LOG} tail\n" in section
+    assert f"logpath = {policy.CADDY_ACCESS_LOG} tail\n" in section
     assert "usedns = no\n" in section
     assert "maxretry = 5\n" in section
     assert direct_access.digest in section
@@ -651,17 +738,17 @@ def test_auto_caddy_verifies_effective_firewall_and_exact_file(
 def test_auto_caddy_fails_closed_and_removes_own_stale_jail(
     fake_exec: Any,
     files: Path,
-    direct_access: fail2ban.DirectAccess,
+    direct_access: policy.DirectAccess,
     monkeypatch: pytest.MonkeyPatch,
     unsafe: str,
 ) -> None:
     monkeypatch.setattr(fail2ban, "confirm_once", lambda plan: True)
     if unsafe == "unmanaged":
-        monkeypatch.setattr(caddy, "running_config_fingerprint", lambda runner: None)
+        monkeypatch.setattr(caddy_runtime, "running_config_fingerprint", lambda runner: None)
     elif unsafe == "unsafe-log":
-        fail2ban.CADDY_ACCESS_LOG.chmod(0o666)
+        policy.CADDY_ACCESS_LOG.chmod(0o666)
     elif unsafe == "missing":
-        fail2ban.CADDY_ACCESS_LOG.unlink()
+        policy.CADDY_ACCESS_LOG.unlink()
     changed = CADDY_RUNTIME.replace("443", "444")
     runner = _fake_access_tools(
         fake_exec,
@@ -670,7 +757,7 @@ def test_auto_caddy_fails_closed_and_removes_own_stale_jail(
     )
     path = fail2ban.JAIL_DROPIN
     path.parent.mkdir(parents=True)
-    desired = fail2ban.desired_conf(bantime="16h", caddy_mode="file", direct=direct_access)
+    desired = policy.desired_conf(bantime="16h", caddy_mode="file", direct=direct_access)
     path.write_text(desired, encoding="utf-8")
     fail2ban.apply_fail2ban(runner)
     assert f"[{direct_access.jail}]" not in path.read_text(encoding="utf-8")
@@ -682,14 +769,14 @@ def test_auto_caddy_fails_closed_and_removes_own_stale_jail(
 def test_existing_legacy_journald_mode_is_not_migrated(
     fake_exec: Any,
     files: Path,
-    direct_access: fail2ban.DirectAccess,
+    direct_access: policy.DirectAccess,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(fail2ban, "confirm_once", lambda plan: True)
     _fake_access_tools(fake_exec)
     jail = fail2ban.JAIL_DROPIN
     jail.parent.mkdir(parents=True)
-    legacy = fail2ban.desired_conf(caddy=True)
+    legacy = policy.desired_conf(caddy=True)
     jail.write_text(legacy, encoding="utf-8")
     fail2ban.apply_fail2ban(Runner(exec_fn=fake_exec))
     assert jail.read_text(encoding="utf-8") == legacy
@@ -699,31 +786,31 @@ def test_existing_legacy_journald_mode_is_not_migrated(
 
 def test_caddy_never_infers_topology_from_managed_log_and_samples(
     fake_exec: Any,
-    direct_access: fail2ban.DirectAccess,
+    direct_access: policy.DirectAccess,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(fail2ban, "confirm_once", lambda plan: True)
     _fake_access_tools(fake_exec)
     fail2ban.apply_fail2ban(Runner(exec_fn=fake_exec))
     assert not fail2ban.CADDY_ACCESS_FILTER.exists()
-    assert fail2ban.ACCESS_JAIL not in fail2ban.JAIL_DROPIN.read_text(encoding="utf-8")
+    assert policy.ACCESS_JAIL not in fail2ban.JAIL_DROPIN.read_text(encoding="utf-8")
     assert [CADDY_RUNTIME_PROBE] not in fake_exec.calls
 
 
 def test_revoke_caddy_attestation_stops_file_jail_without_legacy_fallback(
     fake_exec: Any,
-    direct_access: fail2ban.DirectAccess,
+    direct_access: policy.DirectAccess,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(fail2ban, "confirm_once", lambda plan: True)
     runner = _fake_access_tools(fake_exec)
     jail = fail2ban.JAIL_DROPIN
     jail.parent.mkdir(parents=True)
-    desired = fail2ban.desired_conf(bantime="16h", caddy_mode="file", direct=direct_access)
+    desired = policy.desired_conf(bantime="16h", caddy_mode="file", direct=direct_access)
     jail.write_text(desired, encoding="utf-8")
     results = fail2ban.apply_fail2ban(runner, caddy_revoke_direct=True)
     assert all(r.status is not Status.FAIL for r in results)
-    assert jail.read_text(encoding="utf-8") == fail2ban.desired_conf(
+    assert jail.read_text(encoding="utf-8") == policy.desired_conf(
         bantime="16h",
         caddy_mode="unmanaged",
     )
@@ -734,20 +821,95 @@ def test_revoke_caddy_attestation_stops_file_jail_without_legacy_fallback(
     assert ["fail2ban-client", "reload", "--restart"] not in fake_exec.calls
 
 
-def _seed_file_jail(policy: fail2ban.DirectAccess) -> None:
+def _seed_file_jail(direct: policy.DirectAccess) -> None:
     jail, filter_path = fail2ban.JAIL_DROPIN, fail2ban.CADDY_ACCESS_FILTER
     jail.parent.mkdir(parents=True)
     filter_path.parent.mkdir(parents=True)
-    jail.write_text(fail2ban.desired_conf(caddy_mode="file", direct=policy), encoding="utf-8")
+    jail.write_text(policy.desired_conf(caddy_mode="file", direct=direct), encoding="utf-8")
     filter_path.write_text(
-        fail2ban.desired_caddy_filter(protected_paths=policy.protected_paths), encoding="utf-8"
+        policy.desired_caddy_filter(protected_paths=direct.protected_paths), encoding="utf-8"
     )
+
+
+def test_max_access_regex_real_argv_and_redaction() -> None:
+    paths = tuple(f"/{i:02d}" + "a" * 253 for i in range(32))
+    direct = policy.DirectAccess("a" * 64, paths, DIRECT_GENERATION)
+    parser = configparser.ConfigParser()
+    parser.read_string(policy.desired_caddy_filter(protected_paths=paths))
+    regex = parser["Definition"]["failregex"]
+    assert len(regex) > 128 * 1024
+
+    def execute(cmd: list[str], timeout: float | None) -> subprocess.CompletedProcess[str]:
+        if cmd[0] == "/usr/bin/python3":
+            assert all(len(chunk.encode("ascii")) <= 65536 for chunk in cmd[4:])
+            code = cmd[3].replace(
+                "from fail2ban.server.failregex import FailRegex",
+                "from types import SimpleNamespace; "
+                "FailRegex = lambda text, useDns: SimpleNamespace(getRegex=lambda: text)",
+            )
+            return subprocess.run(
+                [*cmd[:3], code, *cmd[4:]], capture_output=True, text=True, timeout=timeout
+            )
+        assert cmd[:3] == ["fail2ban-client", "get", direct.jail]
+        output = (
+            f"The following regular expression are defined:\n`- [0]: {regex}"
+            if cmd[-1] == "failregex"
+            else policy.access_guard(direct).replace("%%", "%")
+        )
+        return subprocess.CompletedProcess(cmd, 0, output, "")
+
+    runner = Runner(exec_fn=execute)
+    client.verify_access_policy(runner, direct)
+    assert runner.history[0].cmd[4:] == ["<hidden>"] * ((len(regex) + 65535) // 65536)
+
+
+@pytest.mark.parametrize("mode", ["ordinary", "reauthorize", "failed"])
+def test_literal_path_approval_upgrade(
+    fake_exec: Any, direct_access: policy.DirectAccess, monkeypatch: pytest.MonkeyPatch, mode: str
+) -> None:
+    direct = direct_access
+    legacy = " ".join((direct.digest, direct.generation, *direct.protected_paths))
+    old = f"{policy.ACCESS_JAIL}-{hashlib.sha256(legacy.encode()).hexdigest()[:24]}"
+    _seed_file_jail(direct)
+    jail = fail2ban.JAIL_DROPIN
+    jail.write_text(jail.read_text().replace(direct.jail, old))
+    assert policy.read_direct_access(jail.read_text()) == direct
+    runner = _fake_access_tools(fake_exec, old_jail=old)
+    plans: list[str] = []
+
+    def confirm(plan: list[str]) -> bool:
+        plans.extend(plan)
+        return True
+
+    monkeypatch.setattr(fail2ban, "confirm_once", confirm)
+    if mode == "failed":
+        fake_exec.responses.insert(0, ("fail2ban-client -t", 1, "", "invalid configuration"))
+    explicit = mode != "ordinary"
+    results = fail2ban.apply_fail2ban(
+        runner,
+        caddy_direct=explicit,
+        caddy_protected_paths=direct.protected_paths if explicit else (),
+    )
+    assert ["fail2ban-client", "stop", old] in fake_exec.calls
+    assert old not in jail.read_text()
+    assert (results[-1].status is Status.FAIL) == (mode == "failed")
+    if mode == "failed":
+        assert ["fail2ban-client", "-t"] in fake_exec.calls
+    if mode != "reauthorize":
+        assert policy.read_direct_access(jail.read_text()) is None
+        return
+    assert direct.jail in jail.read_text()
+    assert "single percent-encoding" in "\n".join(plans)
+    fake_exec.calls.clear()
+    assert all(r.status is not Status.FAIL for r in fail2ban.apply_fail2ban(runner))
+    assert ["fail2ban-client", "reload", "--restart"] not in fake_exec.calls
+    assert direct.jail in jail.read_text()
 
 
 @pytest.mark.parametrize("leftover", ["set", "rule", "unreadable"])
 def test_revoke_refuses_unverified_nft_cleanup_and_retains_retry_marker(
     fake_exec: Any,
-    direct_access: fail2ban.DirectAccess,
+    direct_access: policy.DirectAccess,
     monkeypatch: pytest.MonkeyPatch,
     leftover: str,
 ) -> None:
@@ -764,48 +926,49 @@ def test_revoke_refuses_unverified_nft_cleanup_and_retains_retry_marker(
     assert result.status is Status.FAIL and "nftables" in result.detail
     revoked = fail2ban.JAIL_DROPIN.read_text()
     assert f"[{direct_access.jail}]" not in revoked
-    assert fail2ban._pending_access_cleanup(revoked) == direct_access.jail
+    assert recovery.pending_access_cleanup(revoked) == direct_access.jail
     assert ["fail2ban-client", "reload", "--restart"] not in fake_exec.calls
     fake_exec.responses.insert(0, ("nft --json list ruleset", 0, '{"nftables":[]}', ""))
     assert fail2ban.apply_fail2ban(runner, caddy_revoke_direct=True)[-1].status is Status.CHANGED
-    assert fail2ban._pending_access_cleanup(fail2ban.JAIL_DROPIN.read_text()) is None
+    assert recovery.pending_access_cleanup(fail2ban.JAIL_DROPIN.read_text()) is None
 
 
 def test_revocation_fsync_orders_marker_stop_and_clear(
     fake_exec: Any,
-    direct_access: fail2ban.DirectAccess,
+    direct_access: policy.DirectAccess,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     _seed_file_jail(direct_access)
     runner = _fake_access_tools(fake_exec)
     monkeypatch.setattr(fail2ban, "confirm_once", lambda plan: True)
     observed: list[tuple[str | None, bool]] = []
-    sync = fail2ban._sync_jail_directory
+    sync = recovery.fsync_dir
 
-    def record_sync() -> None:
-        sync()
-        pending = fail2ban._pending_access_cleanup(fail2ban.JAIL_DROPIN.read_text())
+    def record_sync(path: Path) -> None:
+        assert path == fail2ban.JAIL_DROPIN.parent
+        sync(path)
+        pending = recovery.pending_access_cleanup(fail2ban.JAIL_DROPIN.read_text())
         stopped = ["fail2ban-client", "stop", direct_access.jail] in fake_exec.calls
         observed.append((pending, stopped))
 
-    monkeypatch.setattr(fail2ban, "_sync_jail_directory", record_sync)
+    monkeypatch.setattr(recovery, "fsync_dir", record_sync)
     assert fail2ban.apply_fail2ban(runner, caddy_revoke_direct=True)[-1].status is Status.CHANGED
     assert observed == [(direct_access.jail, False), (None, True)]
 
 
 def test_revoke_does_not_stop_when_marker_fsync_fails(
     fake_exec: Any,
-    direct_access: fail2ban.DirectAccess,
+    direct_access: policy.DirectAccess,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     _seed_file_jail(direct_access)
     runner = _fake_access_tools(fake_exec)
     monkeypatch.setattr(fail2ban, "confirm_once", lambda plan: True)
 
-    def failed_fsync() -> None:
+    def failed_fsync(path: Path) -> None:
         raise OSError("fsync failed")
 
-    monkeypatch.setattr(fail2ban, "_sync_jail_directory", failed_fsync)
+    monkeypatch.setattr(recovery, "fsync_dir", failed_fsync)
     assert fail2ban.apply_fail2ban(runner, caddy_revoke_direct=True)[-1].status is Status.FAIL
     assert not any(cmd[:2] == ["fail2ban-client", "stop"] for cmd in fake_exec.calls)
 
@@ -813,7 +976,7 @@ def test_revoke_does_not_stop_when_marker_fsync_fails(
 @pytest.mark.parametrize("override", ["filter", "precedence"])
 def test_rechecks_override_after_config_validation_before_reload(
     fake_exec: Any,
-    direct_access: fail2ban.DirectAccess,
+    direct_access: policy.DirectAccess,
     monkeypatch: pytest.MonkeyPatch,
     override: str,
 ) -> None:
@@ -825,7 +988,7 @@ def test_rechecks_override_after_config_validation_before_reload(
         else fail2ban.JAIL_DROPIN.parent / "zzz-unmanaged.local"
     )
 
-    def execute(cmd: list[str], timeout: float) -> subprocess.CompletedProcess[str]:
+    def execute(cmd: list[str], timeout: float | None) -> subprocess.CompletedProcess[str]:
         if cmd == ["fail2ban-client", "-t"]:
             external.write_text("[caddy]\nenabled = true\n")
         return host.exec_fn(cmd, timeout)
@@ -844,20 +1007,20 @@ def test_rechecks_override_after_config_validation_before_reload(
 
 def test_reload_failure_restores_prior_ssh_without_resurrecting_revoked_caddy(
     fake_exec: Any,
-    direct_access: fail2ban.DirectAccess,
+    direct_access: policy.DirectAccess,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     old = direct_access
-    new = fail2ban.DirectAccess(old.digest, old.protected_paths, "2" * 32)
+    new = policy.DirectAccess(old.digest, old.protected_paths, "2" * 32)
     _seed_file_jail(old)
     jail_path = fail2ban.JAIL_DROPIN
-    jail_path.write_text(fail2ban.desired_conf(bantime="16h", caddy_mode="file", direct=old))
+    jail_path.write_text(policy.desired_conf(bantime="16h", caddy_mode="file", direct=old))
     monkeypatch.setattr(fail2ban, "confirm_once", lambda plan: True)
     monkeypatch.setattr(fail2ban.secrets, "token_hex", lambda size: new.generation)
     host = _fake_access_tools(fake_exec, new_jail=new.jail)
     reloads: list[str] = []
 
-    def execute(cmd: list[str], timeout: float) -> subprocess.CompletedProcess[str]:
+    def execute(cmd: list[str], timeout: float | None) -> subprocess.CompletedProcess[str]:
         result = host.exec_fn(cmd, timeout)
         if cmd == ["fail2ban-client", "reload", "--restart"]:
             reloads.append(jail_path.read_text())
@@ -873,7 +1036,7 @@ def test_reload_failure_restores_prior_ssh_without_resurrecting_revoked_caddy(
     assert results[-1].status is Status.FAIL
     assert len(reloads) == 2
     assert new.jail in reloads[0]
-    assert reloads[1] == fail2ban.desired_conf(bantime="16h", caddy_mode="unmanaged")
+    assert reloads[1] == policy.desired_conf(bantime="16h", caddy_mode="unmanaged")
     assert all(old.jail not in conf for conf in reloads)
     assert ["fail2ban-client", "stop", new.jail] in fake_exec.calls
 
@@ -881,7 +1044,7 @@ def test_reload_failure_restores_prior_ssh_without_resurrecting_revoked_caddy(
 @pytest.mark.parametrize("mismatch", ["regex", "guard"])
 def test_bad_live_policy_is_revoked_even_with_same_policy_identity(
     fake_exec: Any,
-    direct_access: fail2ban.DirectAccess,
+    direct_access: policy.DirectAccess,
     monkeypatch: pytest.MonkeyPatch,
     mismatch: str,
 ) -> None:
@@ -892,26 +1055,26 @@ def test_bad_live_policy_is_revoked_even_with_same_policy_identity(
     assert results[-1].status is Status.FAIL
     assert mismatch in results[-1].detail
     assert ["fail2ban-client", "stop", direct_access.jail] in fake_exec.calls
-    assert fail2ban.JAIL_DROPIN.read_text() == fail2ban.desired_conf(caddy_mode="unmanaged")
+    assert fail2ban.JAIL_DROPIN.read_text() == policy.desired_conf(caddy_mode="unmanaged")
 
 
 def test_restore_ssh_atomically_preserves_pending_new_jail_cleanup(
     fake_exec: Any,
-    direct_access: fail2ban.DirectAccess,
+    direct_access: policy.DirectAccess,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     path = fail2ban.JAIL_DROPIN
     path.parent.mkdir(parents=True)
-    previous = fail2ban.desired_conf(bantime="16h")
+    previous = policy.desired_conf(bantime="16h")
     path.write_text(previous)
     runner = _fake_access_tools(fake_exec, mismatch="guard", nft_cleanup=(1, ""))
     monkeypatch.setattr(fail2ban, "confirm_once", lambda plan: True)
-    original = fail2ban._write_managed
-    rollback = fail2ban.rollback_file
+    original = policy.JailFiles.write_managed
+    rollback = recovery.rollback_file
     replacements: list[str] = []
 
-    def write(path_to_write: Path, content: str, **kwargs: Any) -> str:
-        result = original(path_to_write, content, **kwargs)
+    def write(self: policy.JailFiles, path_to_write: Path, content: str, **kwargs: Any) -> str:
+        result = original(self, path_to_write, content, **kwargs)
         if path_to_write == path:
             replacements.append(path.read_text())
         return result
@@ -920,15 +1083,15 @@ def test_restore_ssh_atomically_preserves_pending_new_jail_cleanup(
         assert path_to_restore != path, "must not replace the jail file with an unmarked backup"
         return rollback(path_to_restore, backup=backup)
 
-    monkeypatch.setattr(fail2ban, "_write_managed", write)
-    monkeypatch.setattr(fail2ban, "rollback_file", restore)
+    monkeypatch.setattr(policy.JailFiles, "write_managed", write)
+    monkeypatch.setattr(recovery, "rollback_file", restore)
     results = fail2ban.apply_fail2ban(
         runner, caddy_direct=True, caddy_protected_paths=direct_access.protected_paths
     )
     assert results[-1].status is Status.FAIL
     assert len(replacements) >= 3
     assert all(
-        fail2ban._pending_access_cleanup(text) == direct_access.jail for text in replacements[1:]
+        recovery.pending_access_cleanup(text) == direct_access.jail for text in replacements[1:]
     )
     assert "bantime = 16h" in replacements[-1]
     assert f"[{direct_access.jail}]" not in replacements[-1]
@@ -937,27 +1100,29 @@ def test_restore_ssh_atomically_preserves_pending_new_jail_cleanup(
 @pytest.mark.parametrize("request_type", ["direct", "ssh", "default"])
 def test_apply_with_pending_cleanup_cannot_report_ignored_settings_as_success(
     fake_exec: Any,
-    direct_access: fail2ban.DirectAccess,
+    direct_access: policy.DirectAccess,
     monkeypatch: pytest.MonkeyPatch,
     request_type: str,
 ) -> None:
     _seed_file_jail(direct_access)
     monkeypatch.setattr(fail2ban, "confirm_once", lambda plan: True)
-    pending = fail2ban._record_access_revocation(
-        fail2ban.JAIL_DROPIN.read_text(), direct_access.jail
+    pending = recovery.record_access_revocation(
+        policy.JailFiles(fail2ban.JAIL_DROPIN, fail2ban.LEGACY_JAIL_LOCAL),
+        fail2ban.JAIL_DROPIN.read_text(),
+        direct_access.jail,
     )
-    assert fail2ban._pending_access_cleanup(pending) == direct_access.jail
+    assert recovery.pending_access_cleanup(pending) == direct_access.jail
     host = _fake_access_tools(fake_exec)
     fake_exec.responses.insert(0, ("nft --json list ruleset", 0, '{"nftables":[]}', ""))
     direct = request_type == "direct"
     results = fail2ban.apply_fail2ban(
         host,
-        bantime="16h" if request_type == "ssh" else fail2ban.SSHD_BANTIME,
+        bantime="16h" if request_type == "ssh" else policy.SSHD_BANTIME,
         caddy_direct=direct,
         caddy_protected_paths=direct_access.protected_paths if direct else (),
     )
     assert results[-1].status is Status.FAIL and "rerun" in results[-1].detail
-    assert fail2ban._pending_access_cleanup(fail2ban.JAIL_DROPIN.read_text()) is None
+    assert recovery.pending_access_cleanup(fail2ban.JAIL_DROPIN.read_text()) is None
     assert "bantime = 16h" not in fail2ban.JAIL_DROPIN.read_text()
     assert [CADDY_RUNTIME_PROBE] not in fake_exec.calls
     assert ["fail2ban-client", "reload", "--restart"] not in fake_exec.calls
@@ -977,8 +1142,10 @@ def test_first_install_autostart_is_reversed_on_failure_before_activation(
     enable = "not-found" if previously_absent else "enabled-runtime"
     initial_enable = enable
 
-    def execute(cmd: list[str], timeout: float) -> subprocess.CompletedProcess[str]:
-        fake_exec(cmd, timeout)
+    def execute(cmd: list[str], timeout: float | None) -> subprocess.CompletedProcess[str]:
+        response = fake_exec(cmd, timeout)
+        if cmd[0] == "/usr/sbin/nft":
+            return response
 
         def result(code: int = 0, text: str = "") -> subprocess.CompletedProcess[str]:
             return subprocess.CompletedProcess(cmd, code, text, "")
@@ -1021,7 +1188,7 @@ def test_first_install_autostart_is_reversed_on_failure_before_activation(
 @pytest.mark.parametrize("fail_at", ["enable", "verify"])
 def test_activation_failure_restores_boot_and_active_state_independently(
     fake_exec: Any,
-    direct_access: fail2ban.DirectAccess,
+    direct_access: policy.DirectAccess,
     monkeypatch: pytest.MonkeyPatch,
     boot_state: str,
     fail_at: str,
@@ -1030,7 +1197,7 @@ def test_activation_failure_restores_boot_and_active_state_independently(
     monkeypatch.setattr(fail2ban, "confirm_once", lambda plan: True)
     active, enable = False, boot_state
 
-    def execute(cmd: list[str], timeout: float) -> subprocess.CompletedProcess[str]:
+    def execute(cmd: list[str], timeout: float | None) -> subprocess.CompletedProcess[str]:
         nonlocal active, enable
         result = host.exec_fn(cmd, timeout)
         if cmd == ["systemctl", "is-active", "fail2ban"]:
@@ -1061,11 +1228,11 @@ def test_activation_failure_restores_boot_and_active_state_independently(
 
 def test_explicit_reassurance_uses_new_ticket_namespace_even_for_same_config(
     fake_exec: Any,
-    direct_access: fail2ban.DirectAccess,
+    direct_access: policy.DirectAccess,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     old = direct_access
-    new = fail2ban.DirectAccess(old.digest, old.protected_paths, "2" * 32)
+    new = policy.DirectAccess(old.digest, old.protected_paths, "2" * 32)
     _seed_file_jail(old)
     runner = _fake_access_tools(fake_exec, new_jail=new.jail)
     monkeypatch.setattr(fail2ban, "confirm_once", lambda plan: True)
@@ -1082,7 +1249,7 @@ def test_explicit_reassurance_uses_new_ticket_namespace_even_for_same_config(
 
 def test_unchanged_policy_restarts_a_stopped_file_jail(
     fake_exec: Any,
-    direct_access: fail2ban.DirectAccess,
+    direct_access: policy.DirectAccess,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     _seed_file_jail(direct_access)
@@ -1097,7 +1264,7 @@ def test_unchanged_policy_restarts_a_stopped_file_jail(
 
 def test_file_config_validation_failure_restores_previous_ssh_and_filter(
     fake_exec: Any,
-    direct_access: fail2ban.DirectAccess,
+    direct_access: policy.DirectAccess,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     runner = _fake_access_tools(fake_exec)
@@ -1106,9 +1273,9 @@ def test_file_config_validation_failure_restores_previous_ssh_and_filter(
     jail, filter_path = fail2ban.JAIL_DROPIN, fail2ban.CADDY_ACCESS_FILTER
     jail.parent.mkdir(parents=True)
     filter_path.parent.mkdir(parents=True)
-    jail.write_text(fail2ban.desired_conf(bantime="16h"), encoding="utf-8")
+    jail.write_text(policy.desired_conf(bantime="16h"), encoding="utf-8")
     filter_path.write_text(
-        fail2ban.desired_caddy_filter(protected_paths=("/previous",)), encoding="utf-8"
+        policy.desired_caddy_filter(protected_paths=("/previous",)), encoding="utf-8"
     )
     baseline = (jail.read_bytes(), filter_path.read_bytes())
     results = fail2ban.apply_fail2ban(
@@ -1120,14 +1287,64 @@ def test_file_config_validation_failure_restores_previous_ssh_and_filter(
 
 
 def test_apply_does_not_interleave_with_caddy_transaction(fake_exec: Any, files: Path) -> None:
-    with locked_target(caddy.CADDYFILE.parent):
+    with locked_target(caddy_files.CADDYFILE.parent):
         (result,) = fail2ban.apply_fail2ban(Runner(exec_fn=fake_exec))
     assert result.status is Status.FAIL
     assert "locked" in result.detail
     assert fake_exec.calls == []
 
 
-def test_apply_keeps_both_locks_through_final_verification(
+@pytest.mark.parametrize("installed", [False, True])
+@pytest.mark.parametrize("output", ['{"nftables":[{"chain":{"name":"LHM-orphan"}}]}', None])
+def test_fail2ban_requires_nft_evidence_before_writes(
+    fake_exec: FakeExec,
+    files: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    installed: bool,
+    output: str | None,
+) -> None:
+    _fake_tools(fake_exec, active=installed)
+    if not installed:
+        fake_exec.responses.insert(0, ("dpkg-query", 1, "", "not installed"))
+    monkeypatch.setattr(fail2ban, "confirm_once", lambda plan: True)
+
+    def execute(cmd: list[str], timeout: float | None) -> subprocess.CompletedProcess[str]:
+        if cmd[0] == "/usr/sbin/nft":
+            with pytest.raises(BlockingIOError), locked_target(firewall.UFW_LOCK_TARGET):
+                pytest.fail("unlocked nft probe")
+            return subprocess.CompletedProcess(cmd, int(output is None), output or "", "")
+        return fake_exec(cmd, timeout)
+
+    results = fail2ban.apply_fail2ban(Runner(exec_fn=execute))
+    assert results[-1].status is Status.FAIL
+    assert "LHM-" in results[-1].detail
+    assert not fail2ban.JAIL_DROPIN.exists()
+    assert not any("apt-get" in cmd and "install" in cmd for cmd in fake_exec.calls)
+
+
+def test_apply_blocks_docker_transaction(fake_exec: FakeExec, files: Path) -> None:
+    with locked_target(firewall.UFW_LOCK_TARGET):
+        (result,) = fail2ban.apply_fail2ban(Runner(exec_fn=fake_exec))
+    assert result.status is Status.FAIL
+    assert not fake_exec.calls
+
+
+def test_apply_checks_journal_under_lock(
+    fake_exec: FakeExec, files: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def unreadable() -> None:
+        with pytest.raises(BlockingIOError), locked_target(firewall.UFW_LOCK_TARGET):
+            pytest.fail("journal read outside firewall lock")
+        raise ValueError("invalid state")
+
+    monkeypatch.setattr(docker_persistent, "read_state", unreadable)
+    (result,) = fail2ban.apply_fail2ban(Runner(exec_fn=fake_exec))
+    assert result.status is Status.FAIL
+    assert "Docker policy" in result.detail
+    assert not fake_exec.calls
+
+
+def test_apply_keeps_locks_through_final_verification(
     fake_exec: Any,
     files: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -1136,13 +1353,17 @@ def test_apply_keeps_both_locks_through_final_verification(
     monkeypatch.setattr(fail2ban, "confirm_once", lambda plan: True)
     verified = False
 
-    def execute(cmd: list[str], timeout: float) -> subprocess.CompletedProcess[str]:
+    def execute(cmd: list[str], timeout: float | None) -> subprocess.CompletedProcess[str]:
         nonlocal verified
         if cmd == ["fail2ban-client", "status", "sshd"]:
             verified = True
-            for path in (caddy.CADDYFILE.parent, fail2ban.JAIL_DROPIN.parents[1]):
+            for path in (
+                caddy_files.CADDYFILE.parent,
+                fail2ban.JAIL_DROPIN.parents[1],
+                firewall.UFW_LOCK_TARGET,
+            ):
                 with pytest.raises(BlockingIOError), locked_target(path):
-                    pytest.fail("verification must still hold both locks")
+                    pytest.fail("verification must still hold all locks")
         return fake_exec(cmd, timeout)
 
     results = fail2ban.apply_fail2ban(Runner(exec_fn=execute))
@@ -1150,20 +1371,37 @@ def test_apply_keeps_both_locks_through_final_verification(
     assert verified
 
 
+@pytest.mark.parametrize("revoke", [False, True])
+def test_caddy_stop_serializes_with_firewall(
+    fake_exec: FakeExec, direct_access: policy.DirectAccess, revoke: bool
+) -> None:
+    _seed_file_jail(direct_access)
+    runner = _fake_access_tools(fake_exec)
+    before = fail2ban.JAIL_DROPIN.read_bytes()
+    with (
+        locked_target(caddy_files.CADDYFILE.parent),
+        locked_target(firewall.UFW_LOCK_TARGET),
+        pytest.raises(BlockingIOError),
+    ):
+        fail2ban.stop_managed_caddy_access(runner, revoke=revoke)
+    assert fail2ban.JAIL_DROPIN.read_bytes() == before
+    assert not fake_exec.calls
+
+
 def test_caddy_transition_can_revoke_only_the_file_jail(
     fake_exec: Any,
-    direct_access: fail2ban.DirectAccess,
+    direct_access: policy.DirectAccess,
 ) -> None:
     _seed_file_jail(direct_access)
     dropin = fail2ban.JAIL_DROPIN
     dropin.write_text(
-        fail2ban.desired_conf(bantime="16h", caddy_mode="file", direct=direct_access),
+        policy.desired_conf(bantime="16h", caddy_mode="file", direct=direct_access),
         encoding="utf-8",
     )
     runner = _fake_access_tools(fake_exec)
-    with locked_target(caddy.CADDYFILE.parent):
+    with locked_target(caddy_files.CADDYFILE.parent):
         assert fail2ban.stop_managed_caddy_access(runner, revoke=True)
-    assert dropin.read_text(encoding="utf-8") == fail2ban.desired_conf(
+    assert dropin.read_text(encoding="utf-8") == policy.desired_conf(
         bantime="16h",
         caddy_mode="unmanaged",
     )
@@ -1174,7 +1412,7 @@ def test_caddy_transition_can_revoke_only_the_file_jail(
 
 def test_apply_reprobes_running_attestation_after_confirmation(
     fake_exec: Any,
-    direct_access: fail2ban.DirectAccess,
+    direct_access: policy.DirectAccess,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     runner = _fake_access_tools(fake_exec)
@@ -1208,6 +1446,32 @@ def test_unknown_fail2ban_service_status_cannot_trigger_activation(
     assert not any(cmd[:2] == ["systemctl", "enable"] for cmd in fake_exec.calls)
 
 
+@pytest.mark.parametrize(("extra", "status"), [("b''", 42), ("b'\\xff'", 0), ("b'x'*2**20", 0)])
+def test_isolated_access_guard(extra: str, status: int) -> None:
+    direct = policy.DirectAccess("a" * 64, ("/private",), DIRECT_GENERATION)
+    command = policy.access_guard(direct)
+    assert len(command.encode()) < 65536
+    python = shlex.split(shlex.split(command)[2])[3]
+    payload = re.search(r"b64decode\('([A-Za-z0-9+/=]+)'\)", python)
+    assert payload
+    script = base64.b64decode(payload[1]).decode()
+    assert "from lhm" not in script and '"/usr/bin/systemctl"' in script
+    output = b"ActiveState=active\nLoadState=loaded\nMainPID=2\nInvocationID=" + b"1" * 32
+    fake = f"import os; os.write(1, {output!r} + b'\\n' + {extra})"
+    script = script.replace('"/usr/bin/systemctl"', f"sys.executable, '-I', '-c', {fake!r}")
+    script = script.replace(
+        'if __name__ == "__main__":',
+        """
+pwd.getpwnam = lambda name: type("User", (), {"pw_uid": 7})
+trusted_log = lambda path, uid: True
+runtime_digest = lambda path, pid: sys.argv[1]
+if __name__ == "__main__":""",
+    )
+    cmd = ["/usr/bin/python3", "-I", "-S", "-c", script, direct.digest, "/socket", "/log"]
+    result = Runner().stream(cmd, check=False)
+    assert (result.returncode, result.stdout, result.stderr) == (status, b"", b"")
+
+
 def test_guard_reopens_rotated_file_and_refuses_writable_or_symlink(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -1224,7 +1488,7 @@ def test_guard_reopens_rotated_file_and_refuses_writable_or_symlink(
         path = Path(os.readlink(f"/proc/self/fd/{fd}"))
         if path not in {directory, log}:
             fields = list(meta)
-            fields[0] &= ~0o022
+            fields[0] = meta.st_mode & ~0o022
             fields[4] = 0
             return os.stat_result(fields)
         return meta
@@ -1246,9 +1510,13 @@ def test_guard_reopens_rotated_file_and_refuses_writable_or_symlink(
 
 def test_guard_binds_unix_admin_response_to_main_pid(tmp_path: Path) -> None:
     body = b'{"apps":{}}'
-    path = tmp_path / "admin.sock"
-    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as server:
+    with ExitStack() as cleanup, socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as server:
+        # Keep the filesystem socket below sun_path's limit even with a long TMPDIR.
+        directory = os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY)
+        cleanup.callback(os.close, directory)
+        path = Path(f"/proc/self/fd/{directory}/admin.sock")
         server.bind(str(path))
+        cleanup.callback(path.unlink)
         server.listen()
         server.settimeout(2)
         with pytest.raises(ValueError, match="wrong Caddy admin socket peer"):
@@ -1299,7 +1567,7 @@ def test_direct_attestation_refuses_nonliteral_paths(
 def test_auto_caddy_refuses_single_retry(
     fake_exec: Any,
     files: Path,
-    direct_access: fail2ban.DirectAccess,
+    direct_access: policy.DirectAccess,
 ) -> None:
     _fake_access_tools(fake_exec)
     (result,) = fail2ban.apply_fail2ban(
@@ -1317,7 +1585,7 @@ def test_auto_caddy_refuses_single_retry(
 def test_external_caddy_jail_remains_authoritative(
     fake_exec: Any,
     files: Path,
-    direct_access: fail2ban.DirectAccess,
+    direct_access: policy.DirectAccess,
     monkeypatch: pytest.MonkeyPatch,
     relative: str,
 ) -> None:
@@ -1357,7 +1625,7 @@ def test_restart_jails_when_already_active(
     is never created.
     """
     (files / "jail.d").mkdir(parents=True)
-    (files / "jail.d" / "99-lhm.local").write_text(fail2ban.JAIL_HEADER, encoding="utf-8")
+    (files / "jail.d" / "99-lhm.local").write_text(policy.JAIL_HEADER, encoding="utf-8")
     monkeypatch.setattr(fail2ban, "confirm_once", lambda plan: True)
     _fake_tools(fake_exec, active=True)
     results = fail2ban.apply_fail2ban(Runner(exec_fn=fake_exec))
@@ -1377,7 +1645,7 @@ def test_restart_path_enables_when_inactive(
     fake_exec: Any, files: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     (files / "jail.d").mkdir(parents=True)
-    (files / "jail.d" / "99-lhm.local").write_text(fail2ban.JAIL_HEADER, encoding="utf-8")
+    (files / "jail.d" / "99-lhm.local").write_text(policy.JAIL_HEADER, encoding="utf-8")
     monkeypatch.setattr(fail2ban, "confirm_once", lambda plan: True)
     _fake_tools(fake_exec, active=False)
     fail2ban.apply_fail2ban(Runner(exec_fn=fake_exec))
@@ -1392,7 +1660,7 @@ def test_second_run_is_idempotent(
 ) -> None:
     dropin = files / "jail.d" / "99-lhm.local"
     dropin.parent.mkdir(parents=True)
-    dropin.write_text(fail2ban.desired_conf(), encoding="utf-8")
+    dropin.write_text(policy.desired_conf(), encoding="utf-8")
     dbfile = files.parent / "lib" / "fail2ban.sqlite3"
     dbfile.parent.mkdir(parents=True)
     dbfile.write_bytes(b"db")
@@ -1485,12 +1753,12 @@ def test_query_reports_inaccessible_paths_as_unverifiable(
     custom_dbfile: bool,
     probe_errno: int,
 ) -> None:
-    from lhm import cli
+    from lhm import checkers, cli_query
 
     dropin = fail2ban.JAIL_DROPIN
     dropin.parent.mkdir(parents=True)
-    direct = fail2ban.DirectAccess("a" * 64, ("/private",), DIRECT_GENERATION)
-    dropin.write_text(fail2ban.desired_conf(caddy_mode="file", direct=direct), encoding="utf-8")
+    direct = policy.DirectAccess("a" * 64, ("/private",), DIRECT_GENERATION)
+    dropin.write_text(policy.desired_conf(caddy_mode="file", direct=direct), encoding="utf-8")
     filter_path = fail2ban.CADDY_ACCESS_FILTER
     dbfile = files / "custom.sqlite3" if custom_dbfile else fail2ban.DBFILE
     if custom_dbfile:
@@ -1506,13 +1774,18 @@ def test_query_reports_inaccessible_paths_as_unverifiable(
 
     monkeypatch.setattr(Path, "stat", inaccessible)
     runner = Runner(exec_fn=fake_exec)
-    _, rows, payload, row_colors = cli._query_fail2ban(runner)
+    table = Mock()
+    monkeypatch.setattr(cli_query, "print_table", table)
+    assert cli_query.handle_query(Namespace(target="fail2ban"), runner, as_json=False) == 0
+    rows = table.call_args.args[1]
+    payload = table.call_args.kwargs["payload"]
+    row_colors = table.call_args.kwargs["row_colors"]
     assert payload["dbfile"] == str(dbfile)
     for key in ("dbfile_present", "caddy_filter_present", "legacy_jail_local_present"):
         assert payload[key] is None
     for label in ("dbfile present", "caddy filter", "legacy jail.local"):
         assert row_colors[rows.index([label, "unverifiable"])] == [None, Color.YELLOW]
-    ok, detail = cli._check_fail2ban(runner)
+    ok, detail = checkers.check_fail2ban(runner)
     assert not ok
     assert f"dbfile at {dbfile} unverifiable" in detail
     assert f"{filter_path} unverifiable" in detail
@@ -1536,9 +1809,7 @@ def test_apply_refuses_inaccessible_caddy_override(
     assert result.detail == "permission denied"
 
 
-def test_dbfile_comes_from_the_daemon_dump(
-    fake_exec: Any, files: Path, tmp_path: Path
-) -> None:
+def test_dbfile_comes_from_the_daemon_dump(fake_exec: Any, files: Path, tmp_path: Path) -> None:
     real_db = tmp_path / "var" / "lib" / "fail2ban.sqlite3"
     real_db.parent.mkdir(parents=True)
     real_db.write_bytes(b"db")
@@ -1550,7 +1821,7 @@ def test_dbfile_comes_from_the_daemon_dump(
             "",
         )
     )
-    path, present = fail2ban.dbfile_path(Runner(exec_fn=fake_exec))
+    path, present = client.dbfile_path(Runner(exec_fn=fake_exec), fail2ban.DBFILE)
     assert path == real_db
     assert present is True
 
@@ -1559,7 +1830,7 @@ def test_dbfile_falls_back_to_the_packaging_default(
     fake_exec: Any, files: Path, tmp_path: Path
 ) -> None:
     fake_exec.responses.append(("fail2ban-client -d", 127, "", "not found"))
-    path, present = fail2ban.dbfile_path(Runner(exec_fn=fake_exec))
+    path, present = client.dbfile_path(Runner(exec_fn=fake_exec), fail2ban.DBFILE)
     assert path == tmp_path / "lib" / "fail2ban.sqlite3"
     assert present is False
 
@@ -1567,11 +1838,11 @@ def test_dbfile_falls_back_to_the_packaging_default(
 def test_check_includes_dropin_filter_and_dbfile(
     fake_exec: Any, files: Path, tmp_path: Path
 ) -> None:
-    from lhm import cli
+    from lhm import checkers
 
     dropin = files / "jail.d" / "99-lhm.local"
     dropin.parent.mkdir(parents=True)
-    dropin.write_text(fail2ban.desired_conf(caddy=True), encoding="utf-8")
+    dropin.write_text(policy.desired_conf(caddy=True), encoding="utf-8")
     dbfile = tmp_path / "lib" / "fail2ban.sqlite3"
     dbfile.parent.mkdir(parents=True)
     dbfile.write_bytes(b"db")
@@ -1582,7 +1853,7 @@ def test_check_includes_dropin_filter_and_dbfile(
             ("fail2ban-client -d", 0, f"['set', 'dbfile', '{dbfile}']\n", ""),
         ]
     )
-    ok, detail = cli._check_fail2ban(Runner(exec_fn=fake_exec))
+    ok, detail = checkers.check_fail2ban(Runner(exec_fn=fake_exec))
     # caddy is enabled in the drop-in but filter.d/caddy-lhm.conf is missing.
     assert ok is False
     assert "caddy-lhm.conf missing" in detail
@@ -1591,11 +1862,11 @@ def test_check_includes_dropin_filter_and_dbfile(
 def test_check_reports_ok_when_everything_is_in_place(
     fake_exec: Any, files: Path, tmp_path: Path
 ) -> None:
-    from lhm import cli
+    from lhm import checkers
 
     dropin = files / "jail.d" / "99-lhm.local"
     dropin.parent.mkdir(parents=True)
-    dropin.write_text(fail2ban.desired_conf(), encoding="utf-8")
+    dropin.write_text(policy.desired_conf(), encoding="utf-8")
     dbfile = tmp_path / "lib" / "fail2ban.sqlite3"
     dbfile.parent.mkdir(parents=True)
     dbfile.write_bytes(b"db")
@@ -1606,6 +1877,6 @@ def test_check_reports_ok_when_everything_is_in_place(
             ("fail2ban-client -d", 0, f"['set', 'dbfile', '{dbfile}']\n", ""),
         ]
     )
-    ok, detail = cli._check_fail2ban(Runner(exec_fn=fake_exec))
+    ok, detail = checkers.check_fail2ban(Runner(exec_fn=fake_exec))
     assert ok is True, detail
     assert "sshd jail configured and active" in detail

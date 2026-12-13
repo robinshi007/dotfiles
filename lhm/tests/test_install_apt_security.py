@@ -1,5 +1,7 @@
+import fcntl
 import os
 import pty
+import select
 import shlex
 import shutil
 import subprocess
@@ -52,11 +54,13 @@ class Install:
             timeout=10,
         )
 
-    def confirm(self, timeout: float = 10.0) -> tuple[int, str]:
+    def confirm(
+        self, *args: str, timeout: float = 30.0, swap_helper: bool = False
+    ) -> tuple[int, str]:
         master, slave = pty.openpty()
         try:
             with subprocess.Popen(
-                [self.script],
+                [self.script, *args],
                 cwd=self.work,
                 env=self.env,
                 stdin=slave,
@@ -64,6 +68,17 @@ class Install:
                 stderr=subprocess.STDOUT,
                 text=True,
             ) as proc:
+                if swap_helper:
+                    assert proc.stdout
+                    prompt = b""
+                    while b"Type y: " not in prompt:
+                        assert select.select([proc.stdout], [], [], timeout)[0]
+                        chunk = os.read(proc.stdout.fileno(), 4096)
+                        assert chunk, prompt
+                        prompt += chunk
+                    self.script.with_name("_apt_upgrade.py").write_text(
+                        "raise SystemExit('worktree helper executed')\n"
+                    )
                 os.write(master, b"y\n")
                 try:
                     output, _ = proc.communicate(timeout=timeout)
@@ -86,6 +101,9 @@ def install(tmp_path: Path) -> Install:
         (project / name).mkdir(parents=True)
     script = Path(shutil.copy2(SCRIPT, project / "scripts"))
     shutil.copy2(SCRIPT.with_name("_install_common.sh"), project / "scripts/_install_common.sh")
+    shutil.copy2(SCRIPT.with_name("_apt_upgrade.py"), project / "scripts")
+    for name in apt_runtime.WORKER_FILES:
+        (project / name).touch()
     sources = project / "src/lhm"
     (sources / "__init__.py").touch()
     shutil.copyfile(PROJECT / "src/lhm/core/apt_runtime.py", sources / "core/apt_runtime.py")
@@ -93,19 +111,18 @@ def install(tmp_path: Path) -> Install:
         "from pathlib import Path\n"
         "TEMPLATES_DIR = Path(__file__).resolve().parents[3] / 'templates'\n"
         "def render_template(name, **kwargs):\n"
-        "    assert (TEMPLATES_DIR / name).read_text() == '# committed\\n'\n"
+        "    assert (TEMPLATES_DIR / name).read_text().startswith(('# committed', '// Managed'))\n"
     )
     (sources / "modules/updates.py").write_text(
         "def automatic_main(*, windowed=False):\n"
         "    print('committed windowed worker' if windowed else 'committed automatic worker')\n"
         "    return 0\n"
     )
-    for name in ("unattended-upgrades.conf.tmpl", "apt-security.sources.tmpl"):
-        (project / "templates" / name).write_text("# committed\n")
+    (project / "templates/apt-security.sources.tmpl").write_text("# committed\n")
 
     fake_root = tmp_path / "fake root"
     libexec = fake_root / "usr/local/libexec"
-    for directory in (fake_root, fake_root / "usr", libexec.parent):
+    for directory in (fake_root, fake_root / "run", fake_root / "usr", libexec.parent):
         directory.mkdir(mode=0o700)
     work, tools, prefix = (tmp_path / name for name in ("other cwd", "bin", "Python image"))
     work.mkdir()
@@ -203,6 +220,7 @@ scenario = mode.read_text() if mode.exists() else ""
 root = Path({str(fake_root)!r})
 libexec = root / "usr/local/libexec"
 code = args[7].replace("libexec=/usr/local/libexec", "libexec=" + quote(str(libexec)))
+code = code.replace("/run/.lhm-apt-control.lhm.lock", str(root / "run/.lhm-apt-control.lhm.lock"))
 for relative in ("/", "/usr", "/usr/local"):
     code = code.replace(f"trusted_dir {{relative}}\\n",
                         f"trusted_dir {{quote(str(root / relative[1:]))}}\\n")
@@ -226,13 +244,33 @@ elif scenario == "late-conflict":
     code = code.replace('publishing=true', 'ln -s missing -- "$dest"\\npublishing=true')
 elif scenario == "kill-after-publish":
     code = code.replace("printf 'Installed", 'kill -KILL "$$"\\n' + "printf 'Installed")
+elif scenario == "replace-failed":
+    code = code.replace("os.replace(candidate, dest)", 'raise OSError("replace failed")')
+elif scenario == "sync-failed":
+    code = code.replace("    fd = os.open(path,", '    if path.name == "python3.13": '
+                        'raise OSError("image sync failed")\\n    fd = os.open(path,')
+elif scenario in ("rollback", "foreign-after", "interrupt", "restore-failed", "old-changed"):
+    action = {{
+        "rollback": '(stage / "entry.py").unlink()',
+        "restore-failed": 'raise ValueError("failed after publish")',
+        "old-changed": '(previous / "python/bin/python3.13").write_text("bad"); '
+                       'raise ValueError("failed after publish")',
+        "foreign-after": 'dest.write_text("foreign"); raise ValueError("failed after publish")',
+        "interrupt": "os.kill(os.getpid(), signal.SIGTERM)",
+    }}[scenario]
+    code = code.replace("probe(dest, new)", action)
+    if scenario == "restore-failed":
+        code = code.replace("os.replace(backup, dest)", 'raise OSError("restore failed")')
+elif scenario == "foreign-under-lock":
+    anchor = "        lock_control()"
+    code = code.replace(anchor, anchor + '; dest.write_text("other")')
 else:
     before_trust_check = {{
         "writable-tree": 'chmod g+w -- "$stage/python/lib/python3.13"',
         "linked-tree": 'ln -s missing -- "$stage/python/lib/extra"',
         "hardlinked-tree": 'ln -- "$stage/entry.py" "$stage/python/lib/extra"',
         "stale-probe": (
-            'sed -i s/lhm-apt-security-v2/lhm-apt-security-v1/ '
+            'sed -i s/lhm-apt-security-v3/lhm-apt-security-v1/ '
             '"$stage/src/lhm/core/apt_runtime.py"'
         ),
         "changed-template": 'printf "# extra\\\\n" > "$stage/templates/extra.tmpl"',
@@ -269,6 +307,233 @@ def test_dry_run_and_confirmation_do_not_call_sudo(install: Install) -> None:
     assert install.run().returncode == 3
     assert not (install.work / "sudo-called").exists()
     assert not install.libexec.exists()
+
+
+def _head(install: Install) -> str:
+    return subprocess.check_output(
+        ["git", "rev-parse", "HEAD"], cwd=install.repo, env=install.env, text=True, timeout=10
+    ).strip()
+
+
+def test_upgrade_requires_reviewed_source(install: Install) -> None:
+    commit = _head(install)
+    for args in (("--upgrade",), ("--from", commit), ("--upgrade", "--from", "HEAD")):
+        assert install.run(*args).returncode == 2
+    args = ("--upgrade", "--from", commit)
+    plan = install.run(*args, "--dry-run")
+    assert plan.returncode == 0 and commit in plan.stdout
+    assert not (install.work / "sudo-called").exists()
+    status, output = install.confirm(*args)
+    assert status != 0 and "missing upgrade destination" in output
+    assert not install.dest.exists()
+
+
+def test_common_helper_is_frozen_before_worktree_swap(install: Install) -> None:
+    common = install.script.with_name("_install_common.sh")
+    original = common.read_bytes()
+    common.write_bytes(original + b"\n")
+    assert "reviewed Git HEAD" in install.run("--dry-run").stderr
+    common.write_bytes(original)
+    _executable(
+        install.work.parent / "bin/cmp",
+        """#!/bin/bash
+set -eu
+/usr/bin/cmp "$@"
+if [[ $3 == */_install_common.sh ]]; then
+    printf 'exit 81\\n' > "$3"
+fi
+""",
+    )
+    assert install.run("--dry-run").returncode == 0
+    assert common.read_text() == "exit 81\n"
+
+
+# Frozen v2 disk contract, independent of the checkout's Git history and v3 bundler.
+V2_LAUNCHER = (
+    "#!/bin/sh\nset -eu\numask 022\ncd /\n"
+    'runtime="{runtime}"\n'
+    "exec /usr/bin/env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin LC_ALL=C HOME=/root \\\n"
+    '    "$runtime/python/bin/python3.13" -I -S -B "$runtime/entry.py" "$@"\n'
+)
+V2_ENTRY = """\
+import sys
+from pathlib import Path
+
+root = Path(__file__).parent
+prefix = str(root / "python")
+if (
+    sys.implementation.name != "cpython" or sys.version_info[:2] != (3, 13)
+    or (sys.prefix, sys.base_prefix, sys.exec_prefix, sys.base_exec_prefix) != (prefix,) * 4
+    or not all(path.startswith(prefix + "/") for path in sys.path)
+):
+    raise SystemExit("lhm apt-daily: invalid private interpreter prefix")
+sys.path.append(str(root / "src"))
+from lhm.core.apt_runtime import worker_main
+
+raise SystemExit(worker_main(sys.argv[1:]))
+"""
+
+
+def _install_v2(install: Install) -> None:
+    project = install.repo / "lhm"
+    (project / "src/lhm/core/apt_runtime.py").write_text(f"""\
+import hashlib
+PROTOCOL = "lhm-apt-security-v2"
+LAUNCHER = {V2_LAUNCHER!r}
+ENTRYPOINT = {V2_ENTRY!r}
+
+def runtime_identity(root):
+    digest = hashlib.sha256()
+    for folder, pattern in (("src/lhm", "*.py"), ("templates", "*.tmpl")):
+        for path in sorted((root / folder).rglob(pattern)):
+            digest.update(str(path.relative_to(root)).encode() + b"\\0")
+            digest.update(hashlib.sha256(path.read_bytes()).digest())
+    return PROTOCOL + " " + digest.hexdigest()
+
+def worker_main(args):
+    raise AssertionError("must not execute the old worker")
+""")
+    (project / "templates/unattended-upgrades.conf.tmpl").write_text(
+        'APT::Periodic::Update-Package-Lists "1";\n'
+    )
+    install.commit()
+    runtime = install.libexec / ".lhm-apt-security.v2ABC123"
+    install.libexec.mkdir(mode=0o755)
+    runtime.mkdir(mode=0o700)
+    for name in ("src", "templates"):
+        shutil.copytree(project / name, runtime / name)
+    shutil.copytree(install.work.parent / "Python image", runtime / "python")
+    (runtime / "entry.py").write_text(V2_ENTRY)
+    for path in runtime.rglob("*"):
+        path.chmod(0o700 if path.is_dir() or path.stat().st_mode & 0o100 else 0o600)
+    _executable(install.dest, V2_LAUNCHER.format(runtime=runtime))
+
+
+@pytest.mark.parametrize("version", [2, 3])
+def test_upgrade_from_reviewed_archive(install: Install, version: int) -> None:
+    sources = install.repo / "lhm/src/lhm"
+    module = sources / "core/apt_runtime.py"
+    current = _head(install)
+    (sources / "unrelated.py").write_text("# v2 only\n")
+    if version == 2:
+        _install_v2(install)
+    else:
+        install.commit()
+        status, output = install.confirm()
+        assert status == 0, output
+    old = _head(install)
+    (previous,) = install.libexec.glob(".lhm-apt-security.*")
+    assert (previous / "src/lhm/unrelated.py").exists() == (version == 2)
+    assert (previous / "templates/unattended-upgrades.conf.tmpl").exists() == (version == 2)
+    original = install.dest.read_bytes()
+    install.git("restore", f"--source={current}", "lhm")
+    module.write_text(module.read_text() + "\n# reviewed new worker\n")
+    install.commit()
+    module.write_text("raise AssertionError('dirty checkout')\n")
+    status, output = install.confirm("--upgrade", "--from", old, swap_helper=True)
+    assert status == 0, output
+    (backup,) = install.libexec.glob(".lhm-apt-backup.*")
+    assert backup.read_bytes() == original and backup.stat().st_nlink == 1
+    assert install.dest.read_bytes() != original and install.dest.stat().st_nlink == 1
+    assert previous.is_dir()
+    (new,) = set(install.libexec.glob(".lhm-apt-security.*")) - {previous}
+    assert not (new / "src/lhm/unrelated.py").exists()
+    assert (new / "src/lhm/core/apt_runtime.py").read_text().endswith("# reviewed new worker\n")
+
+
+@pytest.mark.parametrize("mode", [["--probe"], ["--probe", "--windowed"]])
+def test_upgrade_requires_exact_probes(install: Install, mode: list[str]) -> None:
+    status, output = install.confirm()
+    assert status == 0, output
+    old = _head(install)
+    original = install.dest.stat()
+    module = install.repo / "lhm/src/lhm/core/apt_runtime.py"
+    module.write_text(
+        module.read_text().replace(
+            "print(runtime_identity())",
+            f"print(runtime_identity() + (' ' if args == {mode!r} else ''))",
+        )
+    )
+    install.commit()
+    status, output = install.confirm("--upgrade", "--from", old)
+    assert status != 0 and "staged worker protocol or build mismatch" in output, output
+    assert os.path.samestat(original, install.dest.stat())
+    assert len(list(install.libexec.glob(".lhm-apt-security.*"))) == 1
+
+
+@pytest.mark.parametrize(
+    "scenario",
+    [
+        "foreign",
+        "entry",
+        "modified",
+        "interpreter",
+        "stdlib",
+        "linked",
+        "lock",
+        "foreign-under-lock",
+        "replace-failed",
+        "sync-failed",
+        "rollback",
+        "restore-failed",
+        "old-changed",
+        "foreign-after",
+        "interrupt",
+    ],
+)
+def test_upgrade_failures(install: Install, scenario: str) -> None:
+    status, output = install.confirm()
+    assert status == 0, output
+    (previous,) = install.libexec.glob(".lhm-apt-security.*")
+    lock = install.libexec.parents[2] / "run/.lhm-apt-control.lhm.lock"
+    if scenario == "foreign":
+        install.dest.write_text("#!/bin/sh\nexit 0\n")
+    elif scenario == "entry":
+        (previous / "entry.py").write_text("raise AssertionError()\n")
+    elif scenario == "modified":
+        (previous / "src/lhm/core/apt_runtime.py").write_text("raise AssertionError()\n")
+    elif scenario == "interpreter":
+        (previous / "python/bin/python3.13").write_text("#!/bin/sh\nexit 0\n")
+    elif scenario == "stdlib":
+        (previous / "python/lib/python3.13/encodings/__init__.py").write_text("# changed\n")
+    elif scenario == "linked":
+        (previous / "python/extra").symlink_to("missing")
+    else:
+        (install.work / "mode").write_text(scenario)
+    original = install.dest.read_bytes()
+    with lock.open("w") as stream:
+        lock.chmod(0o600)
+        if scenario == "lock":
+            fcntl.flock(stream, fcntl.LOCK_EX)
+        status, output = install.confirm("--upgrade", "--from", _head(install))
+    assert status != 0, output
+    assert previous.is_dir()
+    if scenario in {"foreign-after", "interrupt", "restore-failed", "old-changed"}:
+        assert "retaining both runtimes" in output
+        assert len(list(install.libexec.glob(".lhm-apt-security.*"))) == 2
+        if scenario == "foreign-after":
+            assert install.dest.read_text() == "foreign"
+        else:
+            assert install.dest.read_bytes() != original
+        if scenario == "restore-failed":
+            assert "restore failed" in output
+        if scenario == "old-changed":
+            assert "CPython payload differs" in output
+    else:
+        assert list(install.libexec.glob(".lhm-apt-security.*")) == [previous]
+        assert install.dest.read_bytes() == (
+            b"other" if scenario == "foreign-under-lock" else original
+        )
+        if scenario == "rollback":
+            assert "restored previous launcher" in output
+        elif scenario == "lock":
+            assert "APT control lock is busy" in output
+        elif scenario == "replace-failed":
+            assert "replace failed" in output
+        elif scenario == "sync-failed":
+            assert "image sync failed" in output
+        elif scenario in {"interpreter", "stdlib"}:
+            assert "CPython payload differs" in output
 
 
 @pytest.mark.parametrize(
@@ -323,10 +588,11 @@ def test_install_and_run_without_checkout_then_refuse_reinstall(
     monkeypatch.setattr(apt_timer, "HELPER", install.dest)
     # The staged fixture uses this test user's UID and a temporary parent;
     # verify exactly the production launcher contents and invoke its real probe.
-    monkeypatch.setattr(apt_timer, "_trusted_path", lambda *args, **kwargs: None)
+    monkeypatch.setattr(apt_timer, "_TRUST_ROOT", install.libexec.parents[2])
+    monkeypatch.setattr(apt_timer, "_ROOT_UID", os.geteuid())
     monkeypatch.setattr(apt_runtime, "_ROOT_UID", os.geteuid())
     expected = apt_runtime.runtime_identity(runtime)
-    assert expected.startswith("lhm-apt-security-v2 ")
+    assert expected.startswith("lhm-apt-security-v3 ")
     monkeypatch.setattr(
         apt_timer,
         "runtime_identity",
@@ -447,7 +713,10 @@ from lhm.core.apt_runtime import runtime_identity
 from lhm.core.files import TEMPLATES_DIR, render_template
 
 assert TEMPLATES_DIR.is_relative_to(Path(sys.prefix))
-assert "Unattended-Upgrade" in render_template("unattended-upgrades.conf.tmpl")
+assert "Types: deb" in render_template(
+    "apt-security.sources.tmpl", uri="uri", suite="suite", arch="arch",
+    keyring="keyring", components="components",
+)
 print(runtime_identity())
 """,
     )
@@ -495,10 +764,10 @@ def test_runtime_verifier_rejects_nested_untrusted_paths(
         ("bad-artifact", "artifact digest mismatch"),
         ("linked-artifact", "unsafe artifact entry"),
         ("oversized-artifact", "artifact is too large"),
-        ("bad-probe", "staged worker probe failed"),
+        ("bad-probe", "cannot identify the committed worker release"),
         ("legacy-worker", "staged worker probe failed"),
-        ("stale-probe", "staged worker protocol or build mismatch"),
-        ("changed-template", "staged worker protocol or build mismatch"),
+        ("stale-probe", "worker protocol or build mismatch"),
+        ("changed-template", "worker protocol or build mismatch"),
         ("writable-tree", "staged worker tree contains an untrusted path"),
         ("linked-tree", "staged worker tree contains an untrusted path"),
         ("hardlinked-tree", "staged worker tree contains an untrusted path"),
@@ -528,5 +797,5 @@ def test_refuses_unsafe_install(install: Install, scenario: str, message: str) -
     if scenario in {"dangling-target", "late-conflict"}:
         assert install.dest.readlink() == Path("missing")
         assert list(install.libexec.iterdir()) == [install.dest]
-    else:
+    elif scenario != "bad-probe":
         assert list(install.libexec.iterdir()) == []

@@ -16,7 +16,7 @@ import pytest
 from app_state_fixture import state_chown
 
 from lhm import cli
-from lhm.core import app_health, app_identity, app_unit
+from lhm.core import app_health, app_identity, app_process, app_unit, unit_paths
 from lhm.core.runner import Runner
 from lhm.modules import app_service
 
@@ -366,7 +366,7 @@ def managed_host(host: Host, monkeypatch: pytest.MonkeyPatch) -> Host:
         lines.append(f"{i} 10 8:1 {logical} {point} rw - ext4 /dev/root rw")
     lines.append(f"16 10 8:1 {state_path} {state_path} rw - ext4 /dev/root rw")
     host.write(f"{proc}/mountinfo", "\n".join(lines) + "\n")
-    real_root_stat = app_unit._root_stat
+    real_root_stat = app_process._root_stat
 
     def root_stat(fd: int, path: PurePosixPath) -> os.stat_result:
         # Model bind mounts without ever entering or modifying a real mount namespace.
@@ -379,7 +379,7 @@ def managed_host(host: Host, monkeypatch: pytest.MonkeyPatch) -> Host:
                 return host.path(str(path)).stat()
         return real_root_stat(fd, path)
 
-    monkeypatch.setattr(app_unit, "_root_stat", root_stat)
+    monkeypatch.setattr(app_process, "_root_stat", root_stat)
     host.events.clear()
     host.commands.clear()
     host.chowns.clear()
@@ -390,7 +390,8 @@ def managed_host(host: Host, monkeypatch: pytest.MonkeyPatch) -> Host:
 def host(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Host:
     host = Host(tmp_path)
     tmp_path.chmod(0o755)
-    for module in (app_health, app_identity, app_unit, app_service):
+    monkeypatch.setattr(unit_paths, "ROOT_UID", os.geteuid())
+    for module in (app_health, app_identity, app_service):
         monkeypatch.setattr(module, "_ROOT_UID", os.geteuid())
     monkeypatch.setattr(app_identity, "_SYSTEM_IDS", tuple(sorted({host.uid, host.gid})))
     # Reserve the other fixture ID in each database to keep UID/GID allocation distinct.

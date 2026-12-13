@@ -57,6 +57,12 @@ Use `127.0.0.1:@LAPI@` in `fixtures/config.yaml` and
 substitutes `18081` and `17422` to match the fixed seam. Caddy and the
 counting backend use `18880` and `18882`, respectively.
 
+Before module inventory, the strict runner copies Caddy into a Linux memfd,
+seals it against writes and resizing, and verifies the sealed bytes against
+the pin. Inventory, adaptation and launch all execute that same descriptor
+via `/proc/self/fd`. The guest must permit executable memfds. This protection
+does not extend to path-based CrowdSec, cscli or stock Caddy execution.
+
 The runner checks the manifest and binaries, the registered patched handler
 (not stock AppSec), the exact fixed Caddyfile, the sealed adapted JSON fed to
 Caddy, and executable digests of the running processes. With real AppSec,
@@ -67,6 +73,25 @@ responses from a consulted loopback stub and restores real AppSec.
 The default stock candidate is unchanged. Strict results apply only to
 **bodyless HTTP/1 GET** with this fixed seam: no POST, streaming, integrated
 LAPI decisions, production readiness or reusable activation evidence.
+
+## Offline asset check (no VM required)
+
+```sh
+python3 -I integration/waf_acceptance.py --check-assets /absolute/bundle
+python3 -I integration/waf_acceptance.py --check-assets --strict-trial /absolute/bundle "$REVIEWED_SHA256"
+```
+
+This read-only check verifies manifest names, required pins, file hashes and
+binary execute permissions without probing a guest, launching processes or
+activating anything. Strict mode also checks the independently reviewed
+`sha256.json` digest and strict artifact pins. Use a regular, non-symlink
+manifest and canonical relative names (no `./` aliases or reserved credentials).
+Each input is opened without following links in any path component, then
+checked and read through the same descriptor. The check does not snapshot
+the bundle or create executable copies. Keep the bundle unchanged.
+Exit 0 means pins verified only, 77 means skipped (e.g. missing inputs), and
+1 means failure. This does not establish provenance or runtime behavior.
+Disposable-VM acceptance always rechecks the bundle in isolation.
 
 ## Operator-supplied inputs
 

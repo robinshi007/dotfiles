@@ -80,8 +80,8 @@ def lookup_account(
     if result.returncode == 2:
         return None
     if result.returncode == 124:
-        timeout = TimeoutError(errno.ETIMEDOUT, "account lookup timed out")
-        raise UserKeysError("account lookup failed (rc=124)") from timeout
+        timeout_error = TimeoutError(errno.ETIMEDOUT, "account lookup timed out")
+        raise UserKeysError("account lookup failed (rc=124)") from timeout_error
     if not result.ok:
         raise UserKeysError(f"account lookup failed (rc={result.returncode})")
     record = result.stdout.removesuffix("\n")

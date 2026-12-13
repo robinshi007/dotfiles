@@ -125,7 +125,7 @@ class RestartFailingExec:
         self.calls: list[list[str]] = []
         self.remaining_failures = fail_times
 
-    def __call__(self, cmd: list[str], timeout: float) -> subprocess.CompletedProcess[str]:
+    def __call__(self, cmd: list[str], timeout: float | None) -> subprocess.CompletedProcess[str]:
         self.calls.append(list(cmd))
         if cmd[:4] == ["systemctl", "show", "-p", "LoadState"]:
             return subprocess.CompletedProcess(cmd, 0, "loaded\n", "")

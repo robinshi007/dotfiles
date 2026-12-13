@@ -85,8 +85,8 @@ def manager(
     show_rc: int = 0,
     on_stop: Callable[[], None] = lambda: None,
 ) -> Runner:
-    def execute(cmd: list[str], timeout: float) -> subprocess.CompletedProcess[str]:
-        assert 0 < timeout <= 10
+    def execute(cmd: list[str], timeout: float | None) -> subprocess.CompletedProcess[str]:
+        assert timeout is not None and 0 < timeout <= 10
         assert cmd[:2] == ["/usr/bin/systemctl", "--system"]
         assert cmd[-1] == TIMER
         if cmd[2] == "stop":

@@ -1,972 +1,36 @@
-"""argparse assembly and exit codes for the ``lhm`` CLI."""
+"""Global guards and command dispatch for the ``lhm`` CLI."""
 
 import argparse
-import json
 import logging
 import sys
 from contextlib import nullcontext, redirect_stdout
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
 
-from lhm import checkers as checkers_module
-from lhm.core import checks, colors, waf_policy
-from lhm.core.backup import backup_file, newest_backup, rollback_file
+from lhm import checkers, cli_query, cli_rollback
+from lhm.cli_parser import (
+    EXIT_ABORT,
+    EXIT_FAIL,
+    EXIT_OK,
+    EXIT_USAGE,
+    SINGBOX_ACTIONS,
+    SSH_CONFIRM_HINT,
+    SSH_RECOVER_HINT,
+    build_parser,
+)
+from lhm.core import colors, waf_policy
 from lhm.core.colors import Color
 from lhm.core.confirm import confirm_once, is_root
 from lhm.core.distro import DistroError
-from lhm.core.files import locked_target
 from lhm.core.mutations import mutation_mode, mutations_allowed
 from lhm.core.report import RowColor, Status, StepResult, print_json, print_steps, print_table
 from lhm.core.runner import CommandError, Runner
 from lhm.core.singbox_reality import RealitySettings
-from lhm.modules import APPLY_ALL_ORDER, MODULES, docker_policy, exposure, resolve, ssh_watchdog
-from lhm.modules import alert as alert_module
+from lhm.modules import APPLY_ALL_ORDER, MODULES, docker_policy, resolve, ssh_watchdog
 from lhm.modules import app_enroll as app_enroll_module
-from lhm.modules import app_service as app_service_module
-from lhm.modules import audit as audit_module
-from lhm.modules import backup as backup_module
-from lhm.modules import fail2ban as fail2ban_module
-from lhm.modules import firewall as firewall_module
-from lhm.modules import logging as logging_module
-from lhm.modules import sandbox as sandbox_module
-from lhm.modules import services as services_module
 from lhm.modules import singbox as singbox_module
 from lhm.modules import ssh as ssh_module
-from lhm.modules import sysctl as sysctl_module
-from lhm.modules import updates as updates_module
 from lhm.modules import waf as waf_module
-
-EXIT_OK = 0
-EXIT_FAIL = 1
-EXIT_USAGE = 2
-# Nothing was applied because the user (or a non-TTY stdin) refused the
-# confirmation. Distinct from 0 (automation must not read "hardened") and from
-# 1 (nothing failed; there is nothing to roll back).
-EXIT_ABORT = 3
-
-_SSH_CONFIRM_HINT = "Run only after an independent, non-multiplexed SSH key login."
-_SSH_RECOVER_HINT = "Run from the console: your SSH connection may drop."
-_SINGBOX_ACTIONS = ("install", "configure", "update", "uninstall")
-
-QueryTable = tuple[list[str], list[list[str]], dict[str, Any], list[RowColor]]
-
-QUERY_TARGETS = (
-    "system",
-    "ssh",
-    "firewall",
-    "fail2ban",
-    "services",
-    "ports",
-    "sysctl",
-    "logging",
-    "audit",
-    "updates",
-    "caddy",
-    "all",
-)
-
-
-def _add_global_flags(parser: argparse.ArgumentParser, *, suppress: bool = False) -> None:
-    default = argparse.SUPPRESS if suppress else False
-    parser.add_argument(
-        "--dry-run",
-        action="store_true",
-        default=default,
-        help="plan only, no writes or mutating commands",
-    )
-    parser.add_argument(
-        "--json", action="store_true", default=default, help="machine-readable output"
-    )
-    parser.add_argument(
-        "--verbose",
-        action="store_true",
-        default=default,
-        help="log every command and show full change content",
-    )
-    parser.add_argument(
-        "--color",
-        choices=colors.MODES,
-        default=argparse.SUPPRESS if suppress else "auto",
-        help="colorize output: auto (TTY only), always, never (NO_COLOR=1 disables auto)",
-    )
-
-
-def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
-        prog="lhm", description="Linux hardening and management", allow_abbrev=False
-    )
-    _add_global_flags(parser)
-    commands = parser.add_subparsers(dest="command", required=True)
-
-    query = commands.add_parser("query", help="inspect current system state (unprivileged)")
-    query_targets = query.add_subparsers(dest="target", required=True)
-    for target in QUERY_TARGETS:
-        leaf = query_targets.add_parser(target)
-        _add_global_flags(leaf, suppress=True)
-        if target == "system":
-            leaf.add_argument(
-                "--public-ip",
-                action="store_true",
-                help="contact an external service to look up the public IP (not with --dry-run)",
-            )
-        elif target in {"ports", "firewall"}:
-            leaf.add_argument(
-                "--view",
-                choices=("exposure",),
-                help="exposure: show expanded local evidence; changes the JSON schema",
-            )
-    app_query = query_targets.add_parser("app-service", help="inspect one application service")
-    _add_global_flags(app_query, suppress=True)
-    app_query.add_argument("unit", metavar="UNIT.service", help="systemd system service unit")
-
-    check_parser = commands.add_parser(
-        "check", help="idempotency audit: OK / needs-change / UNKNOWN"
-    )
-    _add_global_flags(check_parser, suppress=True)
-
-    rollback = commands.add_parser(
-        "rollback", help="restore a backup of an lhm-managed system file"
-    )
-    rollback.add_argument("file")
-    _add_global_flags(rollback, suppress=True)
-
-    for action in _SINGBOX_ACTIONS:
-        lifecycle = commands.add_parser(
-            action, help=f"{action} managed software", allow_abbrev=False
-        )
-        targets = lifecycle.add_subparsers(dest="software", required=True)
-        leaf = targets.add_parser("sing-box", help=f"{action} sing-box", allow_abbrev=False)
-        _add_global_flags(leaf, suppress=True)
-        if action != "configure":
-            mode_help = (
-                "default: client" if action == "install" else "default: infer the installed mode"
-            )
-            leaf.add_argument("--type", dest="mode", choices=("client", "service"), help=mode_help)
-        if action == "install":
-            leaf.add_argument("--config", type=Path, metavar="FILE", help="service config file")
-            leaf.add_argument(
-                "--vless-domain",
-                metavar="FQDN",
-                help="Caddy HTTPS hostname for VLESS (requires --trojan-domain; not with --config)",
-            )
-            leaf.add_argument(
-                "--trojan-domain",
-                metavar="FQDN",
-                help="Caddy HTTPS hostname for Trojan (requires --vless-domain; not with --config)",
-            )
-            leaf.add_argument(
-                "--with-reality", action="store_true", help="add REALITY to a fresh Caddy profile"
-            )
-        elif action == "configure":
-            leaf.set_defaults(mode="service")
-            leaf.add_argument(
-                "--add-reality",
-                action="store_true",
-                required=True,
-                help="add REALITY to the installed managed Caddy profile",
-            )
-        elif action == "update":
-            leaf.add_argument(
-                "--rollback", action="store_true", help="restore the prior release offline"
-            )
-        if action in {"install", "configure"}:
-            required = action == "configure"
-            leaf.add_argument(
-                "--reality-endpoint",
-                metavar="HOST:8443",
-                required=required,
-                help="IPv4 address or hostname clients connect to on TCP 8443",
-            )
-            leaf.add_argument(
-                "--reality-server-name",
-                metavar="FQDN",
-                required=required,
-                help="TLS server name for the REALITY handshake",
-            )
-            leaf.add_argument(
-                "--reality-handshake-target",
-                metavar="FQDN:443",
-                required=required,
-                help="TLS handshake destination on TCP 443",
-            )
-
-    apply_parser = commands.add_parser("apply", help="apply one module or all of them")
-    apply_targets = apply_parser.add_subparsers(dest="module", required=True)
-    for module in MODULES:
-        if module.name == "ssh":
-            user_leaf = apply_targets.add_parser(
-                "ssh-user", help="create admin user and install its authorized key"
-            )
-            _add_global_flags(user_leaf, suppress=True)
-            user_leaf.add_argument("user", help="account name to create or update")
-            user_leaf.add_argument("--key", required=True, help="public key file to install")
-            user_leaf.add_argument(
-                "--sudo", action="store_true", help="add the user to the sudo group"
-            )
-            hardening_leaf = apply_targets.add_parser(
-                "ssh-hardening",
-                help="write the sshd drop-in and reload sshd, or resolve its watchdog transaction",
-                epilog="Use --port, --allow-user and --ssh-user only without a transaction action.",
-            )
-            _add_global_flags(hardening_leaf, suppress=True)
-            # Remember explicit use, even if a supplied value equals the usual default.
-            hardening_leaf.add_argument(
-                "--port", type=int, default=argparse.SUPPRESS, help="SSH port (default 22345)"
-            )
-            hardening_leaf.add_argument(
-                "--allow-user",
-                action="append",
-                default=argparse.SUPPRESS,
-                help="add a user to the lhm-managed SSH allowlist (repeatable)",
-            )
-            hardening_leaf.add_argument(
-                "--ssh-user",
-                metavar="NAME",
-                default=argparse.SUPPRESS,
-                help="account whose SSH key permissions to tighten",
-            )
-            ssh_actions = hardening_leaf.add_subparsers(
-                dest="ssh_action",
-                title="transaction actions (omit to apply hardening)",
-                metavar="[confirm|recover]",
-            )
-            ssh_confirm = ssh_actions.add_parser(
-                "confirm",
-                help="confirm an SSH watchdog transaction (root only)",
-                description=_SSH_CONFIRM_HINT,
-            )
-            ssh_confirm.add_argument("txid", metavar="ID", help="SSH watchdog transaction ID")
-            _add_global_flags(ssh_confirm, suppress=True)
-
-            ssh_recover = ssh_actions.add_parser(
-                "recover",
-                help="recover a failed or interrupted SSH watchdog transaction (root only)",
-                description=_SSH_RECOVER_HINT,
-            )
-            ssh_recover.add_argument(
-                "txid", metavar="ID", help="failed or interrupted transaction ID"
-            )
-            _add_global_flags(ssh_recover, suppress=True)
-            continue
-        apply_name = "cleanup-services" if module.name == "services" else module.name
-        leaf = apply_targets.add_parser(apply_name, help=module.description)
-        _add_global_flags(leaf, suppress=True)
-        if module.name == "updates":
-            update_mode = leaf.add_mutually_exclusive_group()
-            update_mode.add_argument(
-                "--security-only",
-                action="store_true",
-                help="apply security upgrades only",
-            )
-            update_mode.add_argument(
-                "--maintenance-window",
-                metavar="WINDOW",
-                help="configure a weekly maintenance window, e.g. 'Sun 03:00-04:00'; no upgrade",
-            )
-            leaf.add_argument(
-                "--timezone",
-                metavar="ZONE",
-                help="maintenance time zone: UTC only (required with --maintenance-window)",
-            )
-            leaf.add_argument(
-                "--restart-service",
-                nargs="?",
-                const="",
-                help=argparse.SUPPRESS,
-            )
-        elif module.name == "firewall":
-            firewall_mode = leaf.add_mutually_exclusive_group()
-            firewall_mode.add_argument(
-                "--allow",
-                action="append",
-                default=[],
-                metavar="PORT/PROTO",
-                help="extra inbound rule (repeatable); 22345/tcp is always allowed first",
-            )
-            firewall_mode.add_argument(
-                "--docker-policy",
-                metavar="FILE",
-                type=Path,
-                help="preview a Docker firewall policy (requires --dry-run; never applies rules)",
-            )
-        elif module.name == "fail2ban":
-            leaf.add_argument("--bantime", default=fail2ban_module.SSHD_BANTIME)
-            leaf.add_argument("--findtime", default="30m")
-            leaf.add_argument("--maxretry", default="3")
-            caddy_modes = leaf.add_mutually_exclusive_group()
-            caddy_modes.add_argument(
-                "--caddy",
-                action="store_true",
-                help="also enable the caddy jail and install the caddy-lhm filter",
-            )
-            caddy_modes.add_argument(
-                "--caddy-direct",
-                action="store_true",
-                help="attest direct Caddy ingress and enable the access-log jail",
-            )
-            caddy_modes.add_argument(
-                "--caddy-revoke-direct",
-                action="store_true",
-                help="revoke the direct-ingress attestation and disable the access-log jail",
-            )
-            leaf.add_argument(
-                "--caddy-protected-path",
-                action="append",
-                default=[],
-                metavar="PATH",
-                help="literal authentication-protected path for --caddy-direct (repeatable)",
-            )
-            leaf.add_argument(
-                "--caddy-maxretry",
-                default=fail2ban_module.CADDY_MAXRETRY,
-                help="caddy jail maxretry (default 5)",
-            )
-        elif module.name == "sandbox":
-            leaf.add_argument(
-                "services",
-                nargs="*",
-                metavar="SERVICE",
-                help="whitelist subset (ssh, nginx, fail2ban); default: all of them",
-            )
-        elif module.name == "logging":
-            leaf.add_argument(
-                "--profile",
-                choices=("server",),
-                help="set journald storage limits; default: preserve an existing managed budget",
-            )
-        elif module.name == "alert":
-            leaf.add_argument(
-                "--webhook",
-                required=True,
-                metavar="URL",
-                help="https:// webhook that receives alerts",
-            )
-        elif module.name == "backup":
-            leaf.add_argument(
-                "--target", required=True, metavar="PATH", help="absolute backup directory"
-            )
-            leaf.add_argument(
-                "--keep", type=int, default=backup_module.DEFAULT_KEEP, help="archives to keep"
-            )
-    waf = apply_targets.add_parser("waf", help="preview a site-specific WAF policy (dry-run only)")
-    _add_global_flags(waf, suppress=True)
-    waf.add_argument("--policy", required=True, type=Path, metavar="FILE", help="site policy file")
-    caddy = apply_targets.add_parser("caddy", help="configure a Caddy reverse proxy")
-    _add_global_flags(caddy, suppress=True)
-    caddy.add_argument("--site", required=True, metavar="HOSTNAME", help="public site hostname")
-    caddy.add_argument(
-        "--upstream", required=True, metavar="ADDRESS", help="reverse proxy upstream"
-    )
-    app_help = "verify an already-managed application service"
-    app_apply = apply_targets.add_parser(
-        "app-service", help=app_help, description=app_help, allow_abbrev=False
-    )
-    _add_global_flags(app_apply, suppress=True)
-    app_apply.add_argument("unit", metavar="UNIT.service", help="systemd system service unit")
-    app_apply.add_argument(
-        "--enroll", action="store_true", help="enroll a fresh, inactive application service"
-    )
-    app_apply.add_argument(
-        "--user", metavar="NAME", help="expected service user (must match unit stem)"
-    )
-    app_apply.add_argument(
-        "--group", metavar="NAME", help="expected service group (must match unit stem)"
-    )
-    app_apply.add_argument(
-        "--state-directory",
-        metavar="NAME",
-        help="expected state directory name (must match unit stem)",
-    )
-    swap = apply_targets.add_parser("swap", help="add swap if below the host target")
-    _add_global_flags(swap, suppress=True)
-    all_parser = apply_targets.add_parser(
-        "all",
-        help=(
-            "apply every non-interactive module in DESIGN.md order "
-            "(updates, ssh, firewall, fail2ban, sysctl, sandbox, logging, audit, "
-            "alert, backup); cleanup-services is excluded because it is interactive; "
-            "ssh is skipped unless --ssh-user and --key are given; "
-            "Caddy setup, app-service, and swap require explicit commands"
-        ),
-    )
-    _add_global_flags(all_parser, suppress=True)
-    all_parser.add_argument("--ssh-user", default="", metavar="NAME", help="admin account")
-    all_parser.add_argument("--key", default="", metavar="FILE", help="public key file")
-    all_parser.add_argument("--sudo", action="store_true", help="add the SSH user to sudo")
-    all_parser.add_argument(
-        "--security-only", action="store_true", help="apply security upgrades only"
-    )
-    all_parser.add_argument(
-        "--allow", action="append", default=[], metavar="PORT/PROTO", help="extra ufw rule"
-    )
-    all_parser.add_argument("--bantime", default=fail2ban_module.SSHD_BANTIME)
-    all_parser.add_argument("--findtime", default="30m")
-    all_parser.add_argument("--maxretry", default="3")
-    all_parser.add_argument(
-        "--caddy",
-        action="store_true",
-        help="also enable the caddy jail and install the caddy-lhm filter",
-    )
-    all_parser.add_argument("--caddy-maxretry", default=fail2ban_module.CADDY_MAXRETRY)
-    all_parser.add_argument(
-        "--webhook",
-        default="",
-        metavar="URL",
-        help="https:// URL for the alert timer (required for apply all)",
-    )
-    all_parser.add_argument(
-        "--target",
-        default="",
-        metavar="PATH",
-        help="backup directory (required for apply all)",
-    )
-    all_parser.add_argument(
-        "--keep", type=int, default=backup_module.DEFAULT_KEEP, help="backup archives to keep"
-    )
-    return parser
-
-
-def _flag(value: bool | None) -> str:
-    return "unknown" if value is None else ("yes" if value else "no")
-
-
-def _judge(ok: bool | None) -> Color:
-    """Green when the target is met, red when it is not, yellow when unprobeable."""
-    if ok is None:
-        return Color.YELLOW
-    return Color.GREEN if ok else Color.RED
-
-
-# sshd setting -> callable deciding whether the effective value meets the target.
-SSHD_TARGETS: dict[str, Callable[[str], bool | None]] = {
-    "port": lambda value: value == "22345",
-    "permitrootlogin": lambda value: value == "no",
-    "passwordauthentication": lambda value: value == "no",
-    "kbdinteractiveauthentication": lambda value: value == "no",
-    "pubkeyauthentication": lambda value: value == "yes",
-    "x11forwarding": lambda value: value == "no",
-    "maxauthtries": lambda value: value.isdigit() and int(value) <= 3,
-}
-
-# Judged sysctl keys and their targets: every key the module's template sets.
-def _sysctl_targets() -> dict[str, str]:
-    targets: dict[str, str] = {}
-    for line in sysctl_module.desired_conf().splitlines():
-        key, sep, value = line.partition("=")
-        if sep and not key.lstrip().startswith("#"):
-            targets[key.strip()] = value.strip()
-    return targets
-
-
-SYSCTL_TARGETS = _sysctl_targets()
-
-
-def _query_system(runner: Runner, *, public_ip: bool) -> QueryTable:
-    from lhm.modules.system import query
-
-    return query(runner, public_ip=public_ip)
-
-
-def _query_caddy(runner: Runner) -> QueryTable:
-    from lhm.modules.caddy import inspect
-
-    state = inspect(runner)
-    rows = [
-        [key, str(value) if value is not None else "unavailable"] for key, value in state.items()
-    ]
-    return ["key", "value"], rows, state, []
-
-
-def _query_ssh(runner: Runner) -> QueryTable:
-    state = ssh_module.inspect(runner)
-    config = checks.sshd_effective_config(runner)
-    keys = (
-        "port",
-        "permitrootlogin",
-        "passwordauthentication",
-        "kbdinteractiveauthentication",
-        "pubkeyauthentication",
-        "x11forwarding",
-        "maxauthtries",
-    )
-    dropin_color: RowColor = [
-        None,
-        Color.GREEN if state["dropin_current"] else Color.RED,
-    ]
-    names, unlisted = state["authorized_users"], state["unlisted_key_holders"]
-    user_fields = {"authorized_users": names, "unlisted_key_holders": unlisted}
-    if names is None:
-        dropin_status, names_text, unlisted_text = "unknown", "unknown", "unknown"
-    else:
-        dropin_status = "current" if state["dropin_current"] else "differs"
-        if not state["dropin_present"]:
-            dropin_status = "missing"
-        names_text = " ".join(names) or "-"
-        unlisted_text = "not probed" if unlisted is None else " ".join(unlisted) or "-"
-    user_rows = [
-        ["lhm-managed authorized users", names_text],
-        ["unlisted key holders", unlisted_text],
-    ]
-    if not config:
-        # sshd -T reads every included file and fails without root when any of
-        # them is root-only (e.g. 50-cloud-init.conf). Distinguish "cannot
-        # probe" from "not configured" instead of silently printing unavailable.
-        payload: dict[str, Any] = {
-            "available": False,
-            "note": "sshd -T failed (try: sudo lhm query ssh)",
-            **user_fields,
-        }
-        rows = [[key, "unavailable (needs root)"] for key in keys]
-        row_colors: list[RowColor] = [[None, Color.YELLOW] for _ in keys]
-        rows.append(["99-lhm drop-in", dropin_status])
-        row_colors.append(dropin_color)
-        rows.extend(user_rows)
-        row_colors.extend([None, None])
-        rows.append(["hint", "run: sudo lhm query ssh"])
-        row_colors.append(None)
-        return ["setting", "effective value"], rows, payload, row_colors
-    payload = {key: config.get(key, "unavailable") for key in keys}
-    payload["dropin"] = state["dropin"]
-    payload["dropin_current"] = state["dropin_current"]
-    payload.update(user_fields)
-    rows = [[key, payload[key]] for key in keys]
-    expected_port = str(state.get("expected_port", ssh_module.DEFAULT_PORT))
-    row_colors = []
-    for key in keys:
-        value = payload[key]
-        if value == "unavailable":
-            ok = None
-        elif key == "port":
-            ok = value == expected_port
-        else:
-            ok = SSHD_TARGETS[key](value)
-        row_colors.append([None, _judge(ok)])
-    rows.append(["99-lhm drop-in", dropin_status])
-    row_colors.append(dropin_color)
-    rows.extend(user_rows)
-    row_colors.extend([None, None])
-    return ["setting", "effective value"], rows, payload, row_colors
-
-
-_CADDY_INGRESS_RETENTION = "existing rules remain if Caddy is removed"
-
-
-def _query_ufw(runner: Runner) -> QueryTable:
-    status = checks.ufw_status(runner)
-    if status is None:
-        return (
-            ["key", "value"],
-            [["status", "unavailable"]],
-            {"available": False},
-            [[None, Color.YELLOW]],
-        )
-    payload = {
-        "available": True,
-        "active": status.active,
-        "default_incoming": status.default_incoming,
-        "default_outgoing": status.default_outgoing,
-        "rules": [[rule.to, rule.action, rule.source] for rule in status.rules],
-    }
-    rows = [
-        ["active (reported by UFW)", str(status.active)],
-        ["configured default incoming", status.default_incoming or "-"],
-        ["configured default outgoing", status.default_outgoing or "-"],
-    ]
-    row_colors: list[RowColor] = [None, None, None]
-    for rule in status.rules:
-        rows.append([f"saved rule {rule.to}", f"{rule.action} from {rule.source or 'anywhere'}"])
-        row_colors.append(None)
-    return ["key", "value"], rows, payload, row_colors
-
-
-def _query_firewall(runner: Runner) -> QueryTable:
-    headers, rows, payload, row_colors = _query_ufw(runner)
-    ingress = list(firewall_module.caddy_ingress(runner))
-    if not payload["available"]:
-        payload["note"] = "not configured by lhm"
-    payload["caddy_ingress"] = ingress
-    payload["caddy_ingress_retention"] = _CADDY_INGRESS_RETENTION
-    rows.extend([
-        ["managed Caddy ingress", ", ".join(ingress) or "not verified; no automatic rules"],
-        ["ingress retention", _CADDY_INGRESS_RETENTION],
-    ])
-    row_colors.extend([None, None])
-    return headers, rows, payload, row_colors
-
-
-def _query_fail2ban(runner: Runner) -> QueryTable:
-    state = fail2ban_module.inspect(runner)
-    installed = state["installed"]
-    caddy_enabled = state["caddy_enabled"]
-    caddy_mode = state["caddy_mode"]
-    caddy_jail = state["caddy_jail"]
-    caddy_live = state["caddy_jail_live"]
-    dbfile_present = state["dbfile_present"]
-    dbfile_ok = None if dbfile_present is None else bool(dbfile_present)
-    payload: dict[str, Any] = {
-        "installed": installed,
-        "active": state["active"],
-        "jail_dropin": state["jail_dropin"],
-        "jail_current": state["jail_current"],
-        "caddy_filter": state["caddy_filter"],
-        "caddy_filter_present": state["caddy_filter_present"],
-        "caddy_enabled": caddy_enabled,
-        "caddy_mode": caddy_mode,
-        "caddy_jail": caddy_jail,
-        "caddy_jail_live": caddy_live,
-        "legacy_jail_local": state["legacy_jail_local"],
-        "legacy_jail_local_present": state["legacy_jail_local_present"],
-        "dbfile": state["dbfile"],
-        "dbfile_present": state["dbfile_present"],
-    }
-    rows: list[list[str]] = [
-        ["package installed", _flag(installed)],
-        ["service active", _flag(bool(state["active"]))],
-        [
-            "99-lhm.local drop-in",
-            "current" if state["jail_current"] else "missing or differs",
-        ],
-        ["dbfile present", "unverifiable" if dbfile_ok is None else _flag(dbfile_ok)],
-    ]
-    row_colors: list[RowColor] = [
-        [None, _judge(None if installed is None else bool(installed))],
-        [None, _judge(bool(state["active"]))],
-        [None, Color.GREEN if state["jail_current"] else Color.RED],
-        # bantime.increment silently does nothing without a dbfile.
-        [None, _judge(dbfile_ok)],
-    ]
-
-    sshd_targets = (
-        ("bantime", "28800"),
-        ("maxretry", "3"),
-        ("findtime", "1800"),
-    )
-    for key, want in sshd_targets:
-        value = fail2ban_module.jail_setting(runner, "sshd", key)
-        rows.append([f"sshd {key}", value if value is not None else "unavailable"])
-        row_colors.append([None, _judge(None if value is None else value == want)])
-        payload[f"sshd_{key}"] = value
-
-    increment = fail2ban_module.jail_increment_active(runner, "sshd")
-    rows.append(["sshd bantime.increment", _flag(increment)])
-    row_colors.append([None, _judge(increment)])
-    payload["sshd_bantime_increment"] = increment
-
-    if isinstance(caddy_mode, str):
-        rows.append(["caddy mode", caddy_mode])
-        row_colors.append(None)
-    if caddy_enabled is None:
-        rows.append(["caddy jail", "not configured by lhm"])
-        row_colors.append(None)
-    else:
-        rows.append(["caddy jail enabled", _flag(caddy_enabled)])
-        row_colors.append([None, Color.GREEN if caddy_enabled else None])
-    filter_present = state["caddy_filter_present"]
-    filter_ok = None if filter_present is None else bool(filter_present)
-    if caddy_enabled or filter_ok is None:
-        filter_status = (
-            "unverifiable" if filter_ok is None else ("present" if filter_ok else "missing")
-        )
-        rows.append(["caddy filter", filter_status])
-        row_colors.append([None, _judge(filter_ok)])
-    if caddy_enabled:
-        if isinstance(caddy_jail, str):
-            rows.append(["caddy jail", caddy_jail])
-            row_colors.append(None)
-        live = caddy_live if isinstance(caddy_live, bool) else None
-        rows.append(["caddy jail live", _flag(live)])
-        row_colors.append([None, _judge(live)])
-    if state["legacy_jail_local_present"] is None:
-        rows.append(["legacy jail.local", "unverifiable"])
-        row_colors.append([None, _judge(None)])
-    elif state["legacy_jail_local_present"]:
-        rows.append(["legacy jail.local", "present (preserved, overridden by the drop-in)"])
-        row_colors.append(None)
-    return ["key", "value"], rows, payload, row_colors
-
-
-def _query_services(
-    runner: Runner,
-) -> QueryTable:
-    states = [checks.probe_service(runner, name) for name in checks.SERVICES]
-    listing = services_module.inspect(runner)
-    essential = [
-        {"name": s.name, "active": s.active, "enabled": s.enabled, "installed": s.installed}
-        for s in states
-    ]
-    rows = [
-        [s.name, _flag(s.active), _flag(s.enabled), "yes" if s.installed else "no"]
-        for s in states
-    ]
-    for item in listing["candidates"]:
-        rows.append([item["unit"], "review", "-", item["package"]])
-    payload: dict[str, Any] = {
-        "essential": essential,
-        "cleanup_candidates": listing["candidates"],
-    }
-    return ["service", "active", "enabled", "present"], rows, payload, []
-
-
-def _query_ports(runner: Runner) -> QueryTable:
-    records = checks.listening_ports(runner)
-    payload = [
-        {
-            "proto": r.proto,
-            "address": r.address,
-            "port": r.port,
-            "state": r.state,
-            "process": r.process,
-        }
-        for r in records
-    ]
-    rows = [[r.proto, r.address, str(r.port or ""), r.state, r.process or "-"] for r in records]
-    return ["proto", "address", "port", "state", "process"], rows, payload, []
-
-
-def _binding_label(binding: exposure.Binding) -> str:
-    address = binding["address"]
-    if binding["family"] == "ipv6" and ":" in address and not address.startswith("["):
-        address = f"[{address}]"
-    return f"{address}:{binding['port']}/{binding['proto']} ({binding['scope']})"
-
-
-def _query_exposure(runner: Runner, *, firewall: bool, as_json: bool) -> int:
-    evidence = exposure.inventory(runner)
-    proxy = evidence["caddy"]
-    payload: dict[str, object] = {**evidence}
-    ingress: list[str] = []
-    if firewall:
-        headers, rows, ufw, row_colors = _query_ufw(runner)
-        ingress = list(firewall_module.caddy_ingress(runner))
-        payload["ufw"] = ufw
-        payload["caddy"] = {
-            **proxy,
-            "auto_ingress": ingress,
-            "ingress_retention": _CADDY_INGRESS_RETENTION,
-        }
-        if not as_json:
-            print("== UFW configured rules ==")
-            print_table(headers, rows, row_colors=row_colors)
-            print()
-    if as_json:
-        print_json(payload)
-        return EXIT_OK
-
-    print("== Host listeners ==")
-    rows = [["status", evidence["listeners_status"]]]
-    for listener in evidence["listeners"]:
-        process = listener["process"] or "process unknown"
-        rows.append([_binding_label(listener), f"{listener['state']}; {process}"])
-    print_table(["listener", "observation"], rows)
-
-    print("\n== Docker publications ==")
-    docker = evidence["docker"]
-    rows = [
-        ["Docker status", docker["status"]],
-        ["firewall backend", docker["firewall_backend"]],
-        ["routing", docker["routing"]],
-    ]
-    for container in docker["containers"]:
-        name = container["name"] or "unknown container"
-        rows.append([name, f"networking: {container['networking']}"])
-        for port in container["ports"]:
-            host = port["host"]
-            detail = f"{_binding_label(host)} -> " if host is not None else ""
-            detail += f"{port['container_port']}/{port['proto']} ({port['kind']})"
-            rows.append([name, detail])
-    if firewall:
-        for probe, families in evidence["firewall"].items():
-            rows.extend([f"{probe} ({family})", status] for family, status in families.items())
-    print_table(["source", "observation"], rows)
-
-    print("\n== Managed reverse proxy (Caddy) ==")
-    rows = []
-    for field in ("managed", "active", "site", "upstream"):
-        value = proxy.get(field)
-        detail = _flag(value) if isinstance(value, bool) or value is None else str(value)
-        rows.append([field, detail])
-    if firewall:
-        rows.append(["auto-ingress", ", ".join(ingress) or "not verified; no automatic rules"])
-        rows.append(["ingress retention", _CADDY_INGRESS_RETENTION])
-    print_table(["source", "observation"], rows)
-    print(f"\nInternet reachability: {evidence['internet_reachability']} (not tested)")
-    return EXIT_OK
-
-
-def _query_sysctl() -> QueryTable:
-    payload = {key: checks.sysctl_value(key) for key in checks.SYSCTL_KEYS}
-    rows = [[key, value if value is not None else "unavailable"] for key, value in payload.items()]
-    row_colors: list[RowColor] = []
-    for key, value in payload.items():
-        want = SYSCTL_TARGETS.get(key)
-        if want is None:
-            row_colors.append(None)
-            continue
-        row_colors.append([None, _judge(None if value is None else value == want)])
-    spot = sysctl_module.inspect()
-    rows.append(["99-lhm drop-in", "current" if spot["dropin_current"] else "differs"])
-    row_colors.append([None, Color.GREEN if spot["dropin_current"] else Color.RED])
-    payload["dropin_current"] = spot["dropin_current"]
-    return ["key", "value"], rows, payload, row_colors
-
-
-def _query_audit(runner: Runner) -> QueryTable:
-    state = audit_module.inspect(runner)
-    payload = {
-        "auditd_active": state["active"],
-        "installed": state["installed"],
-        "lhm_rules": state["rules_current"],
-        "immutable": state["immutable"],
-        "auditctl_status": state["auditctl_status"],
-    }
-    rows = [
-        ["auditd active", _flag(bool(state["active"]))],
-        ["auditd installed", _flag(state["installed"])],
-        ["99-lhm rules current", "yes" if state["rules_current"] else "no"],
-        ["rules immutable (-e 2)", _flag(bool(state["immutable"]))],
-    ]
-    row_colors: list[RowColor] = [
-        [None, _judge(None if state["active"] is None else bool(state["active"]))],
-        [None, _judge(None if state["installed"] is None else bool(state["installed"]))],
-        [None, _judge(bool(state["rules_current"]))],
-        None,
-    ]
-    for line in str(state["auditctl_status"]).splitlines():
-        key, _, value = line.partition(" ")
-        rows.append([f"auditctl {key}", value.strip() or "-"])
-        row_colors.append(None)
-    if not state["auditctl_status"]:
-        rows.append(["auditctl -s", "unavailable"])
-        row_colors.append([None, Color.YELLOW])
-    return ["key", "value"], rows, payload, row_colors
-
-
-def _query_updates(
-    runner: Runner,
-) -> QueryTable:
-    try:
-        payload = updates_module.inspect(runner)
-    except DistroError as exc:
-        payload = {"package": updates_module.PACKAGE, "installed": None, "error": str(exc)}
-        return (
-            ["key", "value"],
-            [["status", "unavailable"], ["reason", str(exc)]],
-            payload,
-            [[None, Color.YELLOW], None],
-        )
-    active = checks.probe_service(runner, updates_module.PACKAGE).active
-    installed_state = payload["installed"]
-    installed = None if installed_state is None else bool(installed_state)
-    current = payload["apt_conf_current"]
-    conf_current = current if isinstance(current, bool) else None
-    rows = [
-        ["unattended-upgrades installed", _flag(installed)],
-        ["unattended-upgrades active", _flag(active)],
-        ["effective security policy verified", _flag(conf_current)],
-        ["51-lhm path", str(payload["apt_conf"])],
-    ]
-    row_colors: list[RowColor] = [
-        [None, _judge(installed)],
-        [None, _judge(active)],
-        [None, _judge(conf_current)],
-        None,
-    ]
-    if conf_current is None and "apt_policy_error" in payload:
-        rows.append(["reason", str(payload["apt_policy_error"])])
-        row_colors.append(None)
-    policy = payload.get("maintenance_policy")
-    if isinstance(policy, dict):
-        status = policy.get("status", "unknown")
-        rows.append(["maintenance policy", str(status)])
-        row_colors.append([None, Color.YELLOW] if status == "unknown" else None)
-        if status == "configured":
-            policy = {**policy, "restart_mode": "report-only"}
-            policy.pop("restart_services", None)
-            payload["maintenance_policy"] = policy
-            rows.extend(
-                [
-                    ["maintenance window", str(policy["window"])],
-                    ["maintenance time zone", str(policy["timezone"])],
-                    ["next window starts", str(policy["next_window_start"])],
-                    ["next window ends", str(policy["next_window_end"])],
-                    ["restart policy", "report-only"],
-                ]
-            )
-            row_colors.extend([None] * 5)
-        if "error" in policy:
-            rows.append(["maintenance policy reason", str(policy["error"])])
-            row_colors.append(None)
-    return ["key", "value"], rows, payload, row_colors
-
-
-def _handle_query(args: argparse.Namespace, runner: Runner, as_json: bool) -> int:
-    if args.target == "app-service":
-        payload = app_service_module.query(runner, args.unit)
-        rows = [[key, str(value)] for key, value in payload.items()]
-        print_table(["key", "value"], rows, as_json=as_json, payload=payload)
-        return EXIT_OK
-    if getattr(args, "view", None) == "exposure":
-        return _query_exposure(runner, firewall=args.target == "firewall", as_json=as_json)
-    builders: dict[
-        str, Callable[[], QueryTable]
-    ] = {
-        "system": lambda: _query_system(runner, public_ip=getattr(args, "public_ip", False)),
-        "ssh": lambda: _query_ssh(runner),
-        "firewall": lambda: _query_firewall(runner),
-        "fail2ban": lambda: _query_fail2ban(runner),
-        "services": lambda: _query_services(runner),
-        "ports": lambda: _query_ports(runner),
-        "sysctl": _query_sysctl,
-        "logging": lambda: logging_module.query(runner),
-        "audit": lambda: _query_audit(runner),
-        "updates": lambda: _query_updates(runner),
-        "caddy": lambda: _query_caddy(runner),
-    }
-    if args.target == "all":
-        return _query_all(runner, builders, as_json)
-    headers, rows, payload, row_colors = builders[args.target]()
-    print_table(headers, rows, as_json=as_json, payload=payload, row_colors=row_colors)
-    return EXIT_OK
-
-
-def _query_all(
-    runner: Runner,
-    builders: dict[
-        str, Callable[[], QueryTable]
-    ],
-    as_json: bool,
-) -> int:
-    """Print every query section in order, separated by == name == headers."""
-    sections: dict[str, object] = {}
-    if as_json:
-        for name, build in builders.items():
-            _headers, _rows, payload, _row_colors = build()
-            sections[name] = payload
-        print(json.dumps(sections, indent=2, sort_keys=True))
-        return EXIT_OK
-    first = True
-    for name, build in builders.items():
-        if not first:
-            print()
-        first = False
-        print(f"== {name} ==")
-        headers, rows, payload, row_colors = build()
-        print_table(headers, rows, as_json=False, row_colors=row_colors)
-    return EXIT_OK
-
-
-_check_updates = checkers_module.check_updates
-_check_ssh = checkers_module.check_ssh
-_check_firewall = checkers_module.check_firewall
-_check_fail2ban = checkers_module.check_fail2ban
-_check_sysctl = checkers_module.check_sysctl
-_check_sandbox = checkers_module.check_sandbox
-_check_logging = checkers_module.check_logging
-_check_audit = checkers_module.check_audit
-_check_alert = checkers_module.check_alert
-_check_backup = checkers_module.check_backup
-
-CHECKERS = dict(checkers_module.CHECKERS)
 
 
 def _handle_check(args: argparse.Namespace, runner: Runner, as_json: bool) -> int:
@@ -974,7 +38,7 @@ def _handle_check(args: argparse.Namespace, runner: Runner, as_json: bool) -> in
     row_colors: list[RowColor] = []
     conflict = False
     for module in MODULES:
-        checker = CHECKERS.get(module.name)
+        checker = checkers.CHECKERS.get(module.name)
         if checker is None:
             if module.name == "services":
                 rows.append([module.name, "manual", "interactive: apply cleanup-services"])
@@ -989,127 +53,12 @@ def _handle_check(args: argparse.Namespace, runner: Runner, as_json: bool) -> in
             ok = False
         state = "UNKNOWN" if ok is None else "OK" if ok else "needs-change"
         rows.append([module.name, state, detail])
-        row_colors.append([None, _judge(ok)])
+        row_colors.append([None, cli_query.verdict_color(ok)])
     if as_json:
         print_json([{"area": a, "state": s, "detail": d} for a, s, d in rows])
     else:
         print_table(["area", "state", "detail"], rows, row_colors=row_colors)
     return EXIT_FAIL if conflict or any(state == "UNKNOWN" for _, state, _ in rows) else EXIT_OK
-
-
-def _managed_rollback_path(value: str) -> Path:
-    from lhm.modules import caddy
-
-    path = Path(value)
-    if path in {caddy.CADDYFILE, caddy.INSTALL_HOLD}:
-        raise ValueError(
-            "managed Caddy files require lifecycle recovery; "
-            "use lhm query caddy and lhm apply caddy --site HOSTNAME --upstream ADDRESS"
-        )
-    if path in {
-        fail2ban_module.JAIL_DROPIN,
-        fail2ban_module.CADDY_FILTER,
-        fail2ban_module.CADDY_ACCESS_FILTER,
-    }:
-        raise ValueError(
-            "managed Fail2ban files require lifecycle recovery; "
-            "inspect with lhm query fail2ban, then rerun lhm apply fail2ban "
-            "with the original settings. Use --caddy-revoke-direct only to intentionally "
-            "remove the direct file jail."
-        )
-    managed = {
-        alert_module.SCRIPT,
-        alert_module.SERVICE_UNIT,
-        alert_module.TIMER_UNIT,
-        audit_module.RULES_DROPIN,
-        backup_module.SCRIPT,
-        backup_module.SERVICE_UNIT,
-        backup_module.TIMER_UNIT,
-        logging_module.JOURNALD_DROPIN,
-        logging_module.LOGROTATE_CONF,
-        ssh_module.SSHD_DROPIN,
-        sysctl_module.SYSCTL_DROPIN,
-        updates_module.APT_CONF,
-        *(sandbox_module.dropin_path(name) for name in sandbox_module.WHITELIST),
-    }
-    if path not in managed or value != str(path):
-        raise ValueError("rollback accepts only exact lhm-managed system paths")
-    if path.resolve(strict=False) != path or any(
-        part.is_symlink() for part in (path, *path.parents)
-    ):
-        raise ValueError(f"refusing a symlink in rollback path: {path}")
-    return path
-
-
-def _handle_rollback(args: argparse.Namespace, runner: Runner) -> int:
-    try:
-        path = _managed_rollback_path(args.file)
-    except (ValueError, OSError, RuntimeError) as exc:
-        print(f"lhm: rollback usage error: {exc}", file=sys.stderr)
-        return EXIT_USAGE
-    if runner.dry_run:
-        print(f"would restore newest backup of {path}")
-        return EXIT_OK
-    if not is_root():
-        print("lhm: rollback requires root (refusing)", file=sys.stderr)
-        return EXIT_FAIL
-    try:
-        backup = newest_backup(path)
-    except ValueError as exc:
-        print(f"lhm: rollback usage error: {exc}", file=sys.stderr)
-        return EXIT_USAGE
-    if backup is None:
-        print(f"lhm: rollback failed: no backup found for {path}", file=sys.stderr)
-        return EXIT_FAIL
-    plan = [
-        f"Plan (rollback): restore {path} from {backup}",
-        f"  - back up the current {path} first (so this rollback can itself be undone)",
-        "  - risk: unsaved/target state is overwritten",
-    ]
-    # Restoring a file is not idempotent: require confirmation as for apply.
-    if not confirm_once(plan):
-        return EXIT_ABORT
-    try:
-        _managed_rollback_path(args.file)
-        with locked_target(path):
-            if path == ssh_module.SSHD_DROPIN:
-                try:
-                    pending = ssh_watchdog.current()
-                except (ssh_watchdog.WatchdogError, OSError) as exc:
-                    print(
-                        f"lhm: rollback failed: unreadable SSH watchdog state: {exc}",
-                        file=sys.stderr,
-                    )
-                    return EXIT_FAIL
-                if pending is not None:
-                    print(
-                        "lhm: rollback refused: an SSH watchdog transaction exists",
-                        file=sys.stderr,
-                    )
-                    return EXIT_FAIL
-            elif path == logging_module.JOURNALD_DROPIN:
-                try:
-                    logging_module.guard_rollback_locked(path)
-                except OSError as exc:
-                    print(
-                        f"lhm: rollback refused: {exc}; inspect with lhm query logging",
-                        file=sys.stderr,
-                    )
-                    return EXIT_FAIL
-            if newest_backup(path) != backup:
-                print("lhm: rollback backup changed; re-run to review it", file=sys.stderr)
-                return EXIT_FAIL
-            if path.exists() or path.is_symlink():
-                backup_file(path)
-            used = rollback_file(path, backup=backup)
-    except ValueError as exc:
-        print(f"lhm: rollback usage error: {exc}", file=sys.stderr)
-        return EXIT_USAGE
-    except (FileNotFoundError, OSError) as exc:
-        print(f"lhm: rollback failed: {exc}", file=sys.stderr)
-        return EXIT_FAIL
-    print(f"restored {path} from {used} (previous content backed up)")
-    return EXIT_OK
 
 
 def _handle_ssh_watchdog(args: argparse.Namespace, runner: Runner, as_json: bool) -> int:
@@ -1122,11 +71,11 @@ def _handle_ssh_watchdog(args: argparse.Namespace, runner: Runner, as_json: bool
             f"resolve failed or interrupted SSH watchdog transaction {args.txid!r}; "
             "finalize a verified outcome, or restore pre-change SSH configuration and listeners"
         )
-        hint = _SSH_RECOVER_HINT
+        hint = SSH_RECOVER_HINT
         operation = ssh_module.recover_failed_watchdog
     else:
         action = f"disarm SSH watchdog transaction {args.txid!r}"
-        hint = _SSH_CONFIRM_HINT
+        hint = SSH_CONFIRM_HINT
         operation = ssh_module.confirm_watchdog
     if runner.dry_run:
         results = [StepResult(name, Status.PLANNED, f"Would {action}. {hint}")]
@@ -1346,32 +295,41 @@ def _handle_apply(args: argparse.Namespace, runner: Runner, as_json: bool) -> in
     return _run_module(name, runner, as_json, **options)
 
 
-def _handle_docker_policy(path: Path, as_json: bool) -> int:
+def _handle_docker_policy(path: Path, as_json: bool, exposure: Path | None = None) -> int:
     preview = {"applied": False, "host_evidence": "not_collected"}
+    source = "policy"
+    inventory = None
     try:
         policy = docker_policy.load_policy(path)
+        if exposure is not None:
+            source = "exposure"
+            inventory = docker_policy.load_exposure(exposure)
+            preview["host_evidence"] = "offline_snapshot"
     except docker_policy.PolicyError as exc:
         if as_json:
             print_json(
                 {
                     **preview,
-                    "status": "invalid_policy",
+                    "status": f"invalid_{source}",
                     "dry_run": True,
                     "enforcement_verified": False,
                     "error": str(exc),
                 }
             )
         else:
-            print(f"lhm: Docker policy: {exc}", file=sys.stderr)
+            print(f"lhm: Docker {source}: {exc}", file=sys.stderr)
         return EXIT_FAIL
 
-    plan = docker_policy.plan(policy)
+    plan = docker_policy.plan(policy, inventory)
     if as_json:
         print_json({**plan, **preview})
         return EXIT_OK
 
     print(f"Docker firewall policy preview (dry-run only): {plan['status']}")
-    print("No host evidence collected; no rules applied; protection not verified.")
+    if inventory is None:
+        print("No host evidence collected; no rules applied; protection not verified.")
+    else:
+        print("host_evidence=offline_snapshot; no rules applied; protection not verified.")
     print(plan["scope"])
     print(plan["intended_effect"])
     for rule, report in zip(policy, plan["rules"], strict=True):
@@ -1380,6 +338,8 @@ def _handle_docker_policy(path: Path, as_json: bool) -> int:
             f"{report['status']}"
         )
         print(f"  Source CIDRs: {', '.join(rule.source_cidrs)}")
+        if inventory is not None:
+            print(f"  Matched publications: {report['matched_publications']}")
         if report["blockers"]:
             print(f"  Blockers: {', '.join(report['blockers'])}")
     print(f"Internet reachability: {plan['internet_reachability']} (not tested)")
@@ -1484,6 +444,22 @@ def _handle_singbox(args: argparse.Namespace, runner: Runner, as_json: bool) -> 
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+    if args.command == "docker-policy":
+        if args.action != "status" and args.confirm_persistent != 1:
+            parser.error("--confirm-persistent must be specified exactly once")
+        if args.dry_run or args.json or args.verbose or not mutations_allowed():
+            parser.error("docker-policy does not support dry-run, JSON or verbose mode")
+        from lhm.modules import docker_persistent
+
+        return docker_persistent.run(Runner(), args.action, getattr(args, "policy", None))
+    if args.command == "docker-restrict":
+        if args.confirm_temporary != 1:
+            parser.error("--confirm-temporary must be specified exactly once")
+        if args.dry_run or args.json or args.verbose or not mutations_allowed():
+            parser.error("docker-restrict does not support dry-run, JSON or verbose mode")
+        from lhm.modules import docker_restrict
+
+        return docker_restrict.run(Runner(), args.policy)
     if args.command == "apply" and args.module == "ssh-hardening" and args.ssh_action:
         for flag in ("--port", "--allow-user", "--ssh-user"):
             if hasattr(args, flag[2:].replace("-", "_")):
@@ -1526,8 +502,13 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("apply waf requires --dry-run; live WAF changes are unavailable")
     if getattr(args, "public_ip", False) and args.dry_run:
         parser.error("--public-ip cannot be used with --dry-run")
-    docker_policy_file = getattr(args, "docker_policy", None)
-    if docker_policy_file is not None and not args.dry_run:
+    policies = getattr(args, "docker_policy", None) or []
+    snapshots = getattr(args, "docker_exposure", None) or []
+    if len(policies) > 1 or len(snapshots) > 1:
+        parser.error("--docker-policy and --docker-exposure may each be specified only once")
+    if snapshots and not policies:
+        parser.error("--docker-exposure requires --docker-policy and --dry-run")
+    if policies and not args.dry_run:
         parser.error("--docker-policy requires --dry-run (preview only)")
     if args.command == "apply" and args.module == "updates":
         if args.restart_service is not None:
@@ -1557,23 +538,23 @@ def main(argv: list[str] | None = None) -> int:
         format="%(levelname)s %(name)s: %(message)s",
     )
     # --json stays machine-readable: no command echo or change lines mixed in.
-    colors.configure(
-        getattr(args, "color", "auto"), verbose=bool(args.verbose), quiet=as_json
-    )
+    colors.configure(getattr(args, "color", "auto"), verbose=bool(args.verbose), quiet=as_json)
     try:
         with mutation_mode(dry_run=bool(args.dry_run)):
             if waf_preview:
                 return _handle_waf_preview(args.policy, as_json)
-            if docker_policy_file is not None:
-                return _handle_docker_policy(docker_policy_file, as_json)
+            if policies:
+                return _handle_docker_policy(
+                    policies[0], as_json, snapshots[0] if snapshots else None
+                )
             runner = Runner(dry_run=not mutations_allowed(), verbose=bool(args.verbose))
             if args.command == "query":
-                return _handle_query(args, runner, as_json)
+                return cli_query.handle_query(args, runner, as_json)
             if args.command == "check":
                 return _handle_check(args, runner, as_json)
             if args.command == "rollback":
-                return _handle_rollback(args, runner)
-            if args.command in _SINGBOX_ACTIONS:
+                return cli_rollback.handle_rollback(args, runner)
+            if args.command in SINGBOX_ACTIONS:
                 return _handle_singbox(args, runner, as_json)
             return _handle_apply(args, runner, as_json)
     except NotImplementedError as exc:

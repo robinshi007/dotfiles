@@ -224,6 +224,13 @@ def test_decline_probes_no_application(host: Host) -> None:
     assert host.disk() == before
 
 
+def test_rejects_shared_lock(host: Host) -> None:
+    host.existing_deployment()
+    host.lock.chmod(0o640)
+    assert "untrusted application service verification lock" in host.apply().detail
+    host.probe.assert_not_called()
+
+
 def test_contention_or_missing_lock_does_not_modify_disk_or_probe(host: Host) -> None:
     host.existing_deployment()
     with locked_target(host.dropin_dir):

@@ -257,10 +257,22 @@ def test_append_marked_creates_missing_file(tmp_path: Path) -> None:
 
 
 def test_render_template() -> None:
-    rendered = render_template("unattended-upgrades.conf.tmpl")
-    assert "#clear Unattended-Upgrade::Allowed-Origins;" in rendered
-    assert "#clear Unattended-Upgrade::Origins-Pattern;" in rendered
-    assert "APT::Periodic::Unattended-Upgrade \"1\";" in rendered
+    rendered = render_template(
+        "apt-security.sources.tmpl",
+        uri="https://security.example",
+        suite="bookworm-security",
+        components="main",
+        arch="amd64",
+        keyring="/usr/share/keyrings/example.gpg",
+    )
+    assert rendered.splitlines()[1:] == [
+        "Types: deb",
+        "URIs: https://security.example",
+        "Suites: bookworm-security",
+        "Components: main",
+        "Architectures: amd64",
+        "Signed-By: /usr/share/keyrings/example.gpg",
+    ]
 
 
 def test_ssh_template_includes_hardening_defaults() -> None:
@@ -293,7 +305,7 @@ def test_render_shell_template_leaves_shell_vars_alone() -> None:
     assert "KEEP=7" in rendered
     # Shell-only constructs survive: $VAR, $(...), $((...)), ${VAR}
     assert 'OUT="$TARGET_DIR/lhm-backup-$STAMP.tar.gz"' in rendered
-    assert 'STAMP=$(date -u' in rendered
+    assert "STAMP=$(date -u" in rendered
     assert "tail -n +$((KEEP + 1))" in rendered
 
 

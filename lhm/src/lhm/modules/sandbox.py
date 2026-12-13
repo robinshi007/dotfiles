@@ -3,6 +3,7 @@
 import re
 from collections.abc import Sequence
 from pathlib import Path
+from typing import TypedDict
 
 from lhm.core.backup import rollback_file
 from lhm.core.confirm import confirm_once
@@ -55,8 +56,7 @@ def check_whitelist(services: Sequence[str]) -> list[str]:
     for service in services:
         if service not in WHITELIST:
             raise SandboxError(
-                f"refusing sandbox for {service!r}: allowed services are "
-                + ", ".join(ALLOWED)
+                f"refusing sandbox for {service!r}: allowed services are " + ", ".join(ALLOWED)
             )
     return list(dict.fromkeys(services))
 
@@ -122,9 +122,7 @@ def apply_sandbox(runner: Runner, *, services: Sequence[str] = ()) -> list[StepR
     missing = [service for service in targets if not present[service]]
 
     pending = [
-        service
-        for service in usable
-        if _read(dropin_path(service)) != desired_dropin(service)
+        service for service in usable if _read(dropin_path(service)) != desired_dropin(service)
     ]
     for service in missing:
         print(f"lhm: warning: {unit_name(service)} not installed, skipping sandbox", flush=True)
@@ -179,8 +177,7 @@ def apply_sandbox(runner: Runner, *, services: Sequence[str] = ()) -> list[StepR
         return [StepResult("sandbox", Status.ABORTED, "aborted; no changes made")]
 
     results = [
-        StepResult(f"skip {unit_name(s)}", Status.SKIPPED, "unit not installed")
-        for s in missing
+        StepResult(f"skip {unit_name(s)}", Status.SKIPPED, "unit not installed") for s in missing
     ]
     changes: dict[str, Path | None] = {}
     try:
@@ -269,7 +266,14 @@ def _verify_all(runner: Runner, services: Sequence[str]) -> list[StepResult]:
     return steps
 
 
-def inspect(runner: Runner | None = None) -> dict[str, object]:
+class _ServiceState(TypedDict):
+    unit: str
+    dropin: str
+    installed: bool
+    current: bool
+
+
+def inspect(runner: Runner | None = None) -> dict[str, _ServiceState]:
     """Read-only state used by ``check`` (whitelist and drop-in currency)."""
     return {
         service: {

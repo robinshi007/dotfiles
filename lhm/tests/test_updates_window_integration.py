@@ -18,7 +18,6 @@ import pytest
 from lhm import cli
 from lhm.core import apt_runtime, apt_security, apt_timer, apt_view, files, maintenance
 from lhm.core.confirm import BYPASS_ENV
-from lhm.core.files import TEMPLATES_DIR
 from lhm.core.runner import Runner
 from lhm.modules import updates
 
@@ -66,7 +65,7 @@ class Host:
     def guard(self, unit: str) -> Path:
         return self.paths[unit].with_name("50-lhm-maintenance-guard.conf")
 
-    def __call__(self, cmd: list[str], timeout: float) -> subprocess.CompletedProcess[str]:
+    def __call__(self, cmd: list[str], timeout: float | None) -> subprocess.CompletedProcess[str]:
         self.calls.append(cmd)
         rc, out = 0, ""
         match cmd:
@@ -255,6 +254,9 @@ def host(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Host:
     monkeypatch.setattr(Path, "stat", sandbox_stat)
     monkeypatch.setattr(Path, "lstat", lambda path: sandbox_stat(path, follow_symlinks=False))
     monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+    monkeypatch.setattr(apt_timer, "_TRUST_ROOT", tmp_path)
+    monkeypatch.setattr(apt_timer, "_ROOT_UID", uid)
+    monkeypatch.setattr(apt_runtime, "_ROOT_UID", uid)
     monkeypatch.setattr(maintenance, "_ROOT_UID", uid)
     monkeypatch.setattr(
         maintenance, "_open_root", lambda: os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY)
@@ -290,12 +292,10 @@ def host(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Host:
     (runtime / "entry.py").write_text(apt_runtime.ENTRYPOINT, encoding="ascii")
     helper.write_text(apt_runtime.LAUNCHER.format(runtime=runtime), encoding="ascii")
     helper.chmod(0o755)
-    shutil.copytree(
-        Path(updates.__file__).parents[1],
-        runtime / "src/lhm",
-        ignore=shutil.ignore_patterns("__pycache__", "templates"),
-    )
-    shutil.copytree(TEMPLATES_DIR, runtime / "templates")
+    project = Path(__file__).resolve().parents[1]
+    for name in apt_runtime.WORKER_FILES:
+        (runtime / name).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(project / name, runtime / name)
     for path in (helper.parent, runtime, *runtime.rglob("*")):
         path.chmod(path.stat().st_mode & 0o755)
     units = tmp_path / "units"
@@ -362,7 +362,7 @@ def test_migration_runs_no_updates_then_timer_and_manual_skip_at_window_end(
     assert all(
         cmd[0] == "busctl"
         or cmd[:2] == ["systemctl", "show"]
-        or cmd == [str(host.helper), "--probe", "--windowed"]
+        or cmd in ([str(host.helper), "--probe"], [str(host.helper), "--probe", "--windowed"])
         for cmd in host.calls[len(prior_calls) :]
     )
 

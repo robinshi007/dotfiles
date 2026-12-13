@@ -4,7 +4,7 @@ from pathlib import Path
 import pytest
 from conftest import FakeExec
 
-from lhm import cli
+from lhm import cli, cli_rollback
 from lhm.core import files
 from lhm.core.report import Status, StepResult
 from lhm.core.runner import Runner
@@ -287,12 +287,12 @@ def test_verification_excludes_concurrent_generic_rollback(
         _write(paths["journald"].with_suffix(".conf.bak"), default)
     _probe_responses(fake_exec, desired)
     _live_file(paths, "journal_dir", "3")
-    monkeypatch.setattr(cli, "is_root", lambda: True)
-    monkeypatch.setattr(cli, "confirm_once", lambda _plan: True)
+    monkeypatch.setattr(cli_rollback, "is_root", lambda: True)
+    monkeypatch.setattr(cli_rollback, "confirm_once", lambda _plan: True)
     monkeypatch.setattr(cli, "Runner", lambda **kwargs: Runner(exec_fn=fake_exec, **kwargs))
     rollback_exits: list[int] = []
 
-    def exec_fn(cmd: list[str], timeout: float) -> subprocess.CompletedProcess[str]:
+    def exec_fn(cmd: list[str], timeout: float | None) -> subprocess.CompletedProcess[str]:
         if " ".join(cmd) == CAT_CONFIG:
             with pytest.raises(BlockingIOError), files.locked_target(paths["logrotate"]):
                 pytest.fail("logrotate target not locked during verification")
@@ -314,7 +314,7 @@ def test_verify_refuses_to_adopt_replaced_profile(
     _probe_responses(fake_exec, default)
     _live_file(paths, "journal_dir", "3")
 
-    def exec_fn(cmd: list[str], timeout: float) -> subprocess.CompletedProcess[str]:
+    def exec_fn(cmd: list[str], timeout: float | None) -> subprocess.CompletedProcess[str]:
         if cmd == FLUSH:
             # Simulate a writer bypassing the lock, so the new file and merged probe agree.
             _write(paths["journald"], default)
@@ -402,8 +402,8 @@ def test_pending_default_conflict_requires_reviewed_restoration_before_retry(
 
     backup = paths["journald"].with_suffix(".conf.bak")
     _write(backup, default)
-    monkeypatch.setattr(cli, "is_root", lambda: True)
-    monkeypatch.setattr(cli, "confirm_once", lambda _plan: True)
+    monkeypatch.setattr(cli_rollback, "is_root", lambda: True)
+    monkeypatch.setattr(cli_rollback, "confirm_once", lambda _plan: True)
     monkeypatch.setattr(cli, "Runner", lambda **kwargs: Runner(exec_fn=fake_exec, **kwargs))
     assert cli.main(["rollback", str(paths["journald"])]) == cli.EXIT_FAIL
     stderr = capsys.readouterr().err

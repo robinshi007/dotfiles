@@ -192,7 +192,9 @@ def test_rendered_alert_script_python_compiles_and_sends_payload(
     monkeypatch.setenv("LHM_ALERT_ERRS", "disk warning")
     exec(code, {})
     assert len(captured) == 1
-    body = json.loads(captured[0].data.decode("utf-8"))
+    data = captured[0].data
+    assert isinstance(data, bytes)
+    body = json.loads(data.decode("utf-8"))
     assert "lhm alert srv-01" in body["text"]
     assert "ssh port: 22345, banned: 2" in body["text"]
     assert "disk warning" in body["text"]

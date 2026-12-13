@@ -7,7 +7,7 @@ from pathlib import Path
 import pytest
 
 from lhm import cli
-from lhm.core import maintenance
+from lhm.core import caddy_files, maintenance
 from lhm.modules import waf
 
 
@@ -20,7 +20,7 @@ def no_host_operations(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(cli, "is_root", unexpected)
     monkeypatch.setattr(cli, "confirm_once", unexpected)
     monkeypatch.setattr(cli, "_handle_apply", unexpected)
-    monkeypatch.setattr(waf.caddy, "_read", unexpected)
+    monkeypatch.setattr(caddy_files, "read", unexpected)
     monkeypatch.setattr(waf.caddy, "desired_conf", unexpected)
     monkeypatch.setattr(waf, "check_candidate", unexpected)
 

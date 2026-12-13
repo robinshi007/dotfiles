@@ -8,21 +8,27 @@ import subprocess
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any
+from typing import Any, TypedDict
 
 import pytest
 
-from lhm import cli
-from lhm.core import colors
+from lhm import checkers, cli, cli_query
+from lhm.core import colors, userkeys
 from lhm.core.files import locked_target
 from lhm.core.report import Status, StepResult
 from lhm.core.runner import ExecFn, Runner
-from lhm.modules import ssh
+from lhm.modules import (
+    ssh,
+    ssh_accounts,
+    ssh_config,
+    ssh_recovery,
+    ssh_runtime,
+    ssh_session,
+    ssh_watchdog,
+)
 
 PUBKEY = (
-    "ssh-ed25519 "
-    "AAAAC3NzaC1lZDI1NTE5AAAAIAABAgMEBQYHCAkKCwwNDg8QERITFBUWFxgZGhscHR4f"
-    " robin@laptop"
+    "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAABAgMEBQYHCAkKCwwNDg8QERITFBUWFxgZGhscHR4f robin@laptop"
 )
 
 SSHD_T_OK = """port 22345
@@ -44,8 +50,8 @@ class WatchdogFake:
     now = 100.0
 
     def __init__(self) -> None:
-        self.pending: ssh.ssh_watchdog.Pending | None = None
-        self.prepared: ssh.ssh_watchdog.Pending | None = None
+        self.pending: ssh_watchdog.Pending | None = None
+        self.prepared: ssh_watchdog.Pending | None = None
         self.arm_error = False
         self.arms = 0
         self.clears = 0
@@ -53,28 +59,28 @@ class WatchdogFake:
         self.transport_tick = 1001
         self.freshness_checks: list[tuple[str, int, str]] = []
 
-    def current(self) -> ssh.ssh_watchdog.Pending | None:
+    def current(self) -> ssh_watchdog.Pending | None:
         return self.pending
 
-    def arm(self, runner: Runner, data: dict[str, object]) -> ssh.ssh_watchdog.Pending:
+    def arm(self, runner: Runner, data: dict[str, object]) -> ssh_watchdog.Pending:
         assert not runner.dry_run and self.pending is None
         self.arms += 1
         if self.arm_error:
-            raise ssh.ssh_watchdog.WatchdogError("timer was not armed")
+            raise ssh_watchdog.WatchdogError("timer was not armed")
         txid = f"{self.arms:032x}"
-        self.prepared = ssh.ssh_watchdog.Pending(
+        self.prepared = ssh_watchdog.Pending(
             txid, self.now + 60, "prepared", json.loads(json.dumps(data))
         )
-        self.pending = ssh.ssh_watchdog.Pending(
+        self.pending = ssh_watchdog.Pending(
             txid, self.prepared.deadline, "armed", self.prepared.data
         )
         return self.pending
 
     def update(
-        self, pending: ssh.ssh_watchdog.Pending, *, phase: str | None = None, **data: object
-    ) -> ssh.ssh_watchdog.Pending:
+        self, pending: ssh_watchdog.Pending, *, phase: str | None = None, **data: object
+    ) -> ssh_watchdog.Pending:
         assert pending == self.pending
-        self.pending = ssh.ssh_watchdog.Pending(
+        self.pending = ssh_watchdog.Pending(
             pending.id,
             pending.deadline,
             phase or pending.phase,
@@ -82,23 +88,23 @@ class WatchdogFake:
         )
         return self.pending
 
-    def clear(self, runner: Runner, pending: ssh.ssh_watchdog.Pending) -> None:
+    def clear(self, runner: Runner, pending: ssh_watchdog.Pending) -> None:
         assert not runner.dry_run and pending == self.pending
         self.clears += 1
         self.pending = None
 
-    def finish_confirm(self, runner: Runner, pending: ssh.ssh_watchdog.Pending) -> None:
+    def finish_confirm(self, runner: Runner, pending: ssh_watchdog.Pending) -> None:
         assert pending.phase == "awaiting-confirm" and self.now < pending.deadline
         self.clear(runner, pending)
 
-    def finish_rollback(self, runner: Runner, pending: ssh.ssh_watchdog.Pending) -> None:
+    def finish_rollback(self, runner: Runner, pending: ssh_watchdog.Pending) -> None:
         assert pending.phase == "failed"
         self.clear(runner, pending)
 
-    def finish_recorded_outcome(self, _runner: Runner, pending: ssh.ssh_watchdog.Pending) -> None:
+    def finish_recorded_outcome(self, _runner: Runner, pending: ssh_watchdog.Pending) -> None:
         assert pending == self.pending and pending.phase == "failed"
 
-    def wait_for_outcome(self, _ticket: ssh.ssh_watchdog.WaitTicket) -> StepResult:
+    def wait_for_outcome(self, _ticket: ssh_watchdog.WaitTicket) -> StepResult:
         # Most tests simulate an observer just to exercise the apply or recovery path.
         assert self.pending is not None and self.pending.phase == "awaiting-confirm"
         return StepResult("SSH watchdog", Status.OK, "simulated confirmation")
@@ -107,11 +113,11 @@ class WatchdogFake:
         return BOOT_ID, self.cutoff_tick
 
     def require_fresh_ssh(
-        self, boot_id: str, cutoff_tick: int, *, account: ssh.userkeys.Account
+        self, boot_id: str, cutoff_tick: int, *, account: userkeys.Account
     ) -> None:
         self.freshness_checks.append((boot_id, cutoff_tick, account.name))
         if boot_id != BOOT_ID or self.transport_tick <= cutoff_tick:
-            raise ssh.ssh_session.SshSessionError(
+            raise ssh_session.SshSessionError(
                 "SSH transport predates the watchdog confirmation cutoff"
             )
 
@@ -129,10 +135,11 @@ def watchdog(monkeypatch: pytest.MonkeyPatch) -> WatchdogFake:
         "finish_recorded_outcome",
         "wait_for_outcome",
     ):
-        monkeypatch.setattr(ssh.ssh_watchdog, name, getattr(fake, name))
+        monkeypatch.setattr(ssh_watchdog, name, getattr(fake, name))
     monkeypatch.setattr(ssh, "monotonic", lambda: fake.now)
-    monkeypatch.setattr(ssh.ssh_session, "freshness_cutoff", fake.freshness_cutoff)
-    monkeypatch.setattr(ssh.ssh_session, "require_fresh_ssh", fake.require_fresh_ssh)
+    monkeypatch.setattr(ssh_recovery, "monotonic", lambda: fake.now)
+    monkeypatch.setattr(ssh_session, "freshness_cutoff", fake.freshness_cutoff)
+    monkeypatch.setattr(ssh_session, "require_fresh_ssh", fake.require_fresh_ssh)
     return fake
 
 
@@ -144,9 +151,9 @@ def home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Path]:
     # This suite's synthetic login accounts have no matching local UID/GID.
     # Exercise permission targeting separately against real temporary inodes.
     monkeypatch.setattr(
-        ssh,
-        "_permission_account",
-        lambda runner, name, *, dry_run: ssh.userkeys.Account(
+        ssh_accounts,
+        "permission_account",
+        lambda runner, name, *, dry_run: userkeys.Account(
             "fixture", os.getuid() or 1, os.getgid() or 1, root
         ),
     )
@@ -154,9 +161,10 @@ def home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Path]:
     dropin = tmp_path / "etc" / "ssh" / "sshd_config.d" / "99-lhm.conf"
     dropin.parent.mkdir(mode=0o755, parents=True)
     monkeypatch.setattr(ssh, "SSHD_DROPIN", dropin)
-    monkeypatch.setattr(ssh, "_SSHD_DROPIN_UID", os.geteuid())
-    monkeypatch.setattr(ssh, "PRIVSEP_DIR", tmp_path / "run" / "sshd")
-    monkeypatch.setattr(ssh, "geteuid", lambda: 1000)
+    monkeypatch.setattr(ssh_runtime, "SSHD_DROPIN", ssh.SSHD_DROPIN)
+    monkeypatch.setattr(ssh_runtime, "_SSHD_DROPIN_UID", os.geteuid())
+    monkeypatch.setattr(ssh_runtime, "PRIVSEP_DIR", tmp_path / "run" / "sshd")
+    monkeypatch.setattr(ssh_accounts, "geteuid", lambda: 1000)
     umask = os.umask(0o022)
     try:
         yield root
@@ -184,7 +192,7 @@ class KeyExec:
         self.sudo_users: set[str] = set()
         self.calls: list[list[str]] = []
 
-    def __call__(self, cmd: list[str], timeout: float) -> subprocess.CompletedProcess[str]:
+    def __call__(self, cmd: list[str], timeout: float | None) -> subprocess.CompletedProcess[str]:
         self.calls.append(cmd)
         if cmd[:2] == ["/usr/bin/getent", "passwd"]:
             name = cmd[2]
@@ -303,34 +311,43 @@ def test_direct_root_import_uses_open_directory_fds(
         if path == "/":
             assert dir_fd is None
             return open_file(home, flags)
+        if path.startswith("/proc/self/fd/"):
+            assert dir_fd is None and flags & os.O_NONBLOCK
+            return open_file(path, flags)
         assert dir_fd is not None and "/" not in path
         assert flags & os.O_NOFOLLOW
         if path == "admin.pub":
-            assert flags & os.O_NONBLOCK
+            assert flags & os.O_PATH
         return open_file(path, flags, dir_fd=dir_fd)
 
     def as_root(info: os.stat_result) -> os.stat_result:
         values = list(info)
         values[4] = 0  # st_uid
-        return os.stat_result(values)
+        return os.stat_result(values, {"st_ctime_ns": info.st_ctime_ns})
 
     with monkeypatch.context() as scoped:
         scoped.setattr(os, "open", open_fd)
         scoped.setattr(os, "fstat", lambda fd: as_root(fstat_file(fd)))
         scoped.setattr(os, "stat", lambda path, **kw: as_root(stat_file(path, **kw)))
-        assert ssh._read_root_key_source(Path("/root/admin.pub")) == PUBKEY
+        assert ssh_accounts._read_root_key_source(Path("/root/admin.pub")) == PUBKEY
         with pytest.raises(OSError):
-            ssh._read_root_key_source(Path("/alias/admin.pub"))
+            ssh_accounts._read_root_key_source(Path("/alias/admin.pub"))
+        with pytest.raises(ssh.SshError, match="regular nonsymlink"):
+            ssh_accounts._read_root_key_source(Path("/alias"))
+        key.chmod(0o620)
+        with pytest.raises(ssh.SshError, match="source must be root-owned"):
+            ssh_accounts._read_root_key_source(Path("/root/admin.pub"))
+        key.chmod(0o600)
         admin.chmod(0o722)
         with pytest.raises(ssh.SshError, match="source directories"):
-            ssh._read_root_key_source(Path("/root/admin.pub"))
+            ssh_accounts._read_root_key_source(Path("/root/admin.pub"))
 
 
 @pytest.mark.parametrize("sudo_gid", ["42", "43"])
 def test_sudo_source_import_checks_passwd_before_using_invoker(
     fake_exec: Any, home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, sudo_gid: str
 ) -> None:
-    monkeypatch.setattr(ssh, "geteuid", lambda: 0)
+    monkeypatch.setattr(ssh_accounts, "geteuid", lambda: 0)
     monkeypatch.setenv("SUDO_USER", "admin")
     monkeypatch.setenv("SUDO_UID", "41")
     monkeypatch.setenv("SUDO_GID", sudo_gid)
@@ -342,8 +359,10 @@ def test_sudo_source_import_checks_passwd_before_using_invoker(
             ("/usr/bin/getent passwd admin", 0, record, ""),
             ("/usr/bin/getent passwd robin", 2, "", ""),
             (
-                "/usr/bin/setpriv", 0,
-                f"LHM_USERKEYS_V1 SOURCE {encode_keys(PUBKEY)}\n", "",
+                "/usr/bin/setpriv",
+                0,
+                f"LHM_USERKEYS_V1 SOURCE {encode_keys(PUBKEY)}\n",
+                "",
             ),
         ]
     )
@@ -483,8 +502,12 @@ def test_ssh_user_creates_user_and_installs_key(
     assert keys.read_text(encoding="utf-8") == PUBKEY + "\n"
     assert keys.stat().st_mode & 0o777 == 0o600
     assert [cmd[0] for cmd in accounts.calls] == [
-        "/usr/bin/getent", "useradd", "/usr/bin/getent",
-        "/usr/bin/setpriv", "/usr/bin/setpriv", "/usr/bin/getent",
+        "/usr/bin/getent",
+        "useradd",
+        "/usr/bin/getent",
+        "/usr/bin/setpriv",
+        "/usr/bin/setpriv",
+        "/usr/bin/getent",
     ]
     assert fake_exec.calls == []
 
@@ -519,8 +542,14 @@ def test_ssh_user_sudo_group(
     names = {r.name: r.status for r in results}
     assert names["add robin to sudo"] is Status.CHANGED
     assert [cmd[0] for cmd in accounts.calls] == [
-        "/usr/bin/getent", "/usr/bin/getent", "/usr/bin/setpriv", "/usr/bin/setpriv",
-        "/usr/bin/getent", "id", "usermod", "id",
+        "/usr/bin/getent",
+        "/usr/bin/getent",
+        "/usr/bin/setpriv",
+        "/usr/bin/setpriv",
+        "/usr/bin/getent",
+        "id",
+        "usermod",
+        "id",
     ]
 
 
@@ -570,15 +599,19 @@ def test_ssh_user_rechecks_new_identity_before_install(
     ],
 )
 def test_ssh_user_never_grants_sudo_on_mismatched_probe(
-    home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-    ready: int, mode: str, content: str,
+    home: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    ready: int,
+    mode: str,
+    content: str,
 ) -> None:
     key_file = tmp_path / "id.pub"
     key_file.write_text(PUBKEY, encoding="utf-8")
     monkeypatch.setattr(ssh, "confirm_once", lambda plan: True)
     calls: list[str] = []
 
-    def execute(cmd: list[str], timeout: float) -> subprocess.CompletedProcess[str]:
+    def execute(cmd: list[str], timeout: float | None) -> subprocess.CompletedProcess[str]:
         if cmd[0] == "/usr/bin/getent":
             name = cmd[-1]
             calls.append("getent")
@@ -641,7 +674,7 @@ def test_inspect_skips_failed_probes_and_nonstandard_discovery_homes(
     probes: list[Path] = []
     valid_frame = f"LHM_USERKEYS_V1 STATE 1 0600 {encode_keys(PUBKEY)}\n"
 
-    def execute(cmd: list[str], timeout: float) -> subprocess.CompletedProcess[str]:
+    def execute(cmd: list[str], timeout: float | None) -> subprocess.CompletedProcess[str]:
         if cmd[0] != "/usr/bin/setpriv":
             return fake_exec(cmd, timeout)
         assert cmd[-6] == "probe"
@@ -676,15 +709,15 @@ def test_inspect_check_and_query_use_managed_order_not_key_discovery(
     state = ssh.inspect(runner)
     assert state["dropin_current"] and state["authorized_users"] == names
     assert state["unlisted_key_holders"] == ["unlisted"]
-    _, rows, payload, _ = cli._query_ssh(runner)
+    _, rows, payload, _ = cli_query._query_ssh(runner)
     assert ["lhm-managed authorized users", "z-old ops"] in rows
     assert ["unlisted key holders", "unlisted"] in rows
     assert payload["authorized_users"] == names
     assert payload["unlisted_key_holders"] == ["unlisted"]
-    assert cli._check_ssh(runner)[0]
+    assert checkers.check_ssh(runner)[0]
 
     (home / "z-old" / ".ssh" / "authorized_keys").unlink()
-    ok, detail = cli._check_ssh(runner)
+    ok, detail = checkers.check_ssh(runner)
     assert not ok and "unverified managed SSH keys: z-old" in detail
 
 
@@ -716,8 +749,8 @@ def test_inspect_check_and_query_distinguish_unknown_dropin_from_absence(
     runner = home_runner(home, fake_exec)
 
     state = ssh.inspect(runner)
-    _, rows, payload, _ = cli._query_ssh(runner)
-    ok, detail = cli._check_ssh(runner)
+    _, rows, payload, _ = cli_query._query_ssh(runner)
+    ok, detail = checkers.check_ssh(runner)
 
     assert not ok and not state["dropin_current"]
     if case == "absent":
@@ -762,7 +795,7 @@ def test_hardening_rolls_back_when_sshd_t_fails(
     fake_exec.responses.extend(SSH_SERVICE_ACTIVE)
     fake_exec.responses.append(("ss -tlnp", 0, SS_TLN_OLD_PORT, ""))
 
-    def execute(cmd: list[str], timeout: float) -> subprocess.CompletedProcess[str]:
+    def execute(cmd: list[str], timeout: float | None) -> subprocess.CompletedProcess[str]:
         if cmd == ["sshd", "-t"] and ssh.SSHD_DROPIN.exists():
             return subprocess.CompletedProcess(cmd, 1, "", "candidate: bad port")
         if cmd == SSH_SERVICE_RELOAD:
@@ -874,7 +907,7 @@ def test_hardening_never_overwrites_unverified_recovery_state(
     def fail_snapshot(path: Path | None = None, *, require_trusted: bool = False) -> bytes | None:
         raise PermissionError("cannot read snapshot")
 
-    def execute(cmd: list[str], timeout: float) -> subprocess.CompletedProcess[str]:
+    def execute(cmd: list[str], timeout: float | None) -> subprocess.CompletedProcess[str]:
         if cmd == ["sshd", "-t"]:
             if change == "contents":
                 target.write_bytes(third_party)
@@ -884,7 +917,7 @@ def test_hardening_never_overwrites_unverified_recovery_state(
             elif change == "missing backup":
                 target.with_suffix(".conf.bak").unlink()
             elif change == "read failure":
-                monkeypatch.setattr(ssh, "_dropin_snapshot", fail_snapshot)
+                monkeypatch.setattr(ssh_runtime, "dropin_snapshot", fail_snapshot)
             elif change == "candidate mode":
                 target.chmod(0o664)
             else:
@@ -983,7 +1016,7 @@ def test_hardening_refuses_unconfirmed_activation_despite_live_sshd(
     assert detail in results[0].detail
     assert not ssh.SSHD_DROPIN.exists()
     assert ssh.SSHD_DROPIN.parent.exists() is not missing_parent
-    assert not ssh.PRIVSEP_DIR.exists()
+    assert not ssh_runtime.PRIVSEP_DIR.exists()
 
 
 def test_hardening_writes_dropin_then_reloads_and_verifies(
@@ -1078,7 +1111,7 @@ def test_hardening_adds_requested_user_without_removing_managed_user(
         ]
     )
 
-    def execute(cmd: list[str], timeout: float) -> subprocess.CompletedProcess[str]:
+    def execute(cmd: list[str], timeout: float | None) -> subprocess.CompletedProcess[str]:
         if cmd[:2] == ["sshd", "-T"]:
             content = ssh.SSHD_DROPIN.read_text(encoding="utf-8")
             allow_users = next(
@@ -1202,7 +1235,7 @@ def test_hardening_refuses_unreadable_prior_dropin(
         raise PermissionError("cannot read managed drop-in")
 
     with monkeypatch.context() as context:
-        context.setattr(ssh.os, "open", deny_open)
+        context.setattr(os, "open", deny_open)
         results = ssh.apply_hardening(runner, allow_users=["ops"])
 
     assert results[0].status is Status.FAIL and "cannot read managed drop-in" in results[0].detail
@@ -1227,7 +1260,7 @@ def test_hardening_dry_run_plans_retained_and_new_users_without_changes(
     )
     assert ssh.SSHD_DROPIN.read_text(encoding="utf-8") == prior
     assert list(ssh.SSHD_DROPIN.parent.iterdir()) == [ssh.SSHD_DROPIN]
-    assert accounts.calls == [] and watchdog.arms == 0 and not ssh.PRIVSEP_DIR.exists()
+    assert accounts.calls == [] and watchdog.arms == 0 and not ssh_runtime.PRIVSEP_DIR.exists()
 
 
 @pytest.mark.parametrize("requested", [[], ["ops", "old"]])
@@ -1267,7 +1300,7 @@ def test_hardening_refuses_observed_forward_jobs(
     socket = SocketRecoveryExec(socket_unit="sshd.socket", restart_failure=None)
     expected = old if before_write else ssh.desired_conf(22345, ["robin"])
 
-    def execute(cmd: list[str], timeout: float) -> subprocess.CompletedProcess[str]:
+    def execute(cmd: list[str], timeout: float | None) -> subprocess.CompletedProcess[str]:
         if cmd[:2] == ["systemctl", "list-jobs"]:
             assert cmd[-2:] == ["sshd.socket", "ssh.service"]
             if ssh.SSHD_DROPIN.read_text(encoding="utf-8") == expected:
@@ -1397,8 +1430,9 @@ def test_hardening_scoped_gate_uses_probed_nss_home_and_uid_and_allows_mfa(
     custom = tmp_path / str(KeyExec.uid)
     seed_user(custom, "robin")
     config = (
-        SSHD_T_OK.replace("kbdinteractiveauthentication no", "kbdinteractiveauthentication yes")
-        .replace(
+        SSHD_T_OK.replace(
+            "kbdinteractiveauthentication no", "kbdinteractiveauthentication yes"
+        ).replace(
             "authenticationmethods any", "authenticationmethods publickey,keyboard-interactive:pam"
         )
         + f"usepam yes\nauthorizedkeysfile {tmp_path}/%U/%u/.ssh/authorized_keys\n"
@@ -1442,7 +1476,7 @@ def test_hardening_fails_if_discovered_account_no_longer_matches_key_snapshot(
     resolved = account_exec(lookup, 10).stdout
     getent_count = 0
 
-    def execute(cmd: list[str], timeout: float) -> subprocess.CompletedProcess[str]:
+    def execute(cmd: list[str], timeout: float | None) -> subprocess.CompletedProcess[str]:
         nonlocal getent_count
         if cmd == lookup:
             getent_count += 1
@@ -1512,7 +1546,7 @@ def test_hardening_does_not_replace_stop_job_racing_standalone_reload(
     stop_pending = False
     reloads: list[list[str]] = []
 
-    def execute(cmd: list[str], timeout: float) -> subprocess.CompletedProcess[str]:
+    def execute(cmd: list[str], timeout: float | None) -> subprocess.CompletedProcess[str]:
         nonlocal stop_pending
         if cmd[:2] == ["systemctl", "list-jobs"]:
             assert cmd == SSH_SERVICE_JOBS
@@ -1646,7 +1680,7 @@ def test_identical_hardening_verifies_under_lock_and_may_skip_unavailable_probe(
         ]
     )
 
-    def execute(cmd: list[str], timeout: float) -> subprocess.CompletedProcess[str]:
+    def execute(cmd: list[str], timeout: float | None) -> subprocess.CompletedProcess[str]:
         with pytest.raises(BlockingIOError, match="managed target is locked"):
             with locked_target(ssh.SSHD_DROPIN):
                 pytest.fail("SSH target was unlocked")
@@ -1671,7 +1705,7 @@ def test_hardening_recovers_service_when_post_mutation_listener_probe_is_unavail
     ssh.SSHD_DROPIN.write_text(old, encoding="utf-8")
     reloads: list[str] = []
 
-    def execute(cmd: list[str], timeout: float) -> subprocess.CompletedProcess[str]:
+    def execute(cmd: list[str], timeout: float | None) -> subprocess.CompletedProcess[str]:
         for command, rc, out, err in SSH_SERVICE_ACTIVE:
             if " ".join(cmd) == command:
                 return subprocess.CompletedProcess(cmd, rc, out, err)
@@ -1723,7 +1757,7 @@ AllowUsers robin
     validated: list[str] = []
     reloads: list[str] = []
 
-    def execute(cmd: list[str], timeout: float) -> subprocess.CompletedProcess[str]:
+    def execute(cmd: list[str], timeout: float | None) -> subprocess.CompletedProcess[str]:
         for command, rc, out, err in SSH_SERVICE_ACTIVE:
             if " ".join(cmd) == command:
                 return subprocess.CompletedProcess(cmd, rc, out, err)
@@ -1771,7 +1805,7 @@ def test_hardening_recovers_only_previously_active_service(
     ssh.SSHD_DROPIN.write_text(old, encoding="utf-8")
     actions: list[tuple[str, str]] = []
 
-    def execute(cmd: list[str], timeout: float) -> subprocess.CompletedProcess[str]:
+    def execute(cmd: list[str], timeout: float | None) -> subprocess.CompletedProcess[str]:
         for command, rc, out, err in SSH_SOCKETS_INACTIVE:
             if " ".join(cmd) == command:
                 return subprocess.CompletedProcess(cmd, rc, out, err)
@@ -1823,10 +1857,10 @@ def test_hardening_leaves_standalone_service_untouched_after_dropin_rollback_exc
     def fail_rollback(path: Path, *, backup: Path, **_options: object) -> Path:
         raise OSError("rollback failed")
 
-    monkeypatch.setattr(ssh, "rollback_file", fail_rollback)
+    monkeypatch.setattr(ssh_runtime, "rollback_file", fail_rollback)
     calls: list[list[str]] = []
 
-    def execute(cmd: list[str], timeout: float) -> subprocess.CompletedProcess[str]:
+    def execute(cmd: list[str], timeout: float | None) -> subprocess.CompletedProcess[str]:
         calls.append(cmd)
         for command, rc, out, err in SSH_SERVICE_ACTIVE:
             if " ".join(cmd) == command:
@@ -1914,7 +1948,7 @@ def test_hardening_creates_missing_privsep_dir(
     sshd -t refuses the config before lhm can gate on it."""
     monkeypatch.setattr(ssh, "confirm_once", lambda plan: True)
     seed_user(home, "robin")
-    assert not ssh.PRIVSEP_DIR.exists()
+    assert not ssh_runtime.PRIVSEP_DIR.exists()
     fake_exec.responses.extend(
         [
             *SSH_SERVICE_ACTIVE,
@@ -1927,17 +1961,17 @@ def test_hardening_creates_missing_privsep_dir(
     )
     ssh.apply_hardening(home_runner(home, fake_exec), port=22345, allow_users=["robin"])
     assert ssh.SSHD_DROPIN.is_file()
-    assert ssh.PRIVSEP_DIR.is_dir()
-    assert ssh.PRIVSEP_DIR.stat().st_mode & 0o777 == 0o755
+    assert ssh_runtime.PRIVSEP_DIR.is_dir()
+    assert ssh_runtime.PRIVSEP_DIR.stat().st_mode & 0o777 == 0o755
     order = [" ".join(call) for call in fake_exec.calls]
     assert order.index("sshd -t") > -1  # the gate still ran
 
 
 def test_ensure_privsep_dir_is_idempotent(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(ssh, "PRIVSEP_DIR", tmp_path / "run" / "sshd")
-    assert ssh.ensure_privsep_dir() is True
-    assert ssh.ensure_privsep_dir() is True
-    assert ssh.PRIVSEP_DIR.is_dir()
+    monkeypatch.setattr(ssh_runtime, "PRIVSEP_DIR", tmp_path / "run" / "sshd")
+    assert ssh_runtime.ensure_privsep_dir() is True
+    assert ssh_runtime.ensure_privsep_dir() is True
+    assert ssh_runtime.PRIVSEP_DIR.is_dir()
 
 
 @pytest.mark.parametrize("unsafe", ["symlink", "file", "owner", "writable"])
@@ -1958,16 +1992,20 @@ def test_ensure_privsep_dir_refuses_unsafe_leaves(
             monkeypatch.setattr(os, "geteuid", lambda: uid + 1)
         else:
             path.chmod(0o777)
-    monkeypatch.setattr(ssh, "PRIVSEP_DIR", path)
+    monkeypatch.setattr(ssh_runtime, "PRIVSEP_DIR", path)
     before = path.lstat().st_mode
-    assert not ssh.ensure_privsep_dir()
+    assert not ssh_runtime.ensure_privsep_dir()
     assert path.lstat().st_mode == before and stat.S_IMODE(other.stat().st_mode) == 0o700
 
 
 @pytest.mark.parametrize(("dir_mode", "keys_mode"), [(0o755, 0o600), (0o700, 0o644)])
 def test_ssh_user_reports_mode_only_change(
-    fake_exec: Any, home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-    dir_mode: int, keys_mode: int,
+    fake_exec: Any,
+    home: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    dir_mode: int,
+    keys_mode: int,
 ) -> None:
     monkeypatch.setattr(ssh, "confirm_once", lambda plan: True)
     seed_user(home, "robin")
@@ -1993,7 +2031,10 @@ def test_rollback_delete_prints_red_minus(home: Path) -> None:
     colors.configure("always")
     colors.set_output(stream)
     try:
-        assert ssh._rollback_dropin(None, b"Port 22345\n", None).detail == "removed the new drop-in"
+        assert (
+            ssh_runtime.rollback_dropin(None, b"Port 22345\n", None).detail
+            == "removed the new drop-in"
+        )
     finally:
         colors.set_output(None)
     assert stream.getvalue() == f"\033[31m- {ssh.SSHD_DROPIN}\033[0m\n"
@@ -2010,7 +2051,7 @@ def test_effective_problems_flags_allowusers_missing_admin() -> None:
         "passwordauthentication": "no",
         "allowusers": "bob carol",
     }
-    problems = ssh._effective_problems(config, 22345, ["robin", "bob"])
+    problems = ssh_config.effective_problems(config, 22345, ["robin", "bob"])
     assert len(problems) == 1
     assert "allowusers missing robin" in problems[0]
 
@@ -2022,7 +2063,7 @@ def test_effective_problems_accepts_allowusers_superset() -> None:
         "passwordauthentication": "no",
         "allowusers": "robin bob",
     }
-    assert ssh._effective_problems(config, 22345, ["robin"]) == []
+    assert ssh_config.effective_problems(config, 22345, ["robin"]) == []
 
 
 def test_effective_problems_ignores_empty_allowusers() -> None:
@@ -2032,7 +2073,7 @@ def test_effective_problems_ignores_empty_allowusers() -> None:
         "passwordauthentication": "no",
         "allowusers": "",
     }
-    assert ssh._effective_problems(config, 22345, ["robin"]) == []
+    assert ssh_config.effective_problems(config, 22345, ["robin"]) == []
 
 
 def test_hardening_allowusers_gate_rolls_back_and_fails(
@@ -2057,6 +2098,15 @@ def test_hardening_allowusers_gate_rolls_back_and_fails(
     order = [" ".join(call) for call in fake_exec.calls]
     assert fake_exec.calls.count(SSH_SERVICE_RELOAD) == 1
     assert not any(call.startswith("systemctl restart") for call in order)
+
+
+class SocketFaults(TypedDict, total=False):
+    stop_rc: int
+    reload_rc: int
+    cached_listen: str
+    pending_after_stop: bool
+    socket_reenables: bool
+    socket_start_pending: bool
 
 
 class SocketRecoveryExec:
@@ -2114,7 +2164,7 @@ class SocketRecoveryExec:
         self.pending_service_stop = False
         self.pending_socket = False
 
-    def __call__(self, cmd: list[str], timeout: float) -> subprocess.CompletedProcess[str]:
+    def __call__(self, cmd: list[str], timeout: float | None) -> subprocess.CompletedProcess[str]:
         self.calls.append(list(cmd))
         if cmd == ["sshd", "-t"]:
             return subprocess.CompletedProcess(cmd, 0, "", "")
@@ -2130,7 +2180,7 @@ class SocketRecoveryExec:
             rc, state = (0, "active") if self.service_active else (3, "inactive")
             return subprocess.CompletedProcess(cmd, rc, state + "\n", "")
         if cmd[:2] == ["systemctl", "list-jobs"]:
-            assert timeout > 0
+            assert timeout is not None and timeout > 0
             assert cmd[-2:] == [self.socket_unit, self.service_unit]
             jobs = f"1 {self.service_unit} restart running\n" if self.pending_restart else ""
             if self.pending_service_stop:
@@ -2264,7 +2314,7 @@ def test_hardening_does_not_replace_job_racing_socket_conversion(
         migrated_listeners=(0, SS_TLN_OK),
     )
 
-    def execute(cmd: list[str], timeout: float) -> subprocess.CompletedProcess[str]:
+    def execute(cmd: list[str], timeout: float | None) -> subprocess.CompletedProcess[str]:
         if race == "stop" and cmd[-1] == socket.socket_unit:
             if cmd[:2] == ["systemctl", "stop"] or "--now" in cmd:
                 socket.pending_socket = True
@@ -2295,7 +2345,7 @@ def test_hardening_refuses_restart_when_socket_is_still_active(
     seed_user(home, "robin")
     socket = SocketRecoveryExec(restart_failure=None, migrated_listeners=(0, SS_TLN_OK))
 
-    def execute(cmd: list[str], timeout: float) -> subprocess.CompletedProcess[str]:
+    def execute(cmd: list[str], timeout: float | None) -> subprocess.CompletedProcess[str]:
         result = socket(cmd, timeout)
         if cmd[-1] == socket.socket_unit and (cmd[1] == reactivated_at or "--now" in cmd):
             assert result.returncode == 0
@@ -2322,7 +2372,7 @@ def test_hardening_recovers_partial_socket_disablement(
     seed_user(home, "robin")
     socket = SocketRecoveryExec(enabled_state=(0, "enabled-runtime"), restart_failure=None)
 
-    def execute(cmd: list[str], timeout: float) -> subprocess.CompletedProcess[str]:
+    def execute(cmd: list[str], timeout: float | None) -> subprocess.CompletedProcess[str]:
         result = socket(cmd, timeout)
         if cmd[:2] == ["systemctl", "disable"] and cmd[-1] == socket.socket_unit:
             assert socket.enabled_state == (1, "disabled") and not socket.socket_active
@@ -2401,7 +2451,7 @@ def test_hardening_recovers_socket_after_final_admin_probe_failure(
     socket = SocketRecoveryExec(restart_failure=None, migrated_listeners=(0, SS_TLN_OK))
     probes = 0
 
-    def execute(cmd: list[str], timeout: float) -> subprocess.CompletedProcess[str]:
+    def execute(cmd: list[str], timeout: float | None) -> subprocess.CompletedProcess[str]:
         nonlocal probes
         if cmd == ["sshd", "-T", "-C", ROBIN_LOOPBACK]:
             probes += 1
@@ -2439,10 +2489,10 @@ def test_hardening_preserves_only_live_daemon_when_disk_and_socket_recovery_are_
     def fail_rollback(path: Path, *, backup: Path, **_options: object) -> Path:
         raise OSError("rollback failed")
 
-    monkeypatch.setattr(ssh, "rollback_file", fail_rollback)
+    monkeypatch.setattr(ssh_runtime, "rollback_file", fail_rollback)
     probes = 0
 
-    def execute(cmd: list[str], timeout: float) -> subprocess.CompletedProcess[str]:
+    def execute(cmd: list[str], timeout: float | None) -> subprocess.CompletedProcess[str]:
         nonlocal probes
         if cmd == ["sshd", "-T", "-C", ROBIN_LOOPBACK]:
             probes += 1
@@ -2471,7 +2521,7 @@ def test_hardening_does_not_replace_unowned_recovery_job(
         restart_failure=None, migrated_listeners=(0, ""), racing_stop_job=pending == "racing"
     )
 
-    def execute(cmd: list[str], timeout: float) -> subprocess.CompletedProcess[str]:
+    def execute(cmd: list[str], timeout: float | None) -> subprocess.CompletedProcess[str]:
         if cmd[:2] == ["systemctl", "list-jobs"] and socket.service_active:
             if pending == "observed":
                 socket.pending_restart = True
@@ -2486,9 +2536,7 @@ def test_hardening_does_not_replace_unowned_recovery_job(
     assert socket.service_active and not socket.socket_active
     assert [cmd for cmd in socket.calls if cmd[1] in {"stop", "start", "cancel"}] == [
         ["systemctl", "stop", "--job-mode=fail", "ssh.socket"]
-    ] + (
-        [["systemctl", "stop", "--job-mode=fail", "ssh.service"]] if pending == "racing" else []
-    )
+    ] + ([["systemctl", "stop", "--job-mode=fail", "ssh.service"]] if pending == "racing" else [])
     assert socket.enabled_state == (0, "enabled") and not socket.service_persistent
 
 
@@ -2526,7 +2574,7 @@ def test_hardening_double_failure_prints_manual_recovery(
 def test_hardening_socket_recovery_uses_observed_state_after_failures(
     home: Path,
     monkeypatch: pytest.MonkeyPatch,
-    faults: dict[str, object],
+    faults: SocketFaults,
     expected_start: str | None,
     recovered: bool,
 ) -> None:
@@ -2562,7 +2610,7 @@ def test_hardening_checks_socket_despite_dropin_rollback_exception(
     def fail_rollback(path: Path, *, backup: Path, **_options: object) -> Path:
         raise OSError("rollback failed")
 
-    monkeypatch.setattr(ssh, "rollback_file", fail_rollback)
+    monkeypatch.setattr(ssh_runtime, "rollback_file", fail_rollback)
     listen = None if cached_safe else "[::]:22100 (Stream)\n"
     execute = SocketRecoveryExec(cached_listen=listen)
     steps = {r.name: r for r in ssh.apply_hardening(home_runner(home, execute))}
@@ -2664,7 +2712,7 @@ def test_hardening_refuses_service_without_known_boot_enablement(
     assert results[0].status is Status.FAIL
     assert "ssh.service" in results[0].detail
     assert not ssh.SSHD_DROPIN.parent.exists()
-    assert not ssh.PRIVSEP_DIR.exists()
+    assert not ssh_runtime.PRIVSEP_DIR.exists()
     assert not any(cmd[1] in {"enable", "disable", "stop", "restart"} for cmd in execute.calls)
 
 
@@ -2696,7 +2744,7 @@ def test_hardening_refuses_unknown_socket_enablement_before_mutating(
     assert results[0].status is Status.FAIL
     assert "cannot determine ssh.socket enablement" in results[0].detail
     assert not ssh.SSHD_DROPIN.parent.exists()
-    assert not ssh.PRIVSEP_DIR.exists()
+    assert not ssh_runtime.PRIVSEP_DIR.exists()
     assert execute.calls == [
         ["systemctl", "is-active", "ssh.socket"],
         ["systemctl", "show", "--property=Id", "--property=LoadState", "ssh.socket"],
@@ -2715,7 +2763,7 @@ def test_hardening_refuses_unavailable_or_empty_original_ports(
     assert results[0].status is Status.FAIL
     assert "current SSH listening ports" in results[0].detail
     assert not ssh.SSHD_DROPIN.exists()
-    assert not ssh.PRIVSEP_DIR.exists()
+    assert not ssh_runtime.PRIVSEP_DIR.exists()
     assert not any(
         cmd[1] in {"-t", "enable", "disable", "stop", "restart"} for cmd in execute.calls
     )
@@ -2762,7 +2810,7 @@ def test_hardening_locks_through_verification_and_stops_only_new_daemon_on_rollb
         if kind == "deleted":
             raise BrokenPipeError()
 
-    def execute(cmd: list[str], timeout: float) -> subprocess.CompletedProcess[str]:
+    def execute(cmd: list[str], timeout: float | None) -> subprocess.CompletedProcess[str]:
         with pytest.raises(BlockingIOError, match="managed target is locked"):
             with locked_target(ssh.SSHD_DROPIN):
                 pytest.fail("SSH target was unlocked")
@@ -2795,7 +2843,7 @@ def test_hardening_does_not_stop_daemon_when_socket_is_active_again(
     monkeypatch.setattr(ssh, "confirm_once", lambda plan: True)
     exec_fn = SocketRecoveryExec(restart_failure=None)
 
-    def execute(cmd: list[str], timeout: float) -> subprocess.CompletedProcess[str]:
+    def execute(cmd: list[str], timeout: float | None) -> subprocess.CompletedProcess[str]:
         result = exec_fn(cmd, timeout)
         if cmd == ["systemctl", "restart", "--job-mode=fail", "ssh.service"]:
             exec_fn.socket_active = True
@@ -2887,7 +2935,7 @@ def test_hardening_refuses_stale_config_after_confirmation(
     assert results[0].status is Status.FAIL
     assert "changed during confirmation" in results[0].detail
     assert ssh.SSHD_DROPIN.read_text(encoding="utf-8") == concurrent_config
-    assert not ssh.PRIVSEP_DIR.exists()
+    assert not ssh_runtime.PRIVSEP_DIR.exists()
     assert fake_exec.calls == []
     assert watchdog.arms == 0
 
@@ -2914,7 +2962,7 @@ def test_hardening_refuses_key_deleted_during_confirmation(
     assert ssh.SSHD_DROPIN.read_text(encoding="utf-8") == prior
     assert ssh.SSHD_DROPIN.stat().st_ino == inode
     assert not list(ssh.SSHD_DROPIN.parent.glob("*.bak*"))
-    assert fake_exec.calls == [] and watchdog.arms == 0 and not ssh.PRIVSEP_DIR.exists()
+    assert fake_exec.calls == [] and watchdog.arms == 0 and not ssh_runtime.PRIVSEP_DIR.exists()
 
 
 @pytest.mark.parametrize("unsafe", ["owner", "group-write", "world-write"])
@@ -2975,7 +3023,7 @@ def test_hardening_refuses_unsafe_dropin_metadata_even_when_bytes_match(
     assert results[0].status is Status.FAIL and detail in results[0].detail
     assert target.read_text(encoding="utf-8") == prior
     assert target.stat().st_ino == original.st_ino
-    assert fake_exec.calls == [] and watchdog.arms == 0 and not ssh.PRIVSEP_DIR.exists()
+    assert fake_exec.calls == [] and watchdog.arms == 0 and not ssh_runtime.PRIVSEP_DIR.exists()
     assert bool(runner.history) is (when == "confirmation")
     state = ssh.inspect(runner)
     assert state["authorized_users"] is None and not state["dropin_current"]
@@ -2989,7 +3037,7 @@ def test_hardening_does_not_recover_config_changed_before_write(
     candidate = ssh.desired_conf(22345, ["robin"])
     fake_exec.responses.extend([*SSH_SERVICE_ACTIVE, ("ss -tlnp", 0, SS_TLN_OLD_PORT, "")])
 
-    def execute(cmd: list[str], timeout: float) -> subprocess.CompletedProcess[str]:
+    def execute(cmd: list[str], timeout: float | None) -> subprocess.CompletedProcess[str]:
         if cmd == ["ss", "-tlnp"]:
             ssh.SSHD_DROPIN.write_text(candidate, encoding="utf-8")
         return fake_exec(cmd, timeout)
@@ -3012,7 +3060,7 @@ def test_hardening_never_writes_without_a_verified_watchdog(
     assert results[0].status is Status.FAIL
     assert "not armed" in results[0].detail
     assert watchdog.arms == 1 and watchdog.pending is None
-    assert not ssh.SSHD_DROPIN.exists() and not ssh.PRIVSEP_DIR.exists()
+    assert not ssh.SSHD_DROPIN.exists() and not ssh_runtime.PRIVSEP_DIR.exists()
     assert fake_exec.calls == SSH_SERVICE_PREFLIGHT_CALLS
 
 
@@ -3026,7 +3074,7 @@ def test_hardening_requires_the_existing_dropin_lock_directory(
     results = ssh.apply_hardening(home_runner(home, fake_exec))
     assert results[0].status is Status.FAIL
     assert "directory must already exist" in results[0].detail
-    assert not ssh.SSHD_DROPIN.parent.exists() and not ssh.PRIVSEP_DIR.exists()
+    assert not ssh.SSHD_DROPIN.parent.exists() and not ssh_runtime.PRIVSEP_DIR.exists()
     assert watchdog.arms == 0
 
 
@@ -3193,10 +3241,10 @@ def test_hardening_json_waits_for_the_terminal_result(
         ]
     )
 
-    def wait(ticket: ssh.ssh_watchdog.WaitTicket) -> StepResult:
+    def wait(ticket: ssh_watchdog.WaitTicket) -> StepResult:
         pending = watchdog.pending
         assert pending is not None and pending.phase == "awaiting-confirm"
-        assert ticket == ssh.ssh_watchdog.ticket_for(pending)
+        assert ticket == ssh_watchdog.ticket_for(pending)
         early = capsys.readouterr()
         assert not early.out
         assert "Run now from a second terminal" in early.err
@@ -3210,7 +3258,7 @@ def test_hardening_json_waits_for_the_terminal_result(
             assert ssh.confirm_watchdog(runner, pending.id)[-1].status is Status.CHANGED
         return StepResult("SSH watchdog", Status.FAIL if exit_code else Status.OK, outcome)
 
-    monkeypatch.setattr(ssh.ssh_watchdog, "wait_for_outcome", wait)
+    monkeypatch.setattr(ssh_watchdog, "wait_for_outcome", wait)
     assert cli.main(["apply", "ssh-hardening", "--allow-user", "robin", "--json"]) == exit_code
     output = capsys.readouterr()
     final = json.loads(output.out)[-1]
@@ -3296,7 +3344,7 @@ def test_watchdog_confirmation_rejects_unverified_sessions_or_state(
         watchdog.now = watchdog.pending.deadline
     if case == "expired":
         # Expire during the listener check, after successfully running the per-admin checks.
-        def execute(cmd: list[str], timeout: float) -> subprocess.CompletedProcess[str]:
+        def execute(cmd: list[str], timeout: float | None) -> subprocess.CompletedProcess[str]:
             if cmd == ["ss", "-tlnp"]:
                 assert watchdog.pending is not None
                 watchdog.now = watchdog.pending.deadline
@@ -3354,14 +3402,14 @@ def test_watchdog_confirmation_requires_a_valid_stored_cutoff(
         del data["freshness"]
     else:
         data["freshness"] = cutoff
-    watchdog.pending = ssh.ssh_watchdog.Pending(txid, pending.deadline, pending.phase, data)
+    watchdog.pending = ssh_watchdog.Pending(txid, pending.deadline, pending.phase, data)
     monkeypatch.setenv("SSH_CONNECTION", "127.0.0.1 42222 127.0.0.1 22345")
     results = ssh.confirm_watchdog(runner, txid)
     assert results[0].status is Status.FAIL and "cutoff" in results[0].detail
     assert watchdog.pending is not None and watchdog.clears == 0
     assert not watchdog.freshness_checks
     watchdog.now = pending.deadline
-    monkeypatch.setattr(ssh, "Runner", lambda: runner)
+    monkeypatch.setattr(ssh_recovery, "Runner", lambda: runner)
     assert ssh.expire_watchdog(txid) == 0
     assert not ssh.SSHD_DROPIN.exists()
 
@@ -3404,7 +3452,7 @@ def test_watchdog_confirmation_directs_failed_transaction_to_recovery(
     if expired:
         watchdog.now = failed.deadline
     monkeypatch.setattr(
-        ssh.ssh_watchdog,
+        ssh_watchdog,
         "finish_recorded_outcome",
         lambda *_: pytest.fail("confirmation may not reconcile a failed transaction"),
     )
@@ -3443,30 +3491,30 @@ def test_interrupted_confirmation_recovery_distinguishes_receipt_from_rollback(
     interrupted = watchdog.update(watchdog.pending, phase="failed")
     if receipt == "rolled_back":
         ssh.SSHD_DROPIN.unlink()
-    snapshot = ssh._dropin_snapshot()
+    snapshot = ssh_runtime.dropin_snapshot()
     history = len(runner.history)
     reconciled = 0
 
-    def reconcile(active: Runner, pending: ssh.ssh_watchdog.Pending) -> str | None:
+    def reconcile(active: Runner, pending: ssh_watchdog.Pending) -> str | None:
         nonlocal reconciled
         reconciled += 1
         assert active is runner and pending == interrupted
         with pytest.raises(BlockingIOError, match="managed target is locked"):
             with locked_target(ssh.SSHD_DROPIN):
                 pytest.fail("receipt reconciliation must hold the SSH drop-in lock")
-        assert ssh._dropin_snapshot() == snapshot
+        assert ssh_runtime.dropin_snapshot() == snapshot
         if receipt == "invalid":
-            raise ssh.ssh_watchdog.WatchdogError("invalid SSH watchdog receipt")
+            raise ssh_watchdog.WatchdogError("invalid SSH watchdog receipt")
         if receipt in {"confirmed", "rolled_back"}:
             watchdog.clear(runner, pending)
             return receipt
         return None
 
-    monkeypatch.setattr(ssh.ssh_watchdog, "finish_recorded_outcome", reconcile)
-    monkeypatch.setattr(ssh, "geteuid", lambda: 0)
-    monkeypatch.setattr(ssh, "Runner", lambda: runner)
+    monkeypatch.setattr(ssh_watchdog, "finish_recorded_outcome", reconcile)
+    monkeypatch.setattr(ssh_recovery, "geteuid", lambda: 0)
+    monkeypatch.setattr(ssh_recovery, "Runner", lambda: runner)
     if source == "worker":
-        assert ssh.expire_watchdog(txid) == ssh._RETRY
+        assert ssh.expire_watchdog(txid) == ssh_runtime.RETRY
         assert reconciled == 0 and watchdog.pending == interrupted
         watchdog.now = interrupted.deadline
         assert ssh.expire_watchdog(txid) == int(receipt == "invalid")
@@ -3486,7 +3534,7 @@ def test_interrupted_confirmation_recovery_distinguishes_receipt_from_rollback(
         assert not ssh.SSHD_DROPIN.exists()
         assert SSH_SERVICE_RELOAD in [entry.cmd for entry in runner.history[history:]]
     else:
-        assert ssh._dropin_snapshot() == snapshot
+        assert ssh_runtime.dropin_snapshot() == snapshot
         assert len(runner.history) == history
     assert watchdog.pending == (interrupted if receipt == "invalid" else None)
 
@@ -3566,7 +3614,7 @@ def test_watchdog_recovery_rejects_same_bytes_with_unsafe_metadata(
             make_unsafe(backup)
         return chunk
 
-    def execute(cmd: list[str], timeout: float) -> subprocess.CompletedProcess[str]:
+    def execute(cmd: list[str], timeout: float | None) -> subprocess.CompletedProcess[str]:
         if (drift, cmd) in [("before-reload", ["sshd", "-t"]), ("before-clear", ["ss", "-tlnp"])]:
             make_unsafe(target)
         return fake_exec(cmd, timeout)
@@ -3578,12 +3626,12 @@ def test_watchdog_recovery_rejects_same_bytes_with_unsafe_metadata(
         monkeypatch.setattr(os, "read", read_backup)
     runner = Runner(exec_fn=execute)
     if drift == "original":
-        monkeypatch.setattr(ssh, "Runner", lambda: runner)
+        monkeypatch.setattr(ssh_recovery, "Runner", lambda: runner)
         watchdog.now = pending.deadline
         assert ssh.expire_watchdog(pending.id) == 1
     else:
         watchdog.update(pending, phase="failed")
-        monkeypatch.setattr(ssh, "geteuid", lambda: 0)
+        monkeypatch.setattr(ssh_recovery, "geteuid", lambda: 0)
         results = ssh.recover_failed_watchdog(runner, pending.id)
         detail = (
             "changing backup" if drift == "backup-during-copy" else "unsafe owner or permissions"
@@ -3619,7 +3667,7 @@ def test_watchdog_does_not_clear_before_write_if_target_is_unsafe(
     watchdog.now = pending.deadline
     ssh.SSHD_DROPIN.chmod(0o622)
     history = len(runner.history)
-    monkeypatch.setattr(ssh, "Runner", lambda: runner)
+    monkeypatch.setattr(ssh_recovery, "Runner", lambda: runner)
 
     assert ssh.expire_watchdog(txid) == 1
     assert watchdog.pending is not None and watchdog.clears == 0
@@ -3637,10 +3685,10 @@ def test_foreground_watchdog_recovery_retries_legacy_failed_transaction(
     assert pending is not None
     data = pending.data
     del data["freshness"]  # Older v1 markers did not include a confirmation cutoff.
-    watchdog.pending = ssh.ssh_watchdog.Pending(txid, pending.deadline, pending.phase, data)
+    watchdog.pending = ssh_watchdog.Pending(txid, pending.deadline, pending.phase, data)
     watchdog.now = pending.deadline
-    monkeypatch.setattr(ssh, "Runner", lambda: runner)
-    monkeypatch.setattr(ssh, "geteuid", lambda: 0)
+    monkeypatch.setattr(ssh_recovery, "Runner", lambda: runner)
+    monkeypatch.setattr(ssh_recovery, "geteuid", lambda: 0)
     fake_exec.responses.insert(0, ("ss -tlnp", 0, SS_TLN_OLD_PORT, ""))
     assert ssh.expire_watchdog(txid) == 75
     failed = watchdog.pending
@@ -3692,7 +3740,7 @@ def test_foreground_watchdog_recovery_refuses_without_a_matching_failed_marker(
     if case == "missing":
         watchdog.pending = None
     marker = watchdog.pending
-    monkeypatch.setattr(ssh, "geteuid", lambda: 1000 if case == "non-root" else 0)
+    monkeypatch.setattr(ssh_recovery, "geteuid", lambda: 1000 if case == "non-root" else 0)
     requested = {"invalid": "../foreign", "mismatch": "b" * 32}.get(case, txid)
     runner = Runner(dry_run=case == "dry-run", exec_fn=applied.exec_fn)
     candidate = ssh.SSHD_DROPIN.read_bytes()
@@ -3717,7 +3765,7 @@ def test_foreground_watchdog_recovery_leaves_state_untouched_on_conflict(
     runner, txid = awaiting_watchdog
     assert watchdog.pending is not None
     failed = watchdog.update(watchdog.pending, phase="failed")
-    monkeypatch.setattr(ssh, "geteuid", lambda: 0)
+    monkeypatch.setattr(ssh_recovery, "geteuid", lambda: 0)
     if conflict == "drop-in":
         ssh.SSHD_DROPIN.write_bytes(b"Port 2200\n")
     if conflict == "manifest":
@@ -3727,7 +3775,7 @@ def test_foreground_watchdog_recovery_leaves_state_untouched_on_conflict(
 
     if conflict == "worker":
         monkeypatch.setattr(
-            ssh.ssh_watchdog, "current", lambda: pytest.fail("read pending marker without the lock")
+            ssh_watchdog, "current", lambda: pytest.fail("read pending marker without the lock")
         )
         with locked_target(ssh.SSHD_DROPIN):
             results = ssh.recover_failed_watchdog(runner, txid)
@@ -3760,7 +3808,7 @@ def test_inert_prepared_watchdog_can_be_replaced_but_a_corrupt_record_blocks(
     if corrupt:
         watchdog.update(watchdog.prepared, write_attempted=True)
         watchdog.now = watchdog.prepared.deadline
-        monkeypatch.setattr(ssh, "Runner", lambda: runner)
+        monkeypatch.setattr(ssh_recovery, "Runner", lambda: runner)
         assert ssh.expire_watchdog(txid) == 1
     results = ssh.apply_hardening(runner, allow_users=["robin"])
     assert watchdog.pending is not None
@@ -3797,24 +3845,24 @@ def test_unchanged_hardening_clears_inert_watchdog_after_crash_before_timer(
     runner = home_runner(home, fake_exec)
     monkeypatch.setattr(ssh, "confirm_once", lambda plan: True)
 
-    def crash_before_timer(runner: Runner, data: dict[str, object]) -> ssh.ssh_watchdog.Pending:
+    def crash_before_timer(runner: Runner, data: dict[str, object]) -> ssh_watchdog.Pending:
         watchdog.arm(runner, data)
         watchdog.pending = watchdog.prepared
         raise ProcessLost
 
-    monkeypatch.setattr(ssh.ssh_watchdog, "arm", crash_before_timer)
+    monkeypatch.setattr(ssh_watchdog, "arm", crash_before_timer)
     with pytest.raises(ProcessLost):
         ssh.apply_hardening(runner, port=22346)
     assert watchdog.pending is not None and watchdog.pending.phase == "prepared"
     calls_before = len(fake_exec.calls)
 
-    def clear_under_lock(runner: Runner, pending: ssh.ssh_watchdog.Pending) -> None:
+    def clear_under_lock(runner: Runner, pending: ssh_watchdog.Pending) -> None:
         with pytest.raises(BlockingIOError, match="managed target is locked"):
             with locked_target(ssh.SSHD_DROPIN):
                 pytest.fail("watchdog cleanup must hold the target lock")
         watchdog.clear(runner, pending)
 
-    monkeypatch.setattr(ssh.ssh_watchdog, "clear", clear_under_lock)
+    monkeypatch.setattr(ssh_watchdog, "clear", clear_under_lock)
     results = ssh.apply_hardening(runner)
 
     assert [step.status for step in results] == [Status.SKIPPED, Status.OK]
@@ -3825,7 +3873,7 @@ def test_unchanged_hardening_clears_inert_watchdog_after_crash_before_timer(
         ["ss", "-tlnp"],
     ]
     assert ssh.SSHD_DROPIN.read_text(encoding="utf-8") == prior
-    assert ssh.SSHD_DROPIN.stat().st_ino == inode and not ssh.PRIVSEP_DIR.exists()
+    assert ssh.SSHD_DROPIN.stat().st_ino == inode and not ssh_runtime.PRIVSEP_DIR.exists()
 
 
 @pytest.mark.parametrize("active", [True, False])
@@ -3865,15 +3913,15 @@ def test_watchdog_recovers_a_crash_after_atomic_dropin_replace(
     assert pending.data["write_attempted"] is True and pending.data["action"] == "none"
     daemon_config = target.read_bytes()  # An independent restart picked up the candidate.
     if not active:
-        ssh.PRIVSEP_DIR.rmdir()  # RuntimeDirectory was removed when the service stopped.
+        ssh_runtime.PRIVSEP_DIR.rmdir()  # RuntimeDirectory was removed when the service stopped.
     action = "reload" if active else "start"
     runtime_actions: list[list[str]] = []
     validations: list[bytes | None] = []
 
-    def recover(cmd: list[str], timeout: float) -> subprocess.CompletedProcess[str]:
+    def recover(cmd: list[str], timeout: float | None) -> subprocess.CompletedProcess[str]:
         nonlocal active, daemon_config
         if cmd == ["sshd", "-t"]:
-            assert stat.S_IMODE(ssh.PRIVSEP_DIR.stat().st_mode) == 0o755
+            assert stat.S_IMODE(ssh_runtime.PRIVSEP_DIR.stat().st_mode) == 0o755
             validations.append(target.read_bytes() if target.exists() else None)
         if cmd == ["systemctl", "is-active", "ssh.service"] and not active:
             return subprocess.CompletedProcess(cmd, 3, "inactive\n", "")
@@ -3886,7 +3934,7 @@ def test_watchdog_recovers_a_crash_after_atomic_dropin_replace(
             return subprocess.CompletedProcess(cmd, 0, SS_TLN_OK, "")
         return fake_exec(cmd, timeout)
 
-    monkeypatch.setattr(ssh, "Runner", lambda: Runner(exec_fn=recover))
+    monkeypatch.setattr(ssh_recovery, "Runner", lambda: Runner(exec_fn=recover))
     assert ssh.expire_watchdog(pending.id) == 75  # timer ran before the deadline
     watchdog.now = pending.deadline
     with locked_target(target):
@@ -3914,7 +3962,7 @@ def test_watchdog_recovers_socket_after_foreground_is_lost(
     old = ssh.desired_conf(22, ["robin"]).encode()
     ssh.SSHD_DROPIN.write_bytes(old)
 
-    def execute(cmd: list[str], timeout: float) -> subprocess.CompletedProcess[str]:
+    def execute(cmd: list[str], timeout: float | None) -> subprocess.CompletedProcess[str]:
         result = socket(cmd, timeout)
         if cmd[:2] == ["systemctl", interrupted]:
             raise ProcessLost
@@ -3925,15 +3973,15 @@ def test_watchdog_recovers_socket_after_foreground_is_lost(
     pending = watchdog.pending
     assert pending is not None and not socket.socket_active
     if interrupted == "stop":
-        ssh.PRIVSEP_DIR.rmdir()
+        ssh_runtime.PRIVSEP_DIR.rmdir()
 
-    def recover(cmd: list[str], timeout: float) -> subprocess.CompletedProcess[str]:
+    def recover(cmd: list[str], timeout: float | None) -> subprocess.CompletedProcess[str]:
         if interrupted == "stop":
             assert cmd != ["sshd", "-t"]  # Restoring the cached socket needs no daemon gate.
         return socket(cmd, timeout)
 
     runner = Runner(exec_fn=recover)
-    monkeypatch.setattr(ssh, "Runner", lambda: runner)
+    monkeypatch.setattr(ssh_recovery, "Runner", lambda: runner)
     watchdog.now = pending.deadline
     if interrupted == "restart":
         assert socket.pending_restart
@@ -3950,7 +3998,7 @@ def test_watchdog_recovers_socket_after_foreground_is_lost(
     assert socket.socket_active and not socket.service_active
     assert socket.enabled_state == (0, "enabled-runtime") and not socket.service_runtime
     if interrupted == "stop":
-        assert not ssh.PRIVSEP_DIR.exists()
+        assert not ssh_runtime.PRIVSEP_DIR.exists()
 
 
 @pytest.mark.parametrize(("error", "status"), [(errno.EIO, 75), (errno.EPERM, 1)])
@@ -3965,20 +4013,20 @@ def test_watchdog_does_not_touch_daemon_if_privsep_chmod_fails(
     pending = watchdog.pending
     assert pending is not None
     watchdog.now = pending.deadline
-    ssh.PRIVSEP_DIR.chmod(0o700)
+    ssh_runtime.PRIVSEP_DIR.chmod(0o700)
 
     def fail_chmod(fd: int, mode: int) -> None:
         raise OSError(error, "injected chmod failure")
 
-    def recover(cmd: list[str], timeout: float) -> subprocess.CompletedProcess[str]:
+    def recover(cmd: list[str], timeout: float | None) -> subprocess.CompletedProcess[str]:
         assert cmd[0] != "sshd" and cmd[1] not in {"start", "reload", "restart", "stop"}
         return runner.exec_fn(cmd, timeout)
 
     monkeypatch.setattr(os, "fchmod", fail_chmod)
-    monkeypatch.setattr(ssh, "Runner", lambda: Runner(exec_fn=recover))
+    monkeypatch.setattr(ssh_recovery, "Runner", lambda: Runner(exec_fn=recover))
     assert ssh.expire_watchdog(txid) == status
     assert watchdog.pending is not None and watchdog.clears == 0
-    assert stat.S_IMODE(ssh.PRIVSEP_DIR.stat().st_mode) == 0o700
+    assert stat.S_IMODE(ssh_runtime.PRIVSEP_DIR.stat().st_mode) == 0o700
 
 
 def test_watchdog_retains_failed_recovery_until_old_endpoints_are_verified(
@@ -3992,7 +4040,7 @@ def test_watchdog_retains_failed_recovery_until_old_endpoints_are_verified(
     pending = watchdog.pending
     assert pending is not None
     runner = Runner(exec_fn=socket)
-    monkeypatch.setattr(ssh, "Runner", lambda: runner)
+    monkeypatch.setattr(ssh_recovery, "Runner", lambda: runner)
     watchdog.now = pending.deadline
     assert ssh.expire_watchdog(pending.id) == 75
     assert watchdog.pending is not None and watchdog.pending.phase == "failed"
@@ -4018,14 +4066,14 @@ def test_watchdog_retries_unverified_standalone_recovery(
     assert pending is not None
     watchdog.now = pending.deadline
     first_attempt = True
-    remove = ssh.remove_file
+    remove = ssh_runtime.remove_file
 
     def remove_dropin(path: Path) -> bool:
         if first_attempt and failure == "I/O":
             raise OSError(errno.EIO, "injected filesystem error")
         return remove(path)
 
-    def recover(cmd: list[str], timeout: float) -> subprocess.CompletedProcess[str]:
+    def recover(cmd: list[str], timeout: float | None) -> subprocess.CompletedProcess[str]:
         if first_attempt:
             if cmd == ["ss", "-tlnp"] and failure == "extra listener":
                 return subprocess.CompletedProcess(cmd, 0, SS_TLN_OK + SS_TLN_OLD_PORT, "")
@@ -4037,8 +4085,8 @@ def test_watchdog_retries_unverified_standalone_recovery(
         return runner.exec_fn(cmd, timeout)
 
     recovery = Runner(exec_fn=recover)
-    monkeypatch.setattr(ssh, "Runner", lambda: recovery)
-    monkeypatch.setattr(ssh, "remove_file", remove_dropin)
+    monkeypatch.setattr(ssh_recovery, "Runner", lambda: recovery)
+    monkeypatch.setattr(ssh_runtime, "remove_file", remove_dropin)
     assert ssh.expire_watchdog(txid) == 75
     assert watchdog.pending is not None and watchdog.pending.phase == "failed"
     assert watchdog.clears == 0
@@ -4067,7 +4115,7 @@ def test_watchdog_stops_on_permanent_standalone_conflict(
     if conflict == "drop-in":
         ssh.SSHD_DROPIN.write_bytes(foreign)
 
-    def recover(cmd: list[str], timeout: float) -> subprocess.CompletedProcess[str]:
+    def recover(cmd: list[str], timeout: float | None) -> subprocess.CompletedProcess[str]:
         assert cmd[1] not in {"start", "reload", "restart", "stop", "cancel"}
         if conflict == "unit" and cmd[:2] == ["systemctl", "show"]:
             return subprocess.CompletedProcess(cmd, 0, "Id=sshd.service\nLoadState=loaded\n", "")
@@ -4076,7 +4124,7 @@ def test_watchdog_stops_on_permanent_standalone_conflict(
         return runner.exec_fn(cmd, timeout)
 
     recovery = Runner(exec_fn=recover)
-    monkeypatch.setattr(ssh, "Runner", lambda: recovery)
+    monkeypatch.setattr(ssh_recovery, "Runner", lambda: recovery)
     assert ssh.expire_watchdog(txid) == 1
     assert watchdog.pending is not None and watchdog.pending.phase == "failed"
     assert watchdog.clears == 0
@@ -4109,9 +4157,9 @@ def test_watchdog_defers_stale_cached_socket_after_disk_io_failure(
     def fail_remove(path: Path) -> bool:
         raise OSError(errno.EIO, "injected filesystem error")
 
-    monkeypatch.setattr(ssh, "Runner", lambda: Runner(exec_fn=socket))
+    monkeypatch.setattr(ssh_recovery, "Runner", lambda: Runner(exec_fn=socket))
     with monkeypatch.context() as patch:
-        patch.setattr(ssh, "remove_file", fail_remove)
+        patch.setattr(ssh_runtime, "remove_file", fail_remove)
         assert ssh.expire_watchdog(pending.id) == (1 if foreign_unit else 75)
     assert watchdog.pending is not None and watchdog.pending.phase == "failed"
     assert ssh.SSHD_DROPIN.read_bytes() == candidate and watchdog.clears == 0
@@ -4151,7 +4199,7 @@ def test_watchdog_only_starts_cached_socket_with_known_dropin_after_disk_error(
     def fail_restore(*_args: object, **_kwargs: object) -> None:
         raise OSError(errno.EIO, "injected filesystem error")
 
-    def execute(cmd: list[str], timeout: float) -> subprocess.CompletedProcess[str]:
+    def execute(cmd: list[str], timeout: float | None) -> subprocess.CompletedProcess[str]:
         if cmd == ["systemctl", "show", "--property=Listen", "--value", "ssh.socket"]:
             if drift == "permissions":
                 target.chmod(0o664)
@@ -4165,8 +4213,10 @@ def test_watchdog_only_starts_cached_socket_with_known_dropin_after_disk_error(
         return socket(cmd, timeout)
 
     with monkeypatch.context() as patch:
-        patch.setattr(ssh, "Runner", lambda: Runner(exec_fn=execute))
-        patch.setattr(ssh, "remove_file" if original is None else "rollback_file", fail_restore)
+        patch.setattr(ssh_recovery, "Runner", lambda: Runner(exec_fn=execute))
+        patch.setattr(
+            ssh_runtime, "remove_file" if original is None else "rollback_file", fail_restore
+        )
         assert ssh.expire_watchdog(pending.id) == (75 if known else 1)
     assert watchdog.pending is not None and watchdog.pending.phase == "failed"
     assert watchdog.clears == 0
@@ -4185,7 +4235,7 @@ def test_watchdog_only_starts_cached_socket_with_known_dropin_after_disk_error(
     if not known:
         assert not any(cmd[1] in actions for cmd in socket.calls)
     else:
-        monkeypatch.setattr(ssh, "Runner", lambda: Runner(exec_fn=socket))
+        monkeypatch.setattr(ssh_recovery, "Runner", lambda: Runner(exec_fn=socket))
         assert ssh.expire_watchdog(pending.id) == 0
         assert watchdog.pending is None and watchdog.clears == 1
 
@@ -4202,20 +4252,20 @@ def test_watchdog_recreates_privsep_before_each_socket_daemon_gate(
     pending = watchdog.pending
     assert pending is not None
     watchdog.now = pending.deadline
-    ssh.PRIVSEP_DIR.rmdir()
+    ssh_runtime.PRIVSEP_DIR.rmdir()
     validations = 0
 
-    def recover(cmd: list[str], timeout: float) -> subprocess.CompletedProcess[str]:
+    def recover(cmd: list[str], timeout: float | None) -> subprocess.CompletedProcess[str]:
         nonlocal validations
         if cmd == ["sshd", "-t"]:
-            assert ssh.PRIVSEP_DIR.is_dir()
+            assert ssh_runtime.PRIVSEP_DIR.is_dir()
             validations += 1
         result = socket(cmd, timeout)
         if cmd == ["systemctl", "stop", "--job-mode=fail", "ssh.service"]:
-            ssh.PRIVSEP_DIR.rmdir()
+            ssh_runtime.PRIVSEP_DIR.rmdir()
         return result
 
-    monkeypatch.setattr(ssh, "Runner", lambda: Runner(exec_fn=recover))
+    monkeypatch.setattr(ssh_recovery, "Runner", lambda: Runner(exec_fn=recover))
     assert ssh.expire_watchdog(pending.id) == 75
     assert validations == 2 and socket.service_active and not socket.socket_active
     assert watchdog.pending is not None and watchdog.pending.data["fallback_attempted"] is True
@@ -4270,8 +4320,8 @@ def test_watchdog_only_reloads_the_guarded_socket_triggered_service(
             crash()
 
     def update_then_crash(
-        pending: ssh.ssh_watchdog.Pending, *, phase: str | None = None, **data: object
-    ) -> ssh.ssh_watchdog.Pending:
+        pending: ssh_watchdog.Pending, *, phase: str | None = None, **data: object
+    ) -> ssh_watchdog.Pending:
         updated = update(pending, phase=phase, **data)
         if data.get("action") == "stop" and crash_at == "stop-intent":
             crash()  # The intent is durable, but the foreground did not submit the job.
@@ -4279,7 +4329,7 @@ def test_watchdog_only_reloads_the_guarded_socket_triggered_service(
 
     with monkeypatch.context() as context:
         context.setattr(os, "replace", replace_then_crash)
-        context.setattr(ssh.ssh_watchdog, "update", update_then_crash)
+        context.setattr(ssh_watchdog, "update", update_then_crash)
         with pytest.raises(ProcessLost):
             ssh.apply_hardening(home_runner(home, socket))
     pending = watchdog.pending
@@ -4287,7 +4337,7 @@ def test_watchdog_only_reloads_the_guarded_socket_triggered_service(
     assert pending.data["action"] == ("stop" if crash_at == "stop-intent" else "none")
     watchdog.now = pending.deadline
     daemon_config = ssh.SSHD_DROPIN.read_bytes()
-    ssh.PRIVSEP_DIR.rmdir()
+    ssh_runtime.PRIVSEP_DIR.rmdir()
     reloads = 0
     validations = 0
     first_attempt = True
@@ -4295,7 +4345,7 @@ def test_watchdog_only_reloads_the_guarded_socket_triggered_service(
     if guard == "foreign-endpoints":
         socket.initial_socket_listen = "127.0.0.1:22 (Stream)\n"
 
-    def recover(cmd: list[str], timeout: float) -> subprocess.CompletedProcess[str]:
+    def recover(cmd: list[str], timeout: float | None) -> subprocess.CompletedProcess[str]:
         nonlocal reloads, validations, daemon_config
         assert socket.socket_active and socket.service_active
         assert ssh.SSHD_DROPIN.read_bytes() == original
@@ -4303,7 +4353,7 @@ def test_watchdog_only_reloads_the_guarded_socket_triggered_service(
         assert cmd[1] not in {"stop", "start", "restart", "cancel"}
         if cmd == ["sshd", "-t"]:
             validations += 1
-            assert ssh.PRIVSEP_DIR.is_dir()
+            assert ssh_runtime.PRIVSEP_DIR.is_dir()
             if guard == "config probe" and first_attempt:
                 return subprocess.CompletedProcess(cmd, 255, "", "injected host key read error")
         if cmd == SSH_SERVICE_RELOAD:
@@ -4319,7 +4369,7 @@ def test_watchdog_only_reloads_the_guarded_socket_triggered_service(
         return socket(cmd, timeout)
 
     runner = Runner(exec_fn=recover)
-    monkeypatch.setattr(ssh, "Runner", lambda: runner)
+    monkeypatch.setattr(ssh_recovery, "Runner", lambda: runner)
     if guard in {"foreign-trigger", "foreign-endpoints"}:
         assert ssh.expire_watchdog(pending.id) == 1
         assert reloads == 0 and watchdog.pending is not None and watchdog.clears == 0
@@ -4360,7 +4410,9 @@ def test_watchdog_retries_if_the_job_that_blocked_recovery_is_already_gone(
     base_exec = socket if mode == "socket" else fake_exec
     operation = "stop" if mode == "socket" else "reload"
 
-    def crash_on_activation(cmd: list[str], timeout: float) -> subprocess.CompletedProcess[str]:
+    def crash_on_activation(
+        cmd: list[str], timeout: float | None
+    ) -> subprocess.CompletedProcess[str]:
         result = base_exec(cmd, timeout)
         if cmd[:2] == ["systemctl", operation]:
             raise ProcessLost
@@ -4374,7 +4426,7 @@ def test_watchdog_retries_if_the_job_that_blocked_recovery_is_already_gone(
     jobs_probes = 0
     recovery_actions: list[list[str]] = []
 
-    def execute(cmd: list[str], timeout: float) -> subprocess.CompletedProcess[str]:
+    def execute(cmd: list[str], timeout: float | None) -> subprocess.CompletedProcess[str]:
         nonlocal jobs_probes
         if cmd[:2] == ["systemctl", "list-jobs"]:
             jobs_probes += 1
@@ -4387,7 +4439,7 @@ def test_watchdog_retries_if_the_job_that_blocked_recovery_is_already_gone(
         return base_exec(cmd, timeout)
 
     runner = Runner(exec_fn=execute)
-    monkeypatch.setattr(ssh, "Runner", lambda: runner)
+    monkeypatch.setattr(ssh_recovery, "Runner", lambda: runner)
     assert ssh.expire_watchdog(pending.id) == 75
     assert not recovery_actions
     assert watchdog.pending is not None and watchdog.clears == 0
@@ -4418,7 +4470,9 @@ def test_watchdog_retries_rejected_runtime_operation_even_if_jobs_are_now_idle(
     original_exec = fake_exec if mode == "reload" else socket
     activation = "reload" if mode == "reload" else "restart"
 
-    def crash_on_activation(cmd: list[str], timeout: float) -> subprocess.CompletedProcess[str]:
+    def crash_on_activation(
+        cmd: list[str], timeout: float | None
+    ) -> subprocess.CompletedProcess[str]:
         result = original_exec(cmd, timeout)
         if cmd[:2] == ["systemctl", activation]:
             raise ProcessLost
@@ -4432,7 +4486,7 @@ def test_watchdog_retries_rejected_runtime_operation_even_if_jobs_are_now_idle(
     actions: list[list[str]] = []
     recovery_unit = "ssh.socket" if mode == "start" else "ssh.service"
 
-    def recover(cmd: list[str], timeout: float) -> subprocess.CompletedProcess[str]:
+    def recover(cmd: list[str], timeout: float | None) -> subprocess.CompletedProcess[str]:
         if cmd[0] == "systemctl" and cmd[1] in {"reload", "stop", "start", "cancel"}:
             assert "--job-mode=fail" in cmd and "cancel" not in cmd
             actions.append(cmd)
@@ -4444,7 +4498,7 @@ def test_watchdog_retries_rejected_runtime_operation_even_if_jobs_are_now_idle(
         return original_exec(cmd, timeout)
 
     runner = Runner(exec_fn=recover)
-    monkeypatch.setattr(ssh, "Runner", lambda: runner)
+    monkeypatch.setattr(ssh_recovery, "Runner", lambda: runner)
     assert ssh.expire_watchdog(pending.id) == 75
     assert watchdog.pending is not None and watchdog.clears == 0
     assert not ssh.SSHD_DROPIN.exists()

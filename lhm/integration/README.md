@@ -92,6 +92,39 @@ require a verified rescue/emergency console.
 Each scenario is capped by `SCENARIO_TIMEOUT` seconds (default 1800); override
 for a slow VM: `sudo SCENARIO_TIMEOUT=3600 ./run.sh`.
 
+## Optional: Docker published-port policy
+
+`run.sh` never runs the [offline Docker policy acceptance](docker-policy/README.md).
+It changes live guest filter rules and tests source restrictions and rollback
+only from the root console of a dedicated disposable Debian 13 QEMU VM.
+
+## Optional: verify the live Caddy jail
+
+Scenario 04 tests the sshd jail, not Caddy. Run this manual check from the
+console of a **disposable, offline full VM** (no external NIC or host shares).
+Use systemd, current lhm, the vendor Caddy unit, fail2ban + python3-systemd,
+nftables, iproute2 and curl. Verified on Debian 13 with Caddy 2.11.2 and
+fail2ban 1.1.0-8.
+
+1. Connect a client network namespace (`192.0.2.2/30`) directly to the guest
+   (`192.0.2.1/30`) over veth, without a default route. Run a controlled
+   backend on `127.0.0.1:8080`: return 200 for `/` and 401 only for
+   unauthenticated `/admin/login`. Never send or log secrets.
+2. Run `lhm apply caddy --site jail.internal --upstream 127.0.0.1:8080`.
+   From the client, use curl with `--resolve jail.internal:443:192.0.2.1`
+   and `--cacert` pointing to Caddy's local CA root. Verify both HTTPS
+   responses. Do not inject trust or log entries.
+3. Run `lhm apply fail2ban --caddy-direct --caddy-protected-path /admin/login`.
+   Confirm both plans interactively; never bypass service identity or live
+   config checks. Use `lhm query fail2ban` and `fail2ban-client status <jail>`
+   to verify the `caddy-lhm-access-*` jail is live with zero bans.
+4. Make five fresh client requests to `/admin/login` (all 401). Verify the
+   jail automatically bans `192.0.2.2`, both TCP and QUIC sets in
+   `nft list table inet f2b-table` contain it, and a new HTTPS connection
+   to `/` fails. Only IPv4 HTTPS over TCP was traffic-tested, not IPv6 or QUIC.
+5. Run `fail2ban-client set <jail> unbanip 192.0.2.2`. Verify the address
+   leaves both sets and the same client gets 200 again. Discard the VM.
+
 ## Optional: WAF acceptance
 
 For the independent, offline [Caddy/CrowdSec WAF acceptance](waf-acceptance.md),

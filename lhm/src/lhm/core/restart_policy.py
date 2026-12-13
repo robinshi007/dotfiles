@@ -1,4 +1,4 @@
-"""Report stale services and inspect restart candidates without submitting jobs.
+"""Report stale services without submitting jobs.
 
 The updates owner must pass NEEDRESTART_APT_ENV in the actual environment of
 each mutating APT invocation under the policy (including bootstrap and
@@ -15,12 +15,10 @@ Run this policy after successful APT completion, not from a dpkg hook.
 import os
 import re
 import stat
-from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 
-from lhm.core.maintenance import PolicyError, validate_service_name
 from lhm.core.runner import Runner
 
 NEEDRESTART_APT_ENV = ("NEEDRESTART_SUSPEND=1",)
@@ -42,33 +40,7 @@ _NEEDRESTART = (
     "-k",
     "-l",
 )
-_SYSTEMCTL = (*_ENV, "/usr/bin/systemctl", "--system", "--no-ask-password", "--no-pager")
-_UNIT_PROPERTIES = ("Id", "Names", "LoadState", "ActiveState", "SubState", "Result", "MainPID")
-_DEPENDENCY_PROPERTIES = (
-    "ConsistsOf",
-    "BoundBy",
-    "PropagatesStopTo",
-    "StopPropagatedFrom",
-    "Requires",
-    "RequiredBy",
-    "Requisite",
-    "RequisiteOf",
-    "Wants",
-    "WantedBy",
-    "BindsTo",
-    "PartOf",
-    "Conflicts",
-    "ConflictedBy",
-    "OnSuccess",
-    "OnFailure",
-    "Triggers",
-    "TriggeredBy",
-    "Upholds",
-    "UpheldBy",
-    "RequiresMountsFor",
-)
 _SCAN_TIMEOUT = 60.0
-_UNIT_TIMEOUT = 5.0
 _BATCH_RECORD = re.compile(r"NEEDRESTART-([A-Z0-9]+): ([ -~]*)")
 _BATCH_SERVICE = re.compile(r"(?:[A-Za-z0-9:_.@-]|\\x[0-9A-Fa-f]{2})+")
 _VERSION = re.compile(r"[0-9]+(?:\.[0-9]+)+[-+~.a-zA-Z0-9]*")
@@ -76,18 +48,6 @@ _VERSION = re.compile(r"[0-9]+(?:\.[0-9]+)+[-+~.a-zA-Z0-9]*")
 type _ProbeStatus = Literal["ok", "unknown", "unavailable", "permission-denied"]
 type _KernelHint = Literal["unknown", "current", "abi-upgrade-pending", "version-upgrade-pending"]
 type _RebootMarker = Literal["unknown", "permission-denied", "required", "not-required"]
-type _Outcome = Literal[
-    "not-running",
-    "not-canonical",
-    "unsafe-alias",
-    "probe-failed",
-    "permission-denied",
-    "window-closed",
-    "dependency-effects",
-    "dependency-unknown",
-    "scope-unverified",
-]
-
 _KERNEL_HINTS: dict[str, _KernelHint] = {
     "1": "current",
     "2": "abi-upgrade-pending",
@@ -107,18 +67,6 @@ class RestartReport:
     stale_services: tuple[str, ...] | None
     kernel_hint: _KernelHint
     reboot_required: _RebootMarker
-
-
-@dataclass(frozen=True)
-class RestartAction:
-    unit: str
-    outcome: _Outcome
-
-
-@dataclass(frozen=True)
-class RestartResult:
-    report: RestartReport
-    actions: tuple[RestartAction, ...]
 
 
 def _run(runner: Runner, argv: tuple[str, ...], timeout: float) -> tuple[_ProbeStatus, str]:
@@ -206,73 +154,3 @@ def collect_restart_report(runner: Runner) -> RestartReport:
         return RestartReport("unknown", None, "unknown", reboot)
     stale, hint = batch
     return RestartReport("ok", stale, hint, reboot)
-
-
-def _inspect_candidate(runner: Runner, unit: str) -> _Outcome:
-    fields = (*_UNIT_PROPERTIES, *_DEPENDENCY_PROPERTIES)
-    status, stdout = _run(
-        runner,
-        (*_SYSTEMCTL, "show", "--all", f"--property={','.join(fields)}", "--", unit),
-        _UNIT_TIMEOUT,
-    )
-    if status == "permission-denied":
-        return status
-    if status != "ok":
-        return "probe-failed"
-    props: dict[str, str] = {}
-    for line in stdout.rstrip("\n").split("\n"):
-        key, sep, value = line.partition("=")
-        if not sep or key not in fields or key in props:
-            return "probe-failed"
-        props[key] = value
-    if not all(props.get(field) for field in _UNIT_PROPERTIES) or not re.fullmatch(
-        r"[0-9]+", props["MainPID"]
-    ):
-        return "probe-failed"
-    names = set(props["Names"].split())
-    try:
-        for name in (*names, props["Id"]):
-            validate_service_name(name)
-    except PolicyError:
-        return "unsafe-alias"
-    if props["Id"] != unit or names != {unit}:
-        return "not-canonical"
-    if not (
-        props["LoadState"] == "loaded"
-        and props["ActiveState"] == "active"
-        and props["SubState"] == "running"
-        and props["Result"] == "success"
-        and props["MainPID"].strip("0")
-    ):
-        return "not-running"
-    if any(props.get(field) for field in _DEPENDENCY_PROPERTIES):
-        return "dependency-effects"
-    if not all(field in props for field in _DEPENDENCY_PROPERTIES):
-        return "dependency-unknown"
-    # Even an explicitly empty snapshot cannot prove what the manager will
-    # enqueue at submission time or constrain service commands.
-    return "scope-unverified"
-
-
-def apply_restart_policy(
-    runner: Runner,
-    *,
-    restart_services: tuple[str, ...] = (),
-    window_open: Callable[[], bool] | None = None,
-) -> RestartResult:
-    """Report why configured stale units cannot be restarted with a proven scope."""
-    allowed = frozenset(validate_service_name(unit) for unit in restart_services)
-    report = collect_restart_report(runner)
-    actions: list[RestartAction] = []
-    if not allowed or report.scan_status != "ok" or not report.stale_services:
-        return RestartResult(report, ())
-    for unit in report.stale_services:
-        if unit not in allowed:
-            continue
-        outcome = _inspect_candidate(runner, unit)
-        if outcome == "scope-unverified" and (window_open is None or window_open() is not True):
-            outcome = "window-closed"
-        actions.append(RestartAction(unit, outcome))
-        if outcome in {"probe-failed", "permission-denied", "window-closed"}:
-            break
-    return RestartResult(report, tuple(actions))

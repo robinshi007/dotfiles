@@ -5,6 +5,7 @@ import re
 import shlex
 import stat
 from collections.abc import Iterator
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -19,9 +20,10 @@ from lhm.core.apt_security import (
     _list_options,
     _source_is_scoped,
 )
-from lhm.core.backup import _access_acl
+from lhm.core.backup import access_acl
 from lhm.core.distro import DistroError
 from lhm.core.files import _atomic_write, locked_target, write_dropin
+from lhm.core.fs_trust import open_dir, open_regular
 from lhm.core.mutations import mutations_allowed
 from lhm.core.runner import CommandError
 
@@ -74,9 +76,7 @@ def _destination(release: Release, uri: str, suite: str) -> str | None:
         release.official_uri(uri)
         or (parsed.path == "/debian-security" and parsed.hostname in _TENCENT)
     ):
-        return (
-            uri if parsed.hostname in {"security.debian.org", "deb.debian.org"} else release.uri
-        )
+        return uri if parsed.hostname in {"security.debian.org", "deb.debian.org"} else release.uri
     return None
 
 
@@ -111,19 +111,28 @@ def _file_identity(info: os.stat_result) -> tuple[int, ...]:
 
 
 def _read(path: Path, *, trusted: bool = True, reject_acl: bool = False) -> _File:
-    link = _file_identity(path.lstat())
-    flags = os.O_RDONLY | os.O_CLOEXEC | os.O_NONBLOCK
-    fd = os.open(path, flags | os.O_NOFOLLOW if trusted else flags)
-    with os.fdopen(fd, "rb") as handle:
-        info = os.fstat(handle.fileno())
-        if not stat.S_ISREG(info.st_mode) or (
-            trusted and (info.st_uid != _ROOT_UID or info.st_mode & 0o7022 or info.st_nlink != 1)
-        ):
+    def check(info: os.stat_result) -> None:
+        if info.st_uid != _ROOT_UID or info.st_mode & 0o7022 or info.st_nlink != 1:
             raise DistroError(f"unsafe APT source file: {path}")
-        if reject_acl and _access_acl(handle.fileno()) is not None:
+
+    with ExitStack() as stack:
+        if trusted:
+            parent, _ = stack.enter_context(_directories(path.parent))
+            fd, info = stack.enter_context(open_regular(parent, path.name, check=check))
+            link = _file_identity(info)
+        else:
+            # Read-only probes may follow vendor links; snapshot both link and target.
+            link = _file_identity(path.lstat())
+            fd = os.open(path, os.O_RDONLY | os.O_CLOEXEC | os.O_NONBLOCK)
+            stack.callback(os.close, fd)
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode):
+                raise DistroError(f"unsafe APT source file: {path}")
+        if reject_acl and access_acl(fd) is not None:
             raise DistroError(f"APT source has an unsupported access ACL: {path}")
         identity = _file_identity(info)
-        data = handle.read()
+        with os.fdopen(fd, "rb", closefd=False) as handle:
+            data = handle.read()
         if identity != _file_identity(path.stat()) or link != _file_identity(path.lstat()):
             raise DistroError(f"APT source changed while reading: {path}")
     try:
@@ -133,31 +142,43 @@ def _read(path: Path, *, trusted: bool = True, reject_acl: bool = False) -> _Fil
     return _File(path, identity, text, link)
 
 
-def _directories(parts: Path) -> tuple[tuple[int, ...], ...]:
-    identities = []
-    for path in (parts, *parts.parents):
-        info = path.lstat()
-        if not stat.S_ISDIR(info.st_mode) or info.st_uid != _ROOT_UID or info.st_mode & 0o022:
+@contextmanager
+def _directories(parts: Path) -> Iterator[tuple[int, tuple[tuple[int, ...], ...]]]:
+    if not parts.is_relative_to(_TRUST_ROOT):
+        raise DistroError(f"unexpected APT source directory: {parts}")
+    names = parts.relative_to(_TRUST_ROOT).parts
+    identities: list[tuple[int, ...]] = []
+
+    def check(depth: int, info: os.stat_result) -> None:
+        if info.st_uid != _ROOT_UID or info.st_mode & 0o022:
+            path = _TRUST_ROOT.joinpath(*names[:depth])
             raise DistroError(f"unsafe APT source directory: {path}")
         identities.append(_identity(info))
-        if path == _TRUST_ROOT:
-            return tuple(identities)
-    raise DistroError(f"unexpected APT source directory: {parts}")
+
+    root = os.open(_TRUST_ROOT, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        with open_dir(root, names, check=check) as (fd, _):
+            yield fd, tuple(reversed(identities))
+    finally:
+        os.close(root)
 
 
 def _snapshot(
     trusted_siblings: frozenset[Path] = frozenset(),
 ) -> tuple[tuple[tuple[int, ...], ...], _File, tuple[_File, ...]]:
     parts = APT_DIR / "sources.list.d"
-    dirs = _directories(parts)
-    siblings = tuple(
-        _read(path, trusted=path in trusted_siblings)
-        for path in sorted(parts.iterdir())
-        if _SOURCE_NAME.fullmatch(path.name) and path.is_file()
-    )
-    if _directories(parts) != dirs:
-        raise DistroError(f"APT source directories changed while reading: {parts}")
-    return dirs, _read(APT_DIR / "sources.list", reject_acl=True), siblings
+    with _directories(parts) as (fd, dirs), os.scandir(fd) as entries:
+        paths = sorted(
+            parts / entry.name
+            for entry in entries
+            if _SOURCE_NAME.fullmatch(entry.name) and entry.is_file()
+        )
+        siblings = tuple(_read(path, trusted=path in trusted_siblings) for path in paths)
+        primary = _read(APT_DIR / "sources.list", reject_acl=True)
+    with _directories(parts) as (_, after):
+        if after != dirs:
+            raise DistroError(f"APT source directories changed while reading: {parts}")
+    return dirs, primary, siblings
 
 
 def _layout(apt: AptSecurity) -> None:
@@ -286,7 +307,6 @@ def _has_scoped_non_free_base(release: Release, targets: list[dict[str, str]]) -
         if uri_key is None:
             continue
         try:
-            _directories(path.parent)
             for line, options in _sibling_records(_read(path), release):
                 if (
                     number == str(line)

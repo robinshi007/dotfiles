@@ -12,7 +12,12 @@ interpreter patch.
 - Distro: Debian 12 / Ubuntu 22.04+ (systemd, apt, OpenSSH >= 8.2, ufw with nftables
   fallback deferred). Single `DistroBackend` seam, apt-only this phase.
 - `query` runs unprivileged; `apply` requires root (refuse otherwise, fail closed).
-- All system calls go through `Runner` (subprocess with timeout, check, structured log).
+- External commands go through `Runner`. `Runner.stream` enforces timeouts and
+  byte limits; stream history records only a label, exit status and duration.
+  With a custom `exec_fn`, streaming requires an explicit `stream_fn`.
+  Dry-run executes only the fixed offline swap inventory probe.
+  Isolated guards embed the same `runner_process.py` kernel. SSH permission
+  repair forks only for `chmod`; the child runs no external command.
 
 ## CLI
 
@@ -38,7 +43,11 @@ lhm apply ssh-hardening [--port 22345] [--ssh-user NAME] [--allow-user NAME]...
 lhm apply ssh-hardening confirm ID           # accept a pending live SSH change
 lhm apply ssh-hardening recover ID           # resolve a failed SSH transaction
 lhm apply firewall [--allow PORT/PROTO]...   # 22345/tcp pre-allowed by default
-lhm --dry-run apply firewall --docker-policy FILE
+lhm --dry-run apply firewall --docker-policy FILE [--docker-exposure FILE]
+lhm docker-policy install FILE --confirm-persistent
+lhm docker-policy status
+lhm docker-policy recover --confirm-persistent
+lhm docker-policy remove --confirm-persistent
 lhm apply fail2ban [--bantime 8h] [--findtime 30m] [--maxretry 3] [--caddy-maxretry 5]
                   [--caddy | --caddy-direct --caddy-protected-path PATH ... | --caddy-revoke-direct]
 lhm apply caddy --site HOSTNAME --upstream LOOPBACK:PORT
@@ -84,7 +93,7 @@ Docker firewall rules or assume UFW input rules govern Docker forwarding.
 
 **Docker policy preview:** The explicit `--docker-policy FILE` path is
 dry-run only and mutually exclusive with `--allow`. The CLI reads the policy
-and reports intent, without loading or collecting host inventory. Nonempty
+and reports intent without collecting host inventory. Nonempty
 valid policies therefore report `blocked`; success means only that a report
 was produced. The preview does not run ordinary firewall apply, persist
 policy, or modify Docker, UFW, iptables, or nftables. Neither query, `check`,
@@ -102,10 +111,16 @@ See the [README example](README.md#preview-a-docker-firewall-policy).
 The preview needs a unique, concrete bridge publication, the matching local
 interface/IP, NAT-only routing without an alternate proxy or routed path,
 and an exclusive iptables backend with an observed `DOCKER-USER` forwarding
-hook for the address family. The current exposure query observes publications
-and chain/table presence but does not establish the interface/address match,
-bridge mode, NAT-only routing, or the forward hook. Do not promote unknown
-or partial evidence to verified inventory.
+hook for the address family. The pure `docker_policy.plan` function accepts
+the shared `exposure.Inventory` snapshot. With `--docker-exposure FILE`,
+`load_exposure` uses the trusted bounded reader and strict JSON decoder on a
+saved ports or firewall exposure report. It projects Docker bindings for match
+counts and diagnostics, discarding claims of completeness, bridge mode, routing,
+backend, interfaces and hooks. The CLI labels this `offline_snapshot`; without
+the flag it passes no inventory.
+The planner does not infer the interface/address match, bridge mode, NAT-only
+routing, or the forward hook from publications or chain/table presence.
+Without explicit evidence, the affected rule stays `blocked`.
 
 `DOCKER-USER` sees forwarded packets after destination NAT; matching a
 published endpoint depends on the original destination. Host-local input/output
@@ -114,7 +129,98 @@ that forwarding path. Docker's native nftables backend does not use that
 hook; IPv6 routed traffic can reach container addresses without a host-port
 mapping. An observed chain or table only establishes its presence, not its
 attachment or packet traversal. Even when supplied evidence supports the plan,
-effectiveness is unverified and internet reachability is unknown.
+the preview cannot verify effectiveness or internet reachability.
+
+The [standalone guest test](integration/docker-policy/README.md) exercised
+temporary filtering on 2026-12-13 for one IPv4 TCP bridge NAT publication
+in an offline Debian 13 QEMU guest (Docker 26.1.5, iptables-nft). Only
+`integration/docker-policy/run.py` drives this fixture. It is not a production
+activation path and adds no automatic or persistent enforcement.
+
+**Temporary Docker restriction (candidate):** `docker-restrict FILE
+--confirm-temporary` is an opt-in command in the normal installation,
+separate from offline preview, `apply` and the guest-only fixture.
+The trusted active installation, host root and
+non-bypassable local recovery-console confirmation are required.
+
+UFW bootstrap, UFW updates and `docker-restrict` serialize on the same
+advisory lock at `/run/.lhm-firewall.lhm.lock`, independent of `/etc/ufw`.
+Removing or replacing the live inode would let writers lock different files.
+Drain old versions and their pending writers before switching because the
+previous lock differs. External writers are not coordinated by this lock.
+
+Live preflight checks daemon and endpoint identity, socket ownership,
+interfaces, Docker NAT and the first `FORWARD` jump to `DOCKER-USER`.
+The temporary jump matches ingress, IPv4 TCP `NEW` in conntrack's `ORIGINAL`
+direction, both the original published IP:port and the post-DNAT container
+IP:port. The single source CIDR gets `RETURN` (not `ACCEPT`); other matching
+sources get `DROP`. This does not isolate other paths.
+
+After a restore test and snapshot recheck, a separate supervisor authorizes
+the writer and starts a 60-second deadline. The writer repeatedly verifies
+the active snapshot. Drift, missed heartbeats or caller loss end the window
+early. Cleanup requires quiescent writers, a readable filter and an exact
+owned chain, rules and first jump. Removal uses `iptables-restore --noflush`;
+success requires the original filter and full live snapshot. A timeout can
+still mean commit. Supervisor loss or changed rules can leave state uncertain:
+no automatic retry or table flush. Verify and recover manually at the console.
+
+On 2026-12-13 a separate [installed CLI test](README.md#temporary-docker-restriction-test-candidate)
+in a full offline Debian 13 QEMU VM verified refusal without rule writes on
+lock contention and rollback after a normal run (60.369 seconds). UFW was
+absent, so this does not cover the later UFW configuration trust check.
+Two subsequent no-NIC Debian 13 guests without UFW tested the final installed
+CLI after filtering was verified. With `SIGKILL` sent to the caller alone
+or the supervisor alone, rules were removed in 0.322 or 0.314 seconds,
+respectively. Both runs restored nft, filter and NAT state exactly and left
+no held lock, related processes or rules. Neither tested simultaneous loss.
+The UFW-installed trust check has only offline coverage. These results do
+not establish persistence or production readiness.
+
+**Manual Docker policy (experimental, not production):** `docker-policy`
+shares the temporary command's installed runtime, host root, local console,
+live preflight and packet selector, not its supervisor or deadline. Changes
+require a single confirmation flag and non-bypassable console approval.
+Under the shared CLI update lock (`/run/lhm-cli-update.lock`) then the
+exclusive firewall writer lock, recheck the journal, input and live snapshot.
+LHM UFW bootstrap, UFW updates and temporary restrictions fail closed on
+present or unverifiable state. External writers and older releases may
+ignore these guards. Drain writers and resolve state before version changes.
+
+`/var/lib/lhm/docker-policy/state.json` binds one version 1 rule to the
+container ID, address, target port and random chain. Walk root-owned
+directories without following links; reject group or other write access.
+Require the final directory at `0700` and a root-owned, single-link regular
+file at `0600` (at most 4096 bytes). Validate the schema, fsync the new file,
+replace atomically and fsync the directory; also sync after unlink.
+
+Install starts without state or LHM rules. After restore testing, journal
+`pending` for insertion or `removing` for deletion before the live
+`--noflush` write. Verify the underlying filter and live snapshot before
+promoting to `active` or deleting state. The writer inherits both locks.
+After a restore error, require no surviving child before checking the
+outcome. Never replay the firewall write or retry a failed live observation:
+it may indicate transient identity drift. An exact commit can still succeed
+if verified on the first observation. On pre-write failure or an unchanged
+live snapshot, restore the previous state only if the journal still matches.
+Retry `fsync` only on `EINTR`. Any other final sync error fails the operation.
+If the rename or unlink is visible, immediately attempt to restore the
+interrupted journal without a live probe. If restoration cannot be confirmed,
+require manual intervention.
+
+Confirmed `remove` can delete rules in any phase only with exact ownership,
+including the first jump and ordered chain. On a clean same-target baseline
+without LHM rules it can retire `pending` or `removing` without a firewall
+write, never `active`.
+
+Unlocked `status` reports no state without inspecting rules; with state
+only exact `active` passes. Manual `recover` accepts only `active` with
+the same verified target: exact rules need no write, absent rules repeat
+insertion, drift is refused. No boot hook, restart reconciliation or
+automatic activation. Lost rules leave an exposure gap; recovery cannot
+evict established connections. The [independent VM checklist](integration/docker-policy/README.md#installed-docker-policy-checklist-not-run)
+has not been run. This experiment is for offline disposable VMs only;
+neither temporary test covers this lifecycle.
 
 **Site WAF preview:** This unprivileged command reads an explicit policy for
 one site. It is not part of `apply all`, ordinary Caddy setup, UFW, or a
@@ -123,7 +229,11 @@ components; the separate AppSec listener inspects HTTP requests. Neither
 running LAPI nor observing an IP decision proves that AppSec inspects
 requests. The proposed request path defaults to the direct peer, without
 trusting client-supplied forwarding headers. The CrowdSec Caddy integration
-is a third-party module, not a feature of stock Caddy.
+is a third-party module, not a feature of stock Caddy. Its stock module
+contract is the only one supported by the preview. The candidate renderer
+rejects `http.handlers.lhm_appsec_strict` in the policy, and offline binary
+validation rejects it in the installed modules. The strict trial uses a
+separate lab configuration and cannot authorize production activation.
 
 The offline preview validates intent only and reports `blocked`. It does not
 construct a `Runner` or read the target Caddy configuration; the renderer
@@ -305,6 +415,7 @@ not actual activation after reboot.
    silently ignore tail appends): `/etc/ssh/sshd_config.d/99-lhm.conf`,
    `/etc/sysctl.d/99-lhm.conf`, `/etc/systemd/system/<svc>.service.d/99-lhm-sandbox.conf`,
    `/etc/audit/rules.d/99-lhm.rules`, `/etc/fail2ban/jail.d/99-lhm.local`,
+   `/etc/systemd/system/apt-daily.service.d/51-lhm.conf` and
    `/etc/systemd/system/apt-daily-upgrade.service.d/51-lhm.conf`.
    Creating a new drop-in needs no `.bak`; identical content needs no rewrite.
 4. SSH anti-lockout order (apply ssh-user -> ssh-hardening): create user, install
@@ -643,9 +754,25 @@ roll back package changes.
 Provision the automatic worker first with `scripts/install-apt-security.sh`
 from a trusted, reviewed, committed `HEAD`; follow the
 [installer steps](README.md#provision-the-apt-security-worker) to verify the
-commit and managed CPython image. The first-install script probes a private
-root-controlled runtime with committed sources and templates, then publishes
+commit and managed CPython image. Protocol `lhm-apt-security-v3` fingerprints
+the ordered paths and content hashes in `apt_runtime.WORKER_FILES`, including
+`templates/apt-security.sources.tmpl`, not the whole package or interpreter.
+The CLI and worker must come from the same reviewed release. The installer
+probes a private root-controlled runtime, then on first install publishes
 `/usr/local/libexec/lhm-apt-security` without replacing an existing launcher.
+
+For `--upgrade --from <reviewed-old-commit>`, `--dry-run` previews inputs
+only. Operators must pause automatic tasks and drain running work first.
+The installer reconstructs the old manifest from reviewed Git sources
+(v2 full tree or v3 explicit list), never by executing the installed worker.
+Under the APT control lock it rechecks the old installation, verifies the
+candidate and replaces only the launcher. Both staged and published probes
+(`--probe`, `--probe --windowed`) must match the new release exactly.
+Keep the previous runtime and launcher backup. Launcher replacement is not
+a crash-safe transaction with the CLI. After failure or power loss keep
+automation paused, verify files before execution, recover a matching pair
+and verify both probes before resuming.
+
 Installation does not change APT or systemd timers. `apply updates` requires a
 matching helper; without a maintenance policy it also requires an already
 enabled, active `apt-daily-upgrade.timer` triggering `apt-daily-upgrade.service`.
@@ -704,10 +831,17 @@ The `caddy-lhm-access-*` file jail requires an explicit operator attestation
 (`apply fail2ban --caddy-direct` and repeatable `--caddy-protected-path PATH`),
 a readable JSON access log and a verified active managed Caddy config. LHM
 does not infer direct-client topology or configure authentication. The filter
-matches only an actual `401` on an exact listed path, excluding the query
-string, and takes the IP from the socket peer. `--caddy-maxretry` defaults to
+matches only an actual `401` on a listed path or its bounded variants
+(ASCII case, single percent-encoding, optional trailing slash and up to 32
+slashes per separator with `.` segments), excluding the query string, and
+takes the IP from the socket peer. `--caddy-maxretry` defaults to
 5 in both modes and must be at least 2 for the file jail. The file jail's
 nftables actions cover TCP 80/443 and UDP 443; they do not open UFW ports.
+
+Version only the jail identity hash with `normalized-v1`, leaving the stored
+attestation and runtime digest guard unchanged. On upgrade, ordinary apply
+revokes literal-only approvals. Broader matching requires a fresh
+`--caddy-direct` approval with the full path list.
 
 Bind the path list to the running config fingerprint. A mismatch or unreadable
 runtime prevents new and restored bans. Reapplying fail2ban disables stale
@@ -730,7 +864,8 @@ then only reach the DB and the nftables table is never created.
 
 `templates/*.tmpl` rendered via string.Template: fail2ban jail and filters,
 Caddyfile and install hold, 99-lhm-sysctl.conf, sshd hardening, audit rules,
-unattended-upgrades conf, journald, logrotate, alert/backup timer+service+script.
+APT security sources, journald, logrotate, alert/backup timer+service+script.
+The legacy `/etc/apt/apt.conf.d/51-lhm` is not a rendered policy template.
 
 ## Code layout
 
