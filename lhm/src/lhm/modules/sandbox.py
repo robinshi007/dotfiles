@@ -1,6 +1,7 @@
 """Sandbox module: systemd hardening drop-ins for a fixed service whitelist."""
 
 import re
+import stat
 from collections.abc import Sequence
 from pathlib import Path
 from typing import TypedDict
@@ -13,6 +14,7 @@ from lhm.core.runner import CommandError, Runner
 
 UNIT_DIR = Path("/etc/systemd/system")
 UNIT_SUFFIX = ".service"
+_PENDING_NAME = ".99-lhm-sandbox.pending"
 
 # Fixed whitelist (DESIGN.md module row 5). Anything else is refused.
 # NOTE: ssh.service is intentionally excluded — systemd unit sandboxing
@@ -69,6 +71,10 @@ def dropin_path(service: str) -> Path:
     return UNIT_DIR / f"{unit_name(service)}.d" / "99-lhm-sandbox.conf"
 
 
+def pending_marker_path(service: str) -> Path:
+    return UNIT_DIR / f"{unit_name(service)}.d" / _PENDING_NAME
+
+
 def desired_dropin(service: str) -> str:
     lines = [
         f"# ===== lhm sandbox for {unit_name(service)} =====",
@@ -79,18 +85,65 @@ def desired_dropin(service: str) -> str:
     return "\n".join(lines) + "\n"
 
 
-def _read(path: Path) -> str | None:
+def _read_state(path: Path) -> tuple[str | None, str | None]:
+    """Return ``(content, error)``; absent returns ``(None, None)``."""
     try:
-        return path.read_text(encoding="utf-8")
-    except OSError:
+        info = path.lstat()
+    except FileNotFoundError:
+        return None, None
+    except OSError as exc:
+        return None, f"{path} unreadable: {exc.strerror or exc}"
+    if not stat.S_ISREG(info.st_mode):
+        return None, f"{path} is not a regular file"
+    try:
+        return path.read_text(encoding="utf-8"), None
+    except UnicodeDecodeError:
+        return None, f"{path} is not valid UTF-8"
+    except OSError as exc:
+        return None, f"{path} unreadable: {exc.strerror or exc}"
+
+
+def _read(path: Path) -> str | None:
+    content, _ = _read_state(path)
+    return content
+
+
+def _marker_present(service: str) -> bool | None:
+    text, err = _read_state(pending_marker_path(service))
+    if err is not None:
         return None
+    return text is not None
 
 
-def _installed(runner: Runner, service: str) -> bool:
+def _installed(runner: Runner, service: str) -> bool | None:
+    """Return True if unit is loaded/masked, False if not-found, None on probe failure."""
     result = runner.run(
         ["systemctl", "show", "-p", "LoadState", "--value", unit_name(service)], check=False
     )
-    return result.ok and result.stdout.strip() in {"loaded", "masked"}
+    if not result.ok:
+        return None
+    state = result.stdout.strip()
+    if state in {"loaded", "masked"}:
+        return True
+    if state == "not-found":
+        return False
+    return None
+
+
+def _needs_reload(runner: Runner, service: str) -> bool | None:
+    """Return True if systemd reports NeedDaemonReload=yes, False for no, None if unknown."""
+    result = runner.run(
+        ["systemctl", "show", "-p", "NeedDaemonReload", "--value", unit_name(service)],
+        check=False,
+    )
+    if not result.ok:
+        return None
+    value = result.stdout.strip().lower()
+    if value == "yes":
+        return True
+    if value == "no":
+        return False
+    return None
 
 
 _SCORE_RE = re.compile(r"Overall exposure level for .*?:\s*(.+)$")
@@ -107,6 +160,37 @@ def _exposure(runner: Runner, service: str) -> str:
     return "score unavailable"
 
 
+def _rollback_all(
+    runner: Runner,
+    changes: dict[str, Path | None],
+    restarted: set[str],
+    failed_service: str | None = None,
+) -> str:
+    """Restore every drop-in changed during this run and reload/restart affected units."""
+    notes: list[str] = []
+    rolled_back: list[str] = []
+    for svc, backup in changes.items():
+        try:
+            note = _rollback_dropin(svc, backup)
+            remove_file(pending_marker_path(svc), missing_ok=True)
+            rolled_back.append(svc)
+            notes.append(f"{unit_name(svc)}: {note}" if len(changes) > 1 else note)
+        except OSError as exc:
+            notes.append(f"{unit_name(svc)}: rollback failed ({exc})")
+    if rolled_back:
+        runner.run(["systemctl", "daemon-reload"], check=False)
+        to_restart = [
+            svc for svc in rolled_back if svc in restarted or svc == failed_service
+        ]
+        for svc in to_restart:
+            retry = runner.run(["systemctl", "restart", unit_name(svc)], check=False)
+            if not retry.ok:
+                notes.append(
+                    f"{unit_name(svc)}: recovery restart failed; inspect service from the console"
+                )
+    return "; ".join(notes) if notes else "no drop-in change to undo"
+
+
 def apply_sandbox(runner: Runner, *, services: Sequence[str] = ()) -> list[StepResult]:
     requested = list(services) or list(ALLOWED)
     try:
@@ -114,25 +198,56 @@ def apply_sandbox(runner: Runner, *, services: Sequence[str] = ()) -> list[StepR
     except SandboxError as exc:
         return [StepResult("sandbox", Status.FAIL, str(exc))]
 
+    present: dict[str, bool | None]
     if runner.dry_run:
         present = {service: True for service in targets}
     else:
         present = {service: _installed(runner, service) for service in targets}
-    usable = [service for service in targets if present[service]]
-    missing = [service for service in targets if not present[service]]
+        unverified = [unit_name(s) for s in targets if present[s] is None]
+        if unverified:
+            return [
+                StepResult(
+                    "sandbox",
+                    Status.FAIL,
+                    f"cannot determine unit LoadState for {', '.join(unverified)}",
+                )
+            ]
+    usable = [service for service in targets if present[service] is True]
+    missing = [service for service in targets if present[service] is False]
 
-    pending = [
-        service for service in usable if _read(dropin_path(service)) != desired_dropin(service)
-    ]
+    pending_write: list[str] = []
+    pending_activate: list[str] = []
+    for service in usable:
+        content, err = _read_state(dropin_path(service))
+        if err is not None:
+            return [StepResult("sandbox", Status.FAIL, err)]
+        marker = _marker_present(service)
+        if marker is None:
+            return [
+                StepResult(
+                    "sandbox",
+                    Status.FAIL,
+                    f"activation marker unreadable: {pending_marker_path(service)}",
+                )
+            ]
+        needs_write = content != desired_dropin(service)
+        needs_reload = False if runner.dry_run else (_needs_reload(runner, service) is True)
+        if needs_write:
+            pending_write.append(service)
+        if needs_write or marker or needs_reload:
+            pending_activate.append(service)
+
     for service in missing:
         print(f"lhm: warning: {unit_name(service)} not installed, skipping sandbox", flush=True)
 
     plan = ["Plan (sandbox):"]
     for service in targets:
-        if not present[service]:
+        if present[service] is False:
             plan.append(f"  - skip {unit_name(service)}: unit not installed (warning)")
-        elif service in pending:
+        elif service in pending_write:
             plan.append(f"  - write {dropin_path(service)} (backup existing file)")
+        elif service in pending_activate:
+            plan.append(f"  - {dropin_path(service)} already on disk (activation pending)")
         else:
             plan.append(f"  - {dropin_path(service)} already current (skip)")
     plan.append("  - systemctl daemon-reload")
@@ -151,8 +266,8 @@ def apply_sandbox(runner: Runner, *, services: Sequence[str] = ()) -> list[StepR
             results.append(
                 StepResult(
                     f"write {dropin_path(service)}",
-                    Status.PLANNED if service in pending else Status.SKIPPED,
-                    "" if service in pending else "already current",
+                    Status.PLANNED if service in pending_write else Status.SKIPPED,
+                    "" if service in pending_write else "already current",
                 )
             )
         runner.run(["systemctl", "daemon-reload"])
@@ -162,7 +277,7 @@ def apply_sandbox(runner: Runner, *, services: Sequence[str] = ()) -> list[StepR
             results.append(StepResult(f"restart {unit_name(service)}", Status.PLANNED))
         return results
 
-    if not pending:
+    if not pending_activate:
         results = [
             StepResult(f"skip {unit_name(s)}", Status.SKIPPED, "unit not installed")
             for s in missing
@@ -180,9 +295,11 @@ def apply_sandbox(runner: Runner, *, services: Sequence[str] = ()) -> list[StepR
         StepResult(f"skip {unit_name(s)}", Status.SKIPPED, "unit not installed") for s in missing
     ]
     changes: dict[str, Path | None] = {}
+    restarted: set[str] = set()
     try:
         for service in usable:
-            if service in pending:
+            if service in pending_write:
+                write_dropin(pending_marker_path(service), "pending\n", mode=0o600)
                 backups: list[Path] = []
                 outcome = write_dropin(
                     dropin_path(service), desired_dropin(service), on_backup=backups.append
@@ -196,32 +313,45 @@ def apply_sandbox(runner: Runner, *, services: Sequence[str] = ()) -> list[StepR
                     )
                 )
             else:
+                if service in pending_activate:
+                    write_dropin(pending_marker_path(service), "pending\n", mode=0o600)
                 results.append(
                     StepResult(f"write {dropin_path(service)}", Status.SKIPPED, "already current")
                 )
-        runner.run(["systemctl", "daemon-reload"])
+        reload_res = runner.run(["systemctl", "daemon-reload"], check=False)
+        if not reload_res.ok:
+            restored = _rollback_all(runner, changes, restarted)
+            detail = f"daemon-reload failed (rc={reload_res.returncode})"
+            if reload_res.stderr.strip():
+                detail += f": {reload_res.stderr.strip()}"
+            detail += f"; {restored}"
+            results.append(StepResult("daemon-reload", Status.FAIL, detail))
+            return results
         results.append(StepResult("daemon-reload", Status.CHANGED))
         for service in usable:
+            if service not in pending_activate:
+                results.append(
+                    StepResult(f"restart {unit_name(service)}", Status.SKIPPED, "already active")
+                )
+                continue
             restart = runner.run(["systemctl", "restart", unit_name(service)], check=False)
             if not restart.ok:
-                # A broken unit would leave the service down: restore the previous
-                # drop-in automatically instead of only printing a hint.
-                restored = "no drop-in change to undo"
-                if service in changes:
-                    restored = _rollback_dropin(service, changes[service])
-                    runner.run(["systemctl", "daemon-reload"], check=False)
-                    retry = runner.run(["systemctl", "restart", unit_name(service)], check=False)
-                    if not retry.ok:
-                        restored += "; recovery restart failed; inspect service from the console"
+                # A broken unit would leave the service down or leave other
+                # unverified drop-ins behind: roll back every change from this run.
+                restored = _rollback_all(runner, changes, restarted, failed_service=service)
                 detail = f"restart failed (rc={restart.returncode})"
                 if restart.stderr.strip():
                     detail += f": {restart.stderr.strip()}"
                 detail += f"; {restored}"
                 results.append(StepResult(f"restart {unit_name(service)}", Status.FAIL, detail))
                 return results
+            restarted.add(service)
+            remove_file(pending_marker_path(service), missing_ok=True)
             results.append(StepResult(f"restart {unit_name(service)}", Status.CHANGED))
     except (CommandError, OSError, ValueError) as exc:
-        results.append(StepResult("sandbox", Status.FAIL, str(exc)))
+        restored = _rollback_all(runner, changes, restarted) if changes else ""
+        detail = f"{exc}; {restored}" if restored else str(exc)
+        results.append(StepResult("sandbox", Status.FAIL, detail))
         for service in usable:
             if dropin_path(service).exists():
                 print(f"lhm: rollback hint: lhm rollback {dropin_path(service)}", flush=True)
@@ -240,7 +370,7 @@ def _rollback_dropin(service: str, backup: Path | None) -> str:
     if path.exists():
         try:
             old = path.read_text(encoding="utf-8")
-        except OSError:
+        except (OSError, UnicodeDecodeError):
             old = None
         if not remove_file(path):
             return "drop-in removal suppressed"
@@ -253,8 +383,27 @@ def _verify_all(runner: Runner, services: Sequence[str]) -> list[StepResult]:
     steps: list[StepResult] = []
     for service in services:
         path = dropin_path(service)
-        if not path.is_file():
+        content, err = _read_state(path)
+        if err is not None:
+            steps.append(StepResult(f"verify {unit_name(service)}", Status.FAIL, err))
+            continue
+        if content is None:
             steps.append(StepResult(f"verify {unit_name(service)}", Status.FAIL, f"{path} missing"))
+            continue
+        if content != desired_dropin(service):
+            steps.append(
+                StepResult(f"verify {unit_name(service)}", Status.FAIL, f"{path} differs")
+            )
+            continue
+        marker = _marker_present(service)
+        if marker is not False or _needs_reload(runner, service) is True:
+            steps.append(
+                StepResult(
+                    f"verify {unit_name(service)}",
+                    Status.FAIL,
+                    "sandbox activation pending (daemon-reload/restart required)",
+                )
+            )
             continue
         steps.append(
             StepResult(
@@ -269,21 +418,37 @@ def _verify_all(runner: Runner, services: Sequence[str]) -> list[StepResult]:
 class _ServiceState(TypedDict):
     unit: str
     dropin: str
-    installed: bool
-    current: bool
+    installed: bool | None
+    current: bool | None
+    activation_pending: bool | None
 
 
 def inspect(runner: Runner | None = None) -> dict[str, _ServiceState]:
     """Read-only state used by ``check`` (whitelist and drop-in currency)."""
-    return {
-        service: {
+    result: dict[str, _ServiceState] = {}
+    for service in ALLOWED:
+        installed: bool | None = _installed(runner, service) if runner is not None else True
+        content, err = _read_state(dropin_path(service))
+        current: bool | None = None if err is not None else content == desired_dropin(service)
+        marker = _marker_present(service)
+        reload_needed = (
+            _needs_reload(runner, service) if runner is not None and installed is True else False
+        )
+        pending: bool | None
+        if marker is None:
+            pending = None
+        elif marker or reload_needed is True:
+            pending = True
+        else:
+            pending = False
+        result[service] = {
             "unit": unit_name(service),
             "dropin": str(dropin_path(service)),
-            "installed": _installed(runner, service) if runner is not None else True,
-            "current": _read(dropin_path(service)) == desired_dropin(service),
+            "installed": installed,
+            "current": current,
+            "activation_pending": pending,
         }
-        for service in ALLOWED
-    }
+    return result
 
 
 class SandboxModule:

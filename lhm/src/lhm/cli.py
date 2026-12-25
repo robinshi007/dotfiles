@@ -1,6 +1,7 @@
 """Global guards and command dispatch for the ``lhm`` CLI."""
 
 import argparse
+import getpass
 import logging
 import sys
 from contextlib import nullcontext, redirect_stdout
@@ -26,8 +27,19 @@ from lhm.core.mutations import mutation_mode, mutations_allowed
 from lhm.core.report import RowColor, Status, StepResult, print_json, print_steps, print_table
 from lhm.core.runner import CommandError, Runner
 from lhm.core.singbox_reality import RealitySettings
-from lhm.modules import APPLY_ALL_ORDER, MODULES, docker_policy, resolve, ssh_watchdog
+from lhm.modules import (
+    APPLY_ALL_ORDER,
+    MODULES,
+    docker_policy,
+    fail2ban_policy,
+    resolve,
+    ssh_config,
+    ssh_watchdog,
+)
+from lhm.modules import alert as alert_module
 from lhm.modules import app_enroll as app_enroll_module
+from lhm.modules import backup as backup_module
+from lhm.modules import firewall as firewall_module
 from lhm.modules import singbox as singbox_module
 from lhm.modules import ssh as ssh_module
 from lhm.modules import waf as waf_module
@@ -47,7 +59,12 @@ def _handle_check(args: argparse.Namespace, runner: Runner, as_json: bool) -> in
                 rows.append([module.name, "UNKNOWN", "not implemented"])
                 row_colors.append([None, Color.YELLOW])
             continue
-        ok, detail = checker(runner)
+        try:
+            ok, detail = checker(runner)
+        except UnicodeDecodeError:
+            ok, detail = None, "config file is not valid UTF-8"
+        except OSError as exc:
+            ok, detail = None, f"unreadable state: {exc.strerror or type(exc).__name__}"
         if ok == "conflict":
             conflict = True
             ok = False
@@ -134,7 +151,63 @@ def _run_module(
     return EXIT_FAIL if any(r.status is Status.FAIL for r in results) else EXIT_OK
 
 
-def _apply_all_options(args: argparse.Namespace) -> dict[str, dict[str, Any]]:
+def _stdin_is_tty() -> bool:
+    return sys.stdin is not None and sys.stdin.isatty()
+
+
+def _resolve_webhook(args: argparse.Namespace) -> tuple[str | None, str | None]:
+    """Resolve webhook URL from --webhook-file, --webhook (with warning), or TTY prompt."""
+    webhook_file = getattr(args, "webhook_file", "")
+    webhook = getattr(args, "webhook", "")
+    if webhook_file:
+        try:
+            return alert_module.read_webhook_file(webhook_file), None
+        except alert_module.WebhookError as exc:
+            return None, str(exc)
+    if webhook:
+        print(
+            "lhm: warning: --webhook on the command line exposes secrets in process listings; "
+            "prefer --webhook-file or interactive prompt",
+            file=sys.stderr,
+        )
+        return webhook, None
+    if _stdin_is_tty():
+        try:
+            entered = getpass.getpass("Webhook URL (https://): ").strip()
+        except EOFError:
+            return None, "no webhook URL provided"
+        if not entered:
+            return None, "no webhook URL provided"
+        return entered, None
+    return None, None
+
+
+def _validate_apply_all_args(args: argparse.Namespace, webhook: str) -> str | None:
+    """Validate all ``apply all`` parameters upfront before any module runs."""
+    try:
+        alert_module.validate_webhook(webhook)
+        backup_module.validate_target(args.target)
+        if args.keep < 1:
+            return f"invalid --keep {args.keep}: must be >= 1"
+        fail2ban_policy.time_value("bantime", args.bantime)
+        fail2ban_policy.time_value("findtime", args.findtime)
+        fail2ban_policy.retry_value("maxretry", args.maxretry)
+        fail2ban_policy.retry_value("caddy_maxretry", args.caddy_maxretry)
+        for rule in args.allow:
+            firewall_module.parse_allow(rule)
+        if args.ssh_user and not ssh_config.USER_RE.fullmatch(args.ssh_user):
+            return f"invalid --ssh-user {args.ssh_user!r}"
+    except (
+        alert_module.WebhookError,
+        backup_module.TargetError,
+        fail2ban_policy.JailError,
+        firewall_module.RuleError,
+    ) as exc:
+        return str(exc)
+    return None
+
+
+def _apply_all_options(args: argparse.Namespace, *, webhook: str) -> dict[str, dict[str, Any]]:
     """Per-module options for ``apply all`` (DESIGN.md order, ssh conditional)."""
     options: dict[str, dict[str, Any]] = {
         "updates": {"security_only": bool(args.security_only)},
@@ -146,7 +219,7 @@ def _apply_all_options(args: argparse.Namespace) -> dict[str, dict[str, Any]]:
             "caddy": bool(args.caddy),
             "caddy_maxretry": args.caddy_maxretry,
         },
-        "alert": {"webhook": args.webhook},
+        "alert": {"webhook": webhook},
         "backup": {"target": args.target, "keep": args.keep},
     }
     if args.ssh_user:
@@ -160,9 +233,11 @@ def _apply_all_options(args: argparse.Namespace) -> dict[str, dict[str, Any]]:
 
 
 def _handle_apply_all(args: argparse.Namespace, runner: Runner, as_json: bool) -> int:
-    if not args.webhook or not args.target:
+    if not args.target or (
+        not args.webhook_file and not args.webhook and not _stdin_is_tty()
+    ):
         print(
-            "lhm: apply all needs --webhook URL and --target PATH "
+            "lhm: apply all needs --webhook-file PATH (or --webhook URL) and --target PATH "
             "(refusing to skip the alert/backup gates)",
             file=sys.stderr,
         )
@@ -173,7 +248,22 @@ def _handle_apply_all(args: argparse.Namespace, runner: Runner, as_json: bool) -
             file=sys.stderr,
         )
         return EXIT_USAGE
-    options = _apply_all_options(args)
+    webhook, webhook_err = _resolve_webhook(args)
+    if webhook_err is not None:
+        print(f"lhm: {webhook_err}", file=sys.stderr)
+        return EXIT_USAGE
+    if webhook is None:
+        print(
+            "lhm: apply all needs --webhook-file PATH (or --webhook URL) and --target PATH "
+            "(refusing to skip the alert/backup gates)",
+            file=sys.stderr,
+        )
+        return EXIT_USAGE
+    arg_err = _validate_apply_all_args(args, webhook)
+    if arg_err is not None:
+        print(f"lhm: {arg_err}", file=sys.stderr)
+        return EXIT_USAGE
+    options = _apply_all_options(args, webhook=webhook)
     if not runner.dry_run and not is_root():
         print("lhm: apply requires root (refusing; use --dry-run to plan)", file=sys.stderr)
         return EXIT_FAIL
@@ -274,7 +364,18 @@ def _handle_apply(args: argparse.Namespace, runner: Runner, as_json: bool) -> in
     elif name == "logging" and args.profile is not None:
         options["profile"] = args.profile
     elif name == "alert":
-        options["webhook"] = args.webhook
+        webhook, webhook_err = _resolve_webhook(args)
+        if webhook_err is not None:
+            print_steps([StepResult("validate webhook", Status.FAIL, webhook_err)], as_json=as_json)
+            return EXIT_FAIL
+        if webhook is None:
+            print(
+                "lhm: apply alert requires --webhook-file PATH (recommended), --webhook URL, "
+                "or an interactive terminal",
+                file=sys.stderr,
+            )
+            return EXIT_USAGE
+        options["webhook"] = webhook
     elif name == "backup":
         options["target"] = args.target
         options["keep"] = args.keep
@@ -532,6 +633,17 @@ def main(argv: list[str] | None = None) -> int:
         ):
             if value is not None and value != stem:
                 parser.error(f"{flag} must match the application service unit stem")
+    if (
+        args.command == "apply"
+        and args.module == "alert"
+        and not args.webhook_file
+        and not args.webhook
+        and not _stdin_is_tty()
+    ):
+        parser.error(
+            "apply alert requires --webhook-file PATH (recommended), --webhook URL, "
+            "or an interactive terminal"
+        )
     as_json = bool(args.json)
     logging.basicConfig(
         level=logging.INFO if args.verbose else logging.WARNING,
@@ -565,6 +677,9 @@ def main(argv: list[str] | None = None) -> int:
         return EXIT_FAIL
     except DistroError as exc:
         print(f"lhm: {exc}", file=sys.stderr)
+        return EXIT_FAIL
+    except UnicodeDecodeError:
+        print("lhm: unreadable non-UTF-8 file encountered", file=sys.stderr)
         return EXIT_FAIL
     except KeyboardInterrupt:
         print("lhm: interrupted", file=sys.stderr)

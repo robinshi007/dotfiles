@@ -57,8 +57,8 @@ lhm apply swap [--dry-run]                    # explicit opt-in; never in apply 
 lhm apply sysctl
 lhm apply sandbox [SERVICE]...               # fixed whitelist only
 lhm apply logging [--profile server]
-lhm apply audit | alert --webhook URL | backup --target PATH
-lhm apply all --webhook URL --target PATH [--ssh-user NAME --key FILE] [--security-only] [--caddy]
+lhm apply audit | alert [--webhook-file PATH | --webhook URL] | backup --target PATH
+lhm apply all [--webhook-file PATH | --webhook URL] --target PATH [--ssh-user NAME --key FILE] [--security-only] [--caddy]
                                               # no ssh-hardening, cleanup-services, Caddy setup or swap
 lhm rollback FILE                            # restore newest .bak[.N]
 
@@ -591,23 +591,29 @@ not actual activation after reboot.
    do not automatically continue to the next phase or resume on reconnect;
    completed changes may remain.
 6. Verify after every module (sshd -T grep, ss -tlnp listening port, ufw status
-   verbose, sysctl spot checks, systemd-analyze security, augenrules --check,
-   fail2ban-client status, plus `fail2ban-client get sshd bantime` and
-   `fail2ban-client -d` for `bantime.increment`; unprobeable checks report
-   SKIPPED, not FAIL). Any FAIL => non-zero exit + rollback hint. Exit codes:
+   verbose, sysctl spot checks, systemd-analyze security, augenrules --check +
+   live `auditctl -l` / `auditctl -s`, fail2ban-client status, `fail2ban-client
+   get sshd bantime`, and `fail2ban-client -d` for `bantime.increment` and live
+   sshd ban-action ports; unprobeable checks report SKIPPED, not FAIL). Any
+   FAIL => non-zero exit + rollback hint. Exit codes:
    0 = all steps OK/SKIPPED/CHANGED, 1 = a step FAILed, 2 = usage error, 3 =
    ABORTED (the user or a non-TTY stdin refused the confirmation; the declined
-   phase did not run, but completed phases are not undone). `apply all` stops at
-   the first FAIL (exit 1) or the first ABORTED module (exit 3, naming it).
-   A sandbox drop-in whose `systemctl restart` fails is rolled back automatically
-    (restore this run's backup, else delete a newly created drop-in) and the
-    step FAILs; ssh's
-   ProtectHome=read-only keeps `/home/*/.ssh/authorized_keys` readable.
+   phase did not run, but completed phases are not undone). `apply all`
+   validates all arguments upfront before running any module and stops at the
+   first FAIL (exit 1) or the first ABORTED module (exit 3, naming it).
+   Sandbox writes a per-service pending-activation marker before changing a
+   drop-in and clears it only after a successful restart; if `daemon-reload`
+   or any service's `systemctl restart` fails, every drop-in modified during
+   that run is rolled back automatically (restore this run's backup, else
+   delete a newly created drop-in) and the step FAILs. `sandbox._installed()`
+   is tri-state (`not-found` -> skipped, probe error -> FAIL/`UNKNOWN`), and
+   `ssh.service` is excluded from the whitelist to keep interactive sudo and
+   home writes working.
    Automatic recovery is per-module and deliberately narrow — lhm only undoes
    changes it made in this run, never global host state: ssh attempts to restore
-   its prior drop-in and listener, never chmods; sandbox rolls its drop-in
-   back; **firewall never disables a firewall that was already active**
-   (no automatic `ufw disable`, the
+   its prior drop-in and listener, never chmods; sandbox rolls back all drop-ins
+   changed in this run; **firewall never disables a firewall that was already
+   active** (no automatic `ufw disable`, the
    hint is conditional/manual) and **audit never rewrites/replaces pre-existing
     audit rules after a live verification failure** (a load failure can leave
     `99-lhm.rules` on disk; use the manual rollback hint). A failed run may be
@@ -638,9 +644,16 @@ not actual activation after reboot.
    out-of-band console; see
    [README](README.md#recover-a-failed-ssh-transaction) for legacy v1 recovery
    without replacing the installed worker or deleting the marker.
-7. Secrets: the alert script embeds the webhook URL, so it is installed 0700
-    root:root and its `.bak` is no more permissive than 0700; unit files never
-    contain the URL. Shell
+7. Secrets: prefer `--webhook-file PATH` (private `0600` regular file under a
+   trusted parent chain, no symlinks or hard links) or interactive `getpass`
+   prompt on a TTY; passing `--webhook URL` in argv emits a stderr warning.
+   The alert script embeds the webhook URL, so it is installed 0700 root:root
+   and its `.bak` is no more permissive than 0700; unit files never contain
+   the URL. Re-runs and `check` verify regular-file type, mode/owner, UTF-8,
+   effective SSH port coverage, and that timers are both active and enabled.
+   The alert script tracks UTC epoch windows (`@<epoch>`), aborts without
+   advancing state if `journalctl` fails, and atomically updates the state
+   file only after delivery succeeds. Shell
    template values are single-quoted, so values with `'` or control characters are
    refused, not escaped. Error messages and plans only echo the webhook's scheme +
    host, never its path/query; `--verbose` prints "(content hidden: contains a
@@ -648,17 +661,25 @@ not actual activation after reboot.
     too). The URL is never passed as argv: alerts only call `systemctl`.
     Non-shell templates likewise reject quotes and control characters in
     substituted values; format-specific inputs still have separate validators.
-   Backup target: 0700 dir, `umask 077` (archives 0600), refuse `/`, `/home...`,
-   `/etc...` (tar would ingest the growing archive) — checked after resolving
-   `//etc` and symlinked parents — and refuse any character outside
-   `[A-Za-z0-9/_.-]` (a space would split systemd's `ReadWritePaths=`, `%` is a
-   specifier); a tar failure removes the partial archive and exits 1 instead of
-   passing verify.
-8. Audit immutability is observed, not assumed: an `augenrules --load` failure on
-   an identical rules file is a warning only when `auditctl -s` reports `enabled 2`,
-   otherwise FAIL. `lhm rollback` is a non-idempotent write: it requires root
-   and, unless the bypass is set, one prompt on a TTY. It backs up the current
-   file first (a rollback can itself be rolled back).
+   Backup target: refuse `/`, `/home...`, `/etc...`, system subtrees (`/usr`,
+   `/bin`, `/sbin`, `/lib*`, `/boot`, `/dev`, `/proc`, `/sys`, `/run`), shared
+   roots (`/tmp`, `/var`, `/var/backups`, `/opt`, `/srv`, `/mnt`, `/media`),
+   symlinks, and any character outside `[A-Za-z0-9/_.-]`. Create only a fresh
+   `0700` dedicated directory marked with `.lhm-backup-dir` under trusted
+   ancestors; never `chmod` an existing directory. The backup script uses
+   `umask 077` (archives `0600`), re-verifies the target and acquires `flock`,
+   stages into a private temp directory, validates `tar -tzf` and
+   `sha256sum -c` before publishing and rotating, tags `tar` exit `1` as
+   `-warn`, and preserves the newest complete archive even when `KEEP=1`.
+   `verify_archive()` validates real SHA-256 checksums and gzip/tar readability.
+8. Audit immutability and live rules are observed, not assumed: skipping
+   `augenrules --load` or reporting `OK` requires `auditctl -s` (`enabled 2`)
+   AND `auditctl -l` matching the managed rules. When the kernel is already
+   locked immutable (`enabled 2`) with mismatched live rules, apply refuses a
+   blind reload and fails with a reboot/manual-recovery hint. `lhm rollback`
+   is a non-idempotent write: it requires root and, unless the bypass is set,
+   one prompt on a TTY. It backs up the current file first (a rollback can
+   itself be rolled back).
 
 ## Modules (`apply all` order, grouped)
 
@@ -667,9 +688,9 @@ not actual activation after reboot.
 | 1 | updates | refresh APT and upgrade (`--security-only` uses a verified isolated security view); configure the independent security worker for `apt-daily-upgrade` |
 | 2 | ssh | optional `ssh-user` provisioning; `ssh-hardening` is standalone |
 | 3 | firewall | allow 22345/tcp and current SSH ports first, default deny incoming / allow outgoing, enable |
-| 4 | fail2ban | apt install fail2ban + nftables; `jail.d/99-lhm.local` drop-in (sshd port 22345, systemd backend, aggressive mode, maxretry 3, findtime 30m, incremental bantime starting at 8h); optional Caddy jail; never edit `jail.local` |
-| 5 | sysctl+sandbox | sysctl.d template (rp_filter, no icmp redirects accept, kptr_restrict=2, dmesg_restrict, unprivileged_bpf_disabled); sandbox drop-ins for fixed whitelist only (nginx, fail2ban; sshd is intentionally excluded because systemd unit sandboxing is inherited by SSH login shells and breaks sudo) with per-service exceptions |
-| 6 | logging/audit/alert/backup | journald persistent + logrotate template; auditd + rules.d template + augenrules; alert = systemd timer + script scanning journalctl -p err / fail2ban bans since last run, webhook via urllib, state file; backup = timer + tar template (/etc /home), sha256 manifest, keep N rotate, local dir target |
+| 4 | fail2ban | apt install fail2ban + nftables; `jail.d/99-lhm.local` drop-in following effective SSH ports (live listeners + trusted `99-lhm.conf`), systemd backend, aggressive mode, maxretry 3, findtime 30m, incremental bantime starting at 8h, live ban-action port verification; optional Caddy jail; never edit `jail.local` |
+| 5 | sysctl+sandbox | sysctl.d template (rp_filter, no icmp redirects accept, kptr_restrict=2, dmesg_restrict, unprivileged_bpf_disabled); sandbox drop-ins for fixed whitelist only (nginx, fail2ban; sshd excluded) with pending-activation tracking and all-or-nothing rollback on reload/restart failure |
+| 6 | logging/audit/alert/backup | journald persistent + logrotate template; auditd + rules.d template + augenrules + live `auditctl -s`/`-l` checks; alert = systemd timer + 0700 script scanning UTC epoch `journalctl -p err` / fail2ban bans with `--webhook-file` / TTY prompt and delivery-gated state file; backup = timer + locked staged tar template (/etc /home) into a dedicated `.lhm-backup-dir` target with verified sha256 manifest and complete-archive-safe rotation |
 
 **App service (explicit only):** `query app-service UNIT.service` and
 `apply app-service UNIT.service` operate on one guarded systemd service

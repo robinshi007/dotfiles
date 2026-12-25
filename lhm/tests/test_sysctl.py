@@ -140,3 +140,14 @@ def test_unknown_key_warning_does_not_fail_load(fake_exec: Any, dropin: Path) ->
         "sysctl: cannot stat /proc/sys/kernel/unprivileged_userns_clone: No such file\n"
     )
     assert not sysctl._tolerated("sysctl: permission denied on /proc/sys/kernel/kptr_restrict\n")
+
+
+def test_no_drift_reads_spot_values_once_before_verify(fake_exec: Any, dropin: Path) -> None:
+    dropin.parent.mkdir(parents=True)
+    dropin.write_text(sysctl.desired_conf(), encoding="utf-8")
+    _spot_responses(fake_exec)
+    runner = Runner(exec_fn=fake_exec)
+    results = sysctl.apply_sysctl(runner)
+    assert [r.status for r in results] == [Status.SKIPPED, Status.SKIPPED, Status.OK]
+    probes = [cmd for cmd in runner.history if cmd[:2] == ["sysctl", "-n"]]
+    assert len(probes) == 7

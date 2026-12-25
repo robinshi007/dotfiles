@@ -83,7 +83,9 @@ git checkout --detach REVIEWED_COMMIT
 
 Without `-r`, the installer previews the plan without building, writing files,
 or calling sudo. With `-r`, it uses uv to build a wheel from a `git archive`
-of that commit; the unprivileged build may download build dependencies. Trust the
+of that commit with `--build-constraints build-constraints.txt --require-hashes`
+(pinning `hatchling` and its transitive build dependencies); the unprivileged
+build may download those pinned wheels if not already cached. Trust the
 build tools and dependency sources as well as the checkout. Verify the displayed commit
 and wheel SHA-256 before typing `y` at the terminal. The digest binds the bytes
 installed by root to the approved wheel; it is not a release signature.
@@ -379,9 +381,9 @@ lhm apply app-service myapp.service [--user myapp] [--group myapp] [--state-dire
 lhm apply app-service myapp.service --enroll [--dry-run]
 lhm apply audit
 lhm apply logging [--profile server]
-lhm apply alert --webhook URL   # https only
+lhm apply alert --webhook-file PATH   # private 0600 file with https:// URL (or omit to prompt on TTY)
 lhm apply backup --target /var/backups/lhm
-lhm apply all --webhook URL --target PATH [--ssh-user NAME --key FILE] [--security-only] [--caddy]
+lhm apply all --webhook-file PATH --target PATH [--ssh-user NAME --key FILE] [--security-only] [--caddy]
                                 # no ssh-hardening, cleanup-services, Caddy setup, app-service or swap
 lhm rollback FILE               # restore LHM's newest .bak[.N] (one prompt)
 
@@ -406,10 +408,12 @@ need root, and exit **0** means the report was produced, not that hardening
 is complete. For `check`, `needs-change` means non-compliant; ordinary drift
 does not fail the check, but a confirmed logging conflict (such as an
 overridden journal budget) exits **1**. `UNKNOWN` means the state could not
-be verified (including unprobeable `sshd -T`, `fail2ban`, `sysctl`, or `audit`
-checks) and also exits **1**. For SSH, `check` compares against the port
-configured in the trusted `99-lhm.conf` drop-in (defaulting to `22345` when
-absent).
+be verified (including unprobeable `sshd -T`, `fail2ban`, `sysctl`, `sandbox`,
+`audit`, `alert`, or `backup` checks, or unreadable/non-UTF-8 config files)
+and also exits **1** without breaking `--json`. For SSH, `check` compares
+against the port configured in the trusted `99-lhm.conf` drop-in (defaulting
+to `22345` when absent); `fail2ban` and `alert` follow the detected effective
+SSH ports (live listeners plus trusted `99-lhm.conf`).
 
 The read-only UFW check reports `OK` when UFW is active, defaults to deny
 incoming, and shows an unrestricted inbound allow for `22345/tcp` in both
@@ -1307,7 +1311,9 @@ outside that guarantee.
    phase or resume on reconnect. Completed changes may remain; inspect the
    package and firewall state from the recovery console before retrying.
 4. `fail2ban` — installs fail2ban + nftables (only a Recommends upstream!) and
-   writes a **`jail.d/99-lhm.local` drop-in** with the sshd jail on port 22345.
+   writes a **`jail.d/99-lhm.local` drop-in** whose sshd jail follows the
+   detected effective SSH ports (live listeners plus trusted `99-lhm.conf`,
+   including multi-port migrations) and verifies live ban-action ports.
    It never touches `/etc/fail2ban/jail.local`: load order is
    `jail.conf` → `jail.d/*.conf` → `jail.local` → `jail.d/*.local`, so the
    drop-in wins over a hand-maintained `jail.local`, which keeps the host's own
@@ -1318,21 +1324,29 @@ outside that guarantee.
    The increment needs fail2ban's dbfile (packaging default
    `/var/lib/fail2ban/fail2ban.sqlite3`). See [Caddy and fail2ban](#caddy-and-fail2ban)
    for web jails. `cleanup-services` lists listening ports/enabled services
-   (protected set excluded) for interactive disable.
+   (protected set—including SSH, firewall, fail2ban, `NetworkManager*`,
+   `apt-daily`, and `apt-daily-upgrade`—excluded) for interactive disable.
 5. `sysctl` / `sandbox` — hardened sysctl drop-in (`kptr_restrict`,
    `dmesg_restrict`, `rp_filter`, ...); systemd sandbox drop-ins for a fixed
-   whitelist (`nginx`, `fail2ban`) with per-service exceptions and automatic
-   rollback if a restart fails (`ssh.service` is intentionally excluded because
-   systemd unit sandboxing is inherited by interactive SSH login shells and
-   breaks `sudo` and writes).
+   whitelist (`nginx`, `fail2ban`) with per-service exceptions, pending-activation
+   tracking, and full rollback of all drop-ins modified in the run if
+   `daemon-reload` or any restart fails (`ssh.service` is intentionally excluded
+   because systemd unit sandboxing is inherited by interactive SSH login shells
+   and breaks `sudo` and writes).
    The listen queue examples are commented out. Read live limits with
    `sysctl net.core.somaxconn net.ipv4.tcp_max_syn_backlog` before and after any
    manual tuning; tune each only under measured pressure on that queue and do
    not lower values already at or above the example.
-6. `audit` / `logging` / `alert` / `backup` — auditd rules (immutable `-e 2`),
-   persistent journald + logrotate, daily webhook alert (journal errors +
-   fail2ban bans) via a root-only 0700 script, daily tar backup of /etc + /home
-   with sha256 manifest, 0700/0600 permissions, rotation.
+6. `audit` / `logging` / `alert` / `backup` — auditd rules (immutable `-e 2`,
+   verified against live `auditctl -l` and `auditctl -s`, refusing blind reload
+   on immutable mismatch), persistent journald + logrotate, daily webhook alert
+   (journal errors + fail2ban bans on UTC epoch windows, advancing state only
+   after capture and delivery succeed) via a root-only 0700 script configured
+   through `--webhook-file` (0600, recommended) or TTY prompt, and daily tar
+   backup of `/etc` + `/home` into a dedicated `.lhm-backup-dir` target (never
+   `chmod`ing existing directories, rejecting system subtrees/shared roots/symlinks)
+   with `flock`, staged `tar -tzf` + `sha256sum -c` verification before publish
+   and rotation, and `-warn` handling that preserves the newest complete archive.
 
 ### Server logging profile
 
@@ -1728,9 +1742,11 @@ codes). Default is `--color=auto`: color only when stdout is a TTY. `NO_COLOR`
 | 2 | usage error (bad flags/paths) |
 | 3 | ABORTED: the confirmation was refused (no TTY or an answer other than `y`); the declined phase did not run |
 
-`apply all` stops at the first FAIL (1) or the first ABORTED module (3, naming
-it); modules already applied stay applied. Declining the firewall network plan
-keeps any UFW package installed earlier in the run.
+`apply all` validates all arguments upfront (exiting **2** with zero module
+changes on invalid webhook, backup target/keep, firewall, fail2ban, or SSH
+user arguments), and otherwise stops at the first FAIL (1) or the first ABORTED
+module (3, naming it); modules already applied stay applied. Declining the
+firewall network plan keeps any UFW package installed earlier in the run.
 
 ```sh
 /opt/lhm/bin/lhm --color=always query all | less -R

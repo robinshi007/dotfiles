@@ -20,9 +20,10 @@ sudo ./run.sh 02 05           # build, then only scenarios whose name starts 02/
 sudo ./run.sh --no-build 02   # reuse the last image (fast iteration)
 ```
 
-Exit codes: `0` all pass, `1` any failure, `77` for a container in which every
-scenario was skipped (environment limitation, see below). Each scenario runs in
-a **fresh** container, so state never leaks between them.
+Exit codes: `0` when at least one scenario ran and none failed, `1` on any
+failure (taking precedence over skips), `77` when every selected scenario was
+skipped (environment limitation, see below). Each scenario runs in a **fresh**
+container, so state never leaks between them.
 
 Requirements in the VM: Docker and root or `sudo`. The image build downloads
 a managed CPython 3.13.x via `uv` (~40 MB) and takes a few minutes on a cold

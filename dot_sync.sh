@@ -248,10 +248,27 @@ dot_main() {
     if ((backup_needed)); then
         dot_check_backup
     fi
+    local src_path dst_path src_mode dst_mode widened
     for rel in "${pending[@]}"; do
-        target=$home/$rel
-        if [[ $mode == collect ]]; then target=$tree/${mapped[$rel]}; fi
-        dot_info "Plan: ${actions[$rel]} $(printf '%q' "$target")"
+        src_path=$tree/${mapped[$rel]}
+        dst_path=$home/$rel
+        if [[ $mode == collect ]]; then
+            src_path=$home/$rel
+            dst_path=$tree/${mapped[$rel]}
+        fi
+        dot_info "Plan: ${actions[$rel]} $(printf '%q' "$dst_path")"
+        if [[ ${actions[$rel]} == replace ]]; then
+            src_mode=$(( 8#$(stat -c '%a' -- "$src_path") & 0777 ))
+            dst_mode=$(( 8#$(stat -c '%a' -- "$dst_path") & 0777 ))
+            widened=$(( dst_mode & ~src_mode ))
+            if (( (widened & 0077) != 0 )); then
+                if (( (src_mode & 0077) == 0 && (dst_mode & 0044) != 0 )); then
+                    dot_warn "Permissions widen (owner-only source exposed to group/other; mode bits only, ACLs not evaluated): $(printf '%04o -> %04o %q' "$src_mode" "$dst_mode" "$dst_path")"
+                else
+                    dot_warn "Permissions widen (mode bits only; ACLs not evaluated): $(printf '%04o -> %04o %q' "$src_mode" "$dst_mode" "$dst_path")"
+                fi
+            fi
+        fi
     done
     if ((!apply)); then
         dot_info 'Check-only mode. Re-run with -r to apply.'

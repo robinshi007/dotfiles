@@ -330,11 +330,21 @@ def build_parser() -> argparse.ArgumentParser:
                 help="set journald storage limits; default: preserve an existing managed budget",
             )
         elif module.name == "alert":
-            leaf.add_argument(
+            webhook_src = leaf.add_mutually_exclusive_group()
+            webhook_src.add_argument(
+                "--webhook-file",
+                default="",
+                metavar="PATH",
+                help="private file (0600) containing the https:// webhook URL (recommended)",
+            )
+            webhook_src.add_argument(
                 "--webhook",
-                required=True,
+                default="",
                 metavar="URL",
-                help="https:// webhook that receives alerts",
+                help=(
+                    "https:// webhook URL (exposes secret in argv; "
+                    "prefer --webhook-file or prompt)"
+                ),
             )
         elif module.name == "backup":
             leaf.add_argument(
@@ -403,11 +413,18 @@ def build_parser() -> argparse.ArgumentParser:
         help="also enable the caddy jail and install the caddy-lhm filter",
     )
     all_parser.add_argument("--caddy-maxretry", default=fail2ban_module.CADDY_MAXRETRY)
-    all_parser.add_argument(
+    webhook_src = all_parser.add_mutually_exclusive_group()
+    webhook_src.add_argument(
+        "--webhook-file",
+        default="",
+        metavar="PATH",
+        help="private file (0600) containing the https:// alert webhook URL (recommended)",
+    )
+    webhook_src.add_argument(
         "--webhook",
         default="",
         metavar="URL",
-        help="https:// URL for the alert timer (required for apply all)",
+        help="https:// URL for the alert timer (exposes secret in argv; prefer --webhook-file)",
     )
     all_parser.add_argument(
         "--target",

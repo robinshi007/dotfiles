@@ -240,6 +240,7 @@ def test_check_reports_needs_change_areas(
     from lhm.modules import updates
 
     fake_exec.responses.append(("ufw status verbose", 0, "Status: inactive\n", ""))
+    fake_exec.responses.append(("systemctl show -p LoadState", 0, "not-found\n", ""))
     monkeypatch.setattr(
         updates, "inspect", lambda _runner: {"installed": False, "apt_conf_current": False}
     )
@@ -961,6 +962,7 @@ def test_check_reports_new_modules(
     from lhm.modules import updates
 
     fake_exec.responses.append(("ufw status verbose", 0, "Status: inactive\n", ""))
+    fake_exec.responses.append(("systemctl show -p LoadState", 0, "not-found\n", ""))
     monkeypatch.setattr(
         updates, "inspect", lambda _runner: {"installed": True, "apt_conf_current": True}
     )
@@ -1384,3 +1386,74 @@ def test_check_ssh_accepts_custom_port_and_reports_unknown_when_unprobeable(
     ok, detail = checkers.check_ssh(Runner(exec_fn=unprobeable))
     assert ok is None
     assert "effective port unavailable" in detail
+
+
+def test_apply_alert_webhook_file_tty_prompt_and_mutual_exclusion(
+    tmp_path: Path,
+    fake_exec: FakeExec,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    secret_dir = tmp_path / "sec"
+    secret_dir.mkdir(mode=0o700)
+    secret_file = secret_dir / "webhook"
+    secret_file.write_text("https://hooks.example/cli-secret\n", encoding="utf-8")
+    secret_file.chmod(0o600)
+
+    monkeypatch.setattr(cli, "Runner", _runner_factory(fake_exec))
+    # Mutually exclusive flags are rejected by argparse.
+    with pytest.raises(SystemExit) as excinfo:
+        cli.main(
+            [
+                "apply",
+                "alert",
+                "--dry-run",
+                "--webhook",
+                "https://hooks.example/a",
+                "--webhook-file",
+                str(secret_file),
+            ]
+        )
+    assert excinfo.value.code == cli.EXIT_USAGE
+
+    # --webhook-file works without echoing the secret.
+    rc = cli.main(["apply", "alert", "--dry-run", "--webhook-file", str(secret_file)])
+    assert rc == cli.EXIT_OK
+    captured = capsys.readouterr()
+    assert "cli-secret" not in captured.out
+    assert "cli-secret" not in captured.err
+
+    # Interactive TTY prompt uses getpass and does not echo secret.
+    monkeypatch.setattr(cli, "_stdin_is_tty", lambda: True)
+    monkeypatch.setattr(cli.getpass, "getpass", lambda _prompt="": "https://hooks.example/tty-tok")
+    rc = cli.main(["apply", "alert", "--dry-run"])
+    assert rc == cli.EXIT_OK
+    captured = capsys.readouterr()
+    assert "tty-tok" not in captured.out
+    assert "tty-tok" not in captured.err
+
+
+def test_check_json_survives_invalid_utf8_without_crashing(
+    fake_exec: FakeExec,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    import json
+
+    def broken_checker(_runner: Runner) -> tuple[bool | None, str]:
+        b"\xff\xfe".decode("utf-8")
+        return True, "unreachable"
+
+    monkeypatch.setattr(cli, "Runner", _runner_factory(fake_exec))
+    monkeypatch.setattr(
+        checkers,
+        "CHECKERS",
+        {module.name: (lambda _runner: (True, "ok")) for module in cli.MODULES}
+        | {"sysctl": broken_checker},
+    )
+    rc = cli.main(["check", "--json"])
+    assert rc == cli.EXIT_FAIL
+    payload = json.loads(capsys.readouterr().out)
+    sysctl_row = next(row for row in payload if row["area"] == "sysctl")
+    assert sysctl_row["state"] == "UNKNOWN"
+    assert "UTF-8" in sysctl_row["detail"]

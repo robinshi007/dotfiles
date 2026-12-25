@@ -64,6 +64,39 @@ def jail_increment_active(runner: Runner, jail: str) -> bool | None:
     return pattern.search(result.stdout) is not None
 
 
+def _parse_action_ports(raw: str) -> set[int] | None:
+    ports: set[int] = set()
+    for token in raw.split(","):
+        item = token.strip().strip('"').strip("'").lower()
+        if item == "ssh":
+            ports.add(22)
+        elif re.fullmatch(r"[0-9]{1,5}", item) and 1 <= int(item) <= 65535:
+            ports.add(int(item))
+        else:
+            return None
+    return ports if ports else None
+
+
+def jail_action_ports(runner: Runner, jail: str) -> set[int] | None:
+    """Return effective TCP port(s) configured on ``jail`` ban actions, or None."""
+    result = runner.run(["fail2ban-client", "-d"], check=False)
+    if not result.ok:
+        return None
+    matches = re.findall(
+        rf"\['set', '{re.escape(jail)}', 'action', '[^']+', 'port', '([^']+)'\]",
+        result.stdout,
+    )
+    if not matches:
+        return None
+    ports: set[int] = set()
+    for raw in matches:
+        parsed = _parse_action_ports(raw)
+        if parsed is None:
+            return None
+        ports.update(parsed)
+    return ports
+
+
 def client_missing(result: object) -> bool:
     """True when the probe failed because fail2ban-client itself is unavailable."""
     return getattr(result, "returncode", 0) in {126, 127, 124}
@@ -129,6 +162,7 @@ def verify(
     caddy_notice: str,
     caddy_jail: str | None,
     bantime: str = SSHD_BANTIME,
+    expected_ssh_ports: list[int] | None = None,
 ) -> list[StepResult]:
     results: list[StepResult] = []
     status = runner.run(["fail2ban-client", "status", "sshd"], check=False)
@@ -180,6 +214,35 @@ def verify(
                 "verify bantime.increment", Status.FAIL, "bantime.increment not set for sshd"
             )
         )
+
+    if expected_ssh_ports is not None:
+        live_ports = jail_action_ports(runner, "sshd")
+        want_ports = set(expected_ssh_ports)
+        if live_ports is None:
+            results.append(
+                StepResult(
+                    "verify sshd ban port",
+                    Status.SKIPPED,
+                    "live sshd ban action port unverifiable from fail2ban-client -d",
+                )
+            )
+        elif want_ports <= live_ports:
+            results.append(
+                StepResult(
+                    "verify sshd ban port",
+                    Status.OK,
+                    f"port(s) {','.join(str(p) for p in sorted(live_ports))} active",
+                )
+            )
+        else:
+            results.append(
+                StepResult(
+                    "verify sshd ban port",
+                    Status.FAIL,
+                    f"live sshd ban port(s) {','.join(str(p) for p in sorted(live_ports))} "
+                    f"do not cover SSH port(s) {','.join(str(p) for p in expected_ssh_ports)}",
+                )
+            )
 
     if caddy_jail is None:
         results.append(StepResult("verify caddy jail", Status.SKIPPED, caddy_notice))

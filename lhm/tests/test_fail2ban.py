@@ -24,7 +24,7 @@ from lhm.core.colors import Color
 from lhm.core.files import locked_target
 from lhm.core.report import Status
 from lhm.core.runner import Runner
-from lhm.modules import docker_persistent, fail2ban, firewall
+from lhm.modules import docker_persistent, fail2ban, firewall, ssh_runtime
 from lhm.modules import fail2ban_client as client
 from lhm.modules import fail2ban_policy as policy
 from lhm.modules import fail2ban_recovery as recovery
@@ -45,6 +45,7 @@ DEBUG_DUMP = """['set', 'sshd', 'maxretry', 3]
 ['set', 'sshd', 'bantime', '8h']
 ['set', 'sshd', 'bantime.increment', True]
 ['set', 'sshd', 'bantime.factor', '3']
+['set', 'sshd', 'action', 'nftables-multiport', 'port', '22345']
 """
 
 
@@ -80,6 +81,9 @@ def files(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fake_exec: FakeExec) 
     monkeypatch.setattr(policy, "CADDY_ACCESS_LOG", tmp_path / "log" / "access.log")
     monkeypatch.setattr(fail2ban, "LEGACY_JAIL_LOCAL", root / "jail.local")
     monkeypatch.setattr(fail2ban, "DBFILE", tmp_path / "lib" / "fail2ban.sqlite3")
+    monkeypatch.setattr(
+        ssh_runtime, "SSHD_DROPIN", root.parent / "ssh" / "sshd_config.d" / "99-lhm.conf"
+    )
     return root
 
 
@@ -1870,13 +1874,129 @@ def test_check_reports_ok_when_everything_is_in_place(
     dbfile = tmp_path / "lib" / "fail2ban.sqlite3"
     dbfile.parent.mkdir(parents=True)
     dbfile.write_bytes(b"db")
+    ss_out = (
+        "State  Recv-Q Send-Q Local Address:Port  Peer Address:Port Process\n"
+        'LISTEN 0 128 0.0.0.0:22345 0.0.0.0:* users:(("sshd",pid=1,fd=3))\n'
+    )
     fake_exec.responses.extend(
         [
             ("dpkg-query", 0, "install ok installed", ""),
             ("systemctl is-active fail2ban", 0, "active\n", ""),
-            ("fail2ban-client -d", 0, f"['set', 'dbfile', '{dbfile}']\n", ""),
+            ("systemctl is-active ssh.socket", 3, "inactive\n", ""),
+            ("systemctl is-active sshd.socket", 3, "inactive\n", ""),
+            ("ss -tlnp", 0, ss_out, ""),
+            (
+                "fail2ban-client -d",
+                0,
+                f"['set', 'dbfile', '{dbfile}']\n"
+                "['set', 'sshd', 'action', 'nftables-multiport', 'port', '22345']\n",
+                "",
+            ),
         ]
     )
     ok, detail = checkers.check_fail2ban(Runner(exec_fn=fake_exec))
     assert ok is True, detail
     assert "sshd jail configured and active" in detail
+
+
+def test_fail2ban_follows_custom_and_multi_ssh_ports(
+    fake_exec: Any, files: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from lhm import checkers
+
+    monkeypatch.setattr(fail2ban, "confirm_once", lambda plan: True)
+    ss_out = (
+        "State  Recv-Q Send-Q Local Address:Port  Peer Address:Port Process\n"
+        'LISTEN 0 128 0.0.0.0:22 0.0.0.0:* users:(("sshd",pid=1,fd=3))\n'
+        'LISTEN 0 128 0.0.0.0:2222 0.0.0.0:* users:(("sshd",pid=1,fd=4))\n'
+    )
+    dbfile = tmp_path / "lib" / "fail2ban.sqlite3"
+    dbfile.parent.mkdir(parents=True)
+    dbfile.write_bytes(b"db")
+    dump_multi = (
+        f"['set', 'dbfile', '{dbfile}']\n"
+        "['set', 'sshd', 'bantime.increment', True]\n"
+        "['set', 'sshd', 'action', 'nftables-multiport', 'port', '22,2222']\n"
+    )
+    fake_exec.responses.extend(
+        [
+            ("dpkg-query", 0, "install ok installed", ""),
+            ("systemctl is-active fail2ban", 0, "active\n", ""),
+            ("systemctl is-active ssh.socket", 3, "inactive\n", ""),
+            ("systemctl is-active sshd.socket", 3, "inactive\n", ""),
+            ("ss -tlnp", 0, ss_out, ""),
+            ("fail2ban-client status sshd", 0, JAIL_STATUS, ""),
+            ("fail2ban-client get sshd bantime", 0, "28800\n", ""),
+            ("fail2ban-client -d", 0, dump_multi, ""),
+        ]
+    )
+    results = fail2ban.apply_fail2ban(Runner(exec_fn=fake_exec))
+    assert all(r.status is not Status.FAIL for r in results), results
+    content = (files / "jail.d" / "99-lhm.local").read_text(encoding="utf-8")
+    assert "port = 22,2222" in content
+    ok, detail = checkers.check_fail2ban(Runner(exec_fn=fake_exec))
+    assert ok is True, detail
+
+    # Mismatched live action port (only covering 22) must fail check_fail2ban.
+    mismatch_exec = FakeExec(
+        [
+            ("dpkg-query", 0, "install ok installed", ""),
+            ("systemctl is-active fail2ban", 0, "active\n", ""),
+            ("systemctl is-active ssh.socket", 3, "inactive\n", ""),
+            ("systemctl is-active sshd.socket", 3, "inactive\n", ""),
+            ("ss -tlnp", 0, ss_out, ""),
+            (
+                "fail2ban-client -d",
+                0,
+                f"['set', 'dbfile', '{dbfile}']\n"
+                "['set', 'sshd', 'action', 'nftables-multiport', 'port', '22']\n",
+                "",
+            ),
+        ]
+    )
+    ok, detail = checkers.check_fail2ban(Runner(exec_fn=mismatch_exec))
+    assert ok is False
+    assert "do not cover SSH port(s) 22,2222" in detail
+
+
+def test_check_fail2ban_returns_unknown_when_ssh_ports_unverifiable(
+    fake_exec: Any, files: Path, tmp_path: Path
+) -> None:
+    from lhm import checkers
+
+    dropin = files / "jail.d" / "99-lhm.local"
+    dropin.parent.mkdir(parents=True)
+    dropin.write_text(policy.desired_conf(), encoding="utf-8")
+    dbfile = tmp_path / "lib" / "fail2ban.sqlite3"
+    dbfile.parent.mkdir(parents=True)
+    dbfile.write_bytes(b"db")
+    fake_exec.responses.extend(
+        [
+            ("dpkg-query", 0, "install ok installed", ""),
+            ("systemctl is-active fail2ban", 0, "active\n", ""),
+            ("ss -tlnp", 1, "", "ss unavailable"),
+            (
+                "fail2ban-client -d",
+                0,
+                f"['set', 'dbfile', '{dbfile}']\n"
+                "['set', 'sshd', 'action', 'nftables-multiport', 'port', '22345']\n",
+                "",
+            ),
+        ]
+    )
+    ok, detail = checkers.check_fail2ban(Runner(exec_fn=fake_exec))
+    assert ok is None
+    assert "SSH ports unverifiable" in detail
+
+
+def test_invalid_utf8_jail_dropin_handled_safely(
+    fake_exec: Any, files: Path
+) -> None:
+    from lhm import checkers
+
+    dropin = files / "jail.d" / "99-lhm.local"
+    dropin.parent.mkdir(parents=True)
+    dropin.write_bytes(b"\xff\xfe")
+    assert policy.read(dropin) is None
+    ok, _detail = checkers.check_fail2ban(Runner(exec_fn=fake_exec))
+    assert ok is False

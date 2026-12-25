@@ -1,5 +1,6 @@
 """sysctl module: kernel hardening drop-in, reload and spot checks."""
 
+import stat
 from pathlib import Path
 from typing import TypedDict
 
@@ -31,11 +32,27 @@ def desired_conf() -> str:
     return render_template(TEMPLATE)
 
 
-def _read_conf() -> str | None:
+def _read_conf_state() -> tuple[str | None, str | None]:
+    """Return ``(content, error)``; absent returns ``(None, None)``."""
     try:
-        return SYSCTL_DROPIN.read_text(encoding="utf-8")
-    except OSError:
-        return None
+        info = SYSCTL_DROPIN.lstat()
+    except FileNotFoundError:
+        return None, None
+    except OSError as exc:
+        return None, f"{SYSCTL_DROPIN} unreadable: {exc.strerror or exc}"
+    if not stat.S_ISREG(info.st_mode):
+        return None, f"{SYSCTL_DROPIN} is not a regular file"
+    try:
+        return SYSCTL_DROPIN.read_text(encoding="utf-8"), None
+    except UnicodeDecodeError:
+        return None, f"{SYSCTL_DROPIN} is not valid UTF-8"
+    except OSError as exc:
+        return None, f"{SYSCTL_DROPIN} unreadable: {exc.strerror or exc}"
+
+
+def _read_conf() -> str | None:
+    content, _ = _read_conf_state()
+    return content
 
 
 def read_value(runner: Runner, key: str) -> str | None:
@@ -71,11 +88,15 @@ def _verify(runner: Runner) -> StepResult:
 
 def apply_sysctl(runner: Runner) -> list[StepResult]:
     desired = desired_conf()
-    file_needed = _read_conf() != desired
+    conf_text, conf_err = _read_conf_state()
+    if conf_err is not None:
+        return [StepResult("sysctl", Status.FAIL, conf_err)]
+    file_needed = conf_text != desired
+    current_values = None if runner.dry_run else spot_values(runner)
     drift = (
         True
-        if runner.dry_run
-        else any(spot_values(runner)[key] != want for key, want in SPOT_CHECKS.items())
+        if current_values is None
+        else any(current_values[key] != want for key, want in SPOT_CHECKS.items())
     )
 
     plan = ["Plan (sysctl):"]
@@ -167,7 +188,7 @@ class _SpotCheck(TypedDict):
 
 class _Inspection(TypedDict):
     dropin: str
-    dropin_current: bool
+    dropin_current: bool | None
     spot_checks: dict[str, _SpotCheck]
 
 
@@ -177,9 +198,11 @@ def inspect() -> _Inspection:
         key: {"want": want, "current": checks.sysctl_value(key)}
         for key, want in SPOT_CHECKS.items()
     }
+    conf_text, conf_err = _read_conf_state()
+    dropin_current: bool | None = None if conf_err is not None else conf_text == desired_conf()
     return {
         "dropin": str(SYSCTL_DROPIN),
-        "dropin_current": _read_conf() == desired_conf(),
+        "dropin_current": dropin_current,
         "spot_checks": spot,
     }
 

@@ -128,6 +128,7 @@ def install(tmp_path: Path) -> Install:
         SCRIPT.read_text().replace("/usr/bin/sudo --", f"{shlex.quote(str(tools / 'sudo'))} --"),
     )
     (project / "pyproject.toml").write_text('[project]\nrequires-python = "==3.13.*"\n')
+    (project / "build-constraints.txt").write_text("hatchling==1.33.0 --hash=sha256:0\n")
     (project / "src/lhm/__init__.py").touch()
     (project / "src/lhm/cli.py").write_text(
         "import os\n"
@@ -165,13 +166,15 @@ from zipfile import ZipFile
 
 cwd = Path({str(cwd)!r})
 assert os.geteuid() != 0
+out, source = map(Path, sys.argv[-2:])
 assert sys.argv[1:-2] == [
     "--no-config", "build", "--wheel", "--no-sources", "--no-managed-python",
-    "--no-python-downloads", "--python", {str(PYTHON)!r}, "--out-dir",
+    "--no-python-downloads", "--build-constraints", str(source / "build-constraints.txt"),
+    "--require-hashes", "--python", {str(PYTHON)!r}, "--out-dir",
 ]
-out, source = map(Path, sys.argv[-2:])
 assert out.parent == source.parent and source.parent != cwd
 assert not (source / "src/lhm/untracked.py").exists()
+assert (source / "build-constraints.txt").is_file()
 assert (source / "templates/example.tmpl").read_text() == "committed template\\n"
 dist = "lhm-0.1.0.dist-info"
 files = {{

@@ -150,6 +150,25 @@ def check_fail2ban(runner: Runner) -> tuple[bool | None, str]:
         problems.append("package missing")
     if not state["jail_current"]:
         problems.append("jail.d/99-lhm.local missing or differs")
+    ssh_ports = state.get("ssh_ports")
+    jail_ports = state.get("sshd_jail_ports")
+    action_ports = state.get("sshd_action_ports")
+    if ssh_ports is None:
+        unknown.append("effective SSH ports unverifiable")
+    else:
+        want_ports = set(ssh_ports)
+        want_str = ",".join(str(p) for p in ssh_ports)
+        if jail_ports is not None and not want_ports.issubset(jail_ports):
+            have_str = ",".join(str(p) for p in jail_ports)
+            problems.append(f"sshd jail port(s) {have_str} do not cover SSH port(s) {want_str}")
+        if state["active"] is True:
+            if action_ports is None:
+                unknown.append("live sshd ban action port unverifiable")
+            elif not want_ports.issubset(action_ports):
+                live_str = ",".join(str(p) for p in action_ports)
+                problems.append(
+                    f"live sshd ban action port(s) {live_str} do not cover SSH port(s) {want_str}"
+                )
     if state["caddy_enabled"] and not state["caddy_filter_present"]:
         if state["caddy_filter_present"] is None:
             unknown.append(f"caddy jail enabled but {state['caddy_filter']} unverifiable")
@@ -178,7 +197,9 @@ def check_sysctl() -> tuple[bool | None, str]:
     state = sysctl_module.inspect()
     problems: list[str] = []
     unknown: list[str] = []
-    if not state["dropin_current"]:
+    if state["dropin_current"] is None:
+        unknown.append("99-lhm.conf unreadable or invalid UTF-8")
+    elif not state["dropin_current"]:
         problems.append("99-lhm.conf missing or differs")
     for key, spec in state["spot_checks"].items():
         if not spec["current"]:
@@ -192,19 +213,35 @@ def check_sysctl() -> tuple[bool | None, str]:
     return True, "drop-in current, spot checks match"
 
 
-def check_sandbox(runner: Runner) -> tuple[bool, str]:
+def check_sandbox(runner: Runner) -> tuple[bool | None, str]:
     state = sandbox_module.inspect(runner)
-    installed = {
-        service: spec for service, spec in state.items() if spec.get("installed") is not False
-    }
-    if not installed:
+    problems: list[str] = []
+    unknown: list[str] = []
+    installed_services: list[str] = []
+    for service, spec in state.items():
+        inst = spec.get("installed")
+        if inst is None:
+            unknown.append(f"{service} unit state unverifiable")
+            continue
+        if inst is False:
+            continue
+        installed_services.append(service)
+        if spec["current"] is None:
+            unknown.append(f"{service} drop-in unreadable")
+        elif not spec["current"]:
+            problems.append(f"{service} drop-in missing or differs")
+        pending = spec.get("activation_pending")
+        if pending is None:
+            unknown.append(f"{service} activation state unverifiable")
+        elif pending:
+            problems.append(f"{service} activation pending")
+    if problems:
+        return False, ", ".join(problems + unknown)
+    if unknown:
+        return None, ", ".join(unknown)
+    if not installed_services:
         return True, "no sandboxable services installed"
-    problems = [service for service, spec in installed.items() if not spec["current"]]
-    if len(problems) == len(installed):
-        return False, "no sandbox drop-ins present"
-    return not problems, (
-        "sandbox drop-ins current" if not problems else "differs: " + ", ".join(problems)
-    )
+    return True, "sandbox drop-ins current"
 
 
 def check_logging(runner: Runner) -> tuple[bool | Literal["conflict"] | None, str]:
@@ -269,35 +306,78 @@ def check_audit(runner: Runner) -> tuple[bool | None, str]:
         unknown.append("99-lhm.rules unreadable")
     elif not state["rules_current"]:
         problems.append("99-lhm.rules missing or differs")
+    if state.get("immutable") is None:
+        unknown.append("audit immutability unverifiable")
+    elif not state["immutable"]:
+        problems.append("audit rules not immutable (-e 2)")
+    if state.get("live_rules_match") is None:
+        unknown.append("live kernel audit rules unverifiable")
+    elif not state["live_rules_match"]:
+        problems.append("live kernel audit rules missing or differ")
     if problems:
         return False, ", ".join(problems + unknown)
     if unknown:
         return None, ", ".join(unknown)
-    return True, "auditd active, rules current"
+    return True, "auditd active, live rules match and immutable (-e 2)"
 
 
-def check_alert(runner: Runner) -> tuple[bool, str]:
+def _check_timer_module(
+    state: dict[str, object], *, label: str
+) -> tuple[list[str], list[str]]:
+    problems: list[str] = []
+    unknown: list[str] = []
+    if state["script_present"] is None:
+        unknown.append(f"{label} script unreadable")
+    elif not state["script_present"]:
+        problems.append(f"{label} script missing")
+    elif state.get("script_metadata_ok") is False:
+        problems.append(f"{label} script mode/owner differs")
+    if state["timer_present"] is None or state["service_present"] is None:
+        unknown.append("systemd units unreadable")
+    elif not (state["timer_present"] and state["service_present"]):
+        problems.append("systemd units missing")
+    elif (
+        state.get("timer_metadata_ok") is False or state.get("service_metadata_ok") is False
+    ):
+        problems.append("systemd unit mode/owner differs")
+    if state["active"] is None:
+        unknown.append("timer active state unverifiable")
+    elif not state["active"]:
+        problems.append("timer not active")
+    if state.get("enabled") is None:
+        unknown.append("timer enabled state unverifiable")
+    elif not state["enabled"]:
+        problems.append("timer not enabled")
+    return problems, unknown
+
+
+def check_alert(runner: Runner) -> tuple[bool | None, str]:
     state = alert_module.inspect(runner)
-    problems = []
-    if not state["script_present"]:
-        problems.append("alert script missing")
-    if not (state["timer_present"] and state["service_present"]):
-        problems.append("systemd units missing")
-    if not state["active"]:
-        problems.append("timer not active")
-    return not problems, ", ".join(problems) if problems else "alert timer active"
+    problems, unknown = _check_timer_module(state, label="alert")
+    if state["script_present"] is True:
+        ssh_ports = state.get("ssh_ports")
+        script_port = state.get("script_ssh_port")
+        if ssh_ports is None:
+            unknown.append("effective SSH ports unverifiable")
+        elif isinstance(ssh_ports, list):
+            want = ",".join(str(p) for p in ssh_ports)
+            if script_port != want:
+                problems.append(f"alert SSH port {script_port or 'missing'} differs from {want}")
+    if problems:
+        return False, ", ".join(problems + unknown)
+    if unknown:
+        return None, ", ".join(unknown)
+    return True, "alert timer enabled and active"
 
 
-def check_backup(runner: Runner) -> tuple[bool, str]:
+def check_backup(runner: Runner) -> tuple[bool | None, str]:
     state = backup_module.inspect(runner)
-    problems = []
-    if not state["script_present"]:
-        problems.append("backup script missing")
-    if not (state["timer_present"] and state["service_present"]):
-        problems.append("systemd units missing")
-    if not state["active"]:
-        problems.append("timer not active")
-    return not problems, ", ".join(problems) if problems else "backup timer active"
+    problems, unknown = _check_timer_module(state, label="backup")
+    if problems:
+        return False, ", ".join(problems + unknown)
+    if unknown:
+        return None, ", ".join(unknown)
+    return True, "backup timer enabled and active"
 
 
 CHECKERS: dict[str, Callable[[Runner], tuple[CheckVerdict, str]]] = {

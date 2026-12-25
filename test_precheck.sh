@@ -24,14 +24,30 @@ printf '1.7.0\n'
 EOF
 cat >"$bin/uv" <<'EOF'
 #!/usr/bin/env bash
+if [[ -n "${FAKE_UV_LOG:-}" ]]; then
+    printf '%s\n' "$*" >>"$FAKE_UV_LOG"
+fi
 case "${1-} ${2-}" in
-    "--version ") printf 'uv 0.6.0\n' ;;
+    "--version ") printf 'uv 0.14.0\n' ;;
     "python list")
-        printf 'cpython-%s-linux-x86_64-gnu %s/.local/share/uv/python/cpython-%s/bin/python3\n' \
-            "$FAKE_PY_VER" "$HOME" "$FAKE_PY_VER"
+        if [[ "${FAKE_UV_LIST_FAIL:-0}" == 1 ]]; then
+            exit 1
+        fi
+        case " $* " in
+            *" --only-installed "*)
+                printf '%s\n' "${FAKE_UV_INSTALLED_JSON:-[]}"
+                ;;
+            *)
+                printf '%s\n' "${FAKE_UV_AVAILABLE_JSON:-[]}"
+                ;;
+        esac
         ;;
     "python find")
-        printf '%s/.local/share/uv/python/cpython-%s/bin/python3\n' "$HOME" "$FAKE_PY_VER"
+        if [[ -n "${FAKE_PY_VER:-}" ]]; then
+            printf '%s/.local/share/uv/python/cpython-%s/bin/python3\n' "$HOME" "$FAKE_PY_VER"
+        else
+            exit 1
+        fi
         ;;
     "python install") exit 0 ;;
 esac
@@ -49,10 +65,31 @@ EOF
     chmod +x -- "$dir/python3"
 }
 
+json_installed() {
+    local ver=$1
+    printf '[{"key":"cpython-%s-linux-x86_64-gnu","version":"%s","path":"%s/.local/share/uv/python/cpython-%s/bin/python3","url":null,"variant":"default","implementation":"cpython"}]' \
+        "$ver" "$ver" "$home" "$ver"
+}
+
+json_available() {
+    local stable=$1 installed=${2:-$1}
+    printf '[
+      {"key":"cpython-3.15.0a2-linux-x86_64-gnu","version":"3.15.0a2","path":null,"url":"https://example.invalid/a2","variant":"default","implementation":"cpython"},
+      {"key":"cpython-%s+freethreaded-linux-x86_64-gnu","version":"%s","path":null,"url":"https://example.invalid/ft","variant":"freethreaded","implementation":"cpython"},
+      {"key":"cpython-%s-linux-x86_64-gnu","version":"%s","path":null,"url":"https://example.invalid/s","variant":"default","implementation":"cpython"},
+      {"key":"cpython-%s-linux-x86_64-gnu","version":"%s","path":"%s/.local/share/uv/python/cpython-%s/bin/python3","url":null,"variant":"default","implementation":"cpython"}
+    ]' "$stable" "$stable" "$stable" "$stable" "$installed" "$installed" "$home" "$installed"
+}
+
 run_precheck() {
+    local ver=$1
+    shift
     (
-        HOME=$home SHELL=/bin/bash NO_COLOR=1 PATH=$bin:$PATH FAKE_PY_VER=$1 \
-            "$here/precheck.sh" "${@:2}"
+        HOME=$home SHELL=/bin/bash NO_COLOR=1 PATH=$bin:$PATH \
+            FAKE_PY_VER=$ver \
+            FAKE_UV_INSTALLED_JSON="${FAKE_UV_INSTALLED_JSON:-$(json_installed "$ver")}" \
+            FAKE_UV_AVAILABLE_JSON="${FAKE_UV_AVAILABLE_JSON:-$(json_available "$ver" "$ver")}" \
+            "$here/precheck.sh" "$@"
     ) >"$base/out" 2>&1
 }
 
@@ -78,5 +115,62 @@ seed_py 3.13.2
 run_precheck 3.13.2 -r -y
 grep -Fq -- "cpython-3.13.2/bin" "$home/.bash_local"
 ! grep -Fq -- "cpython-3.13.1/bin" "$home/.bash_local"
+
+# Appending to ~/.bash_local without trailing newline inserts newline first
+printf 'export CUSTOM=1' >"$home/.bash_local"
+run_precheck 3.13.2 -r -y
+grep -qx -- 'export CUSTOM=1' "$home/.bash_local"
+grep -qx -- '# precheck uv python: default to uv-managed python' "$home/.bash_local"
+
+# Refuses to overwrite a user-modified line after the marker (file unchanged byte-for-byte)
+printf '# precheck local bin\nexport PATH="$HOME/.local/bin:$PATH"\n# precheck uv python: default to uv-managed python\nexport MY_SETTING=1\n' >"$home/.bash_local"
+cp -- "$home/.bash_local" "$base/expected_bash_local"
+if run_precheck 3.13.2 -r -y; then
+    printf 'FAIL: expected custom line after marker to fail\n' >&2
+    exit 1
+fi
+cmp -- "$base/expected_bash_local" "$home/.bash_local"
+
+# Refuses orphan marker at EOF (file unchanged byte-for-byte)
+printf '# precheck local bin\nexport PATH="$HOME/.local/bin:$PATH"\nexport KEEP=1\n# precheck uv python: default to uv-managed python\n' >"$home/.bash_local"
+cp -- "$home/.bash_local" "$base/expected_bash_local"
+if run_precheck 3.13.2 -r -y; then
+    printf 'FAIL: expected orphan marker to fail\n' >&2
+    exit 1
+fi
+cmp -- "$base/expected_bash_local" "$home/.bash_local"
+
+# Refuses duplicate markers (file unchanged byte-for-byte)
+printf '# precheck local bin\nexport PATH="$HOME/.local/bin:$PATH"\n# precheck uv python: 1\nexport PATH="%s/.local/share/uv/python/cpython-3.13.1/bin:$PATH"\n# precheck uv python: 2\nexport PATH="%s/.local/share/uv/python/cpython-3.13.1/bin:$PATH"\n' \
+    "$home" "$home" >"$home/.bash_local"
+cp -- "$home/.bash_local" "$base/expected_bash_local"
+if run_precheck 3.13.2 -r -y; then
+    printf 'FAIL: expected duplicate markers to fail\n' >&2
+    exit 1
+fi
+cmp -- "$base/expected_bash_local" "$home/.bash_local"
+
+# JSON python detection tests (require jq or python3)
+if command -v jq >/dev/null 2>&1 || command -v python3 >/dev/null 2>&1; then
+    rm -f -- "$home/.bash_local"
+    # System-only python (empty managed list) triggers `uv python install`
+    : >"$base/uv.log"
+    FAKE_UV_LOG="$base/uv.log" FAKE_UV_INSTALLED_JSON='[]' \
+        FAKE_UV_AVAILABLE_JSON="$(json_available 3.13.5 3.13.5)" \
+        run_precheck "" -r -y
+    grep -Fxq -- 'python install' "$base/uv.log"
+
+    # Outdated managed python + prerelease available: offers stable 3.13.5, ignores 3.15.0a2
+    : >"$base/uv.log"
+    FAKE_UV_LOG="$base/uv.log" FAKE_UV_INSTALLED_JSON="$(json_installed 3.13.2)" \
+        FAKE_UV_AVAILABLE_JSON="$(json_available 3.13.5 3.13.2)" \
+        run_precheck 3.13.2 -r -y
+    grep -Fxq -- 'python install' "$base/uv.log"
+    ! grep -Fq -- '3.15.0a2' "$base/out"
+
+    # Query failure must not report "latest available"
+    FAKE_UV_LIST_FAIL=1 run_precheck 3.13.2 -r -y
+    ! grep -Fq -- 'latest available' "$base/out"
+fi
 
 printf 'PASS: isolated precheck.sh tests\n'

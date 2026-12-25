@@ -3,12 +3,37 @@
 # Installed to /usr/local/lib/lhm/lhm-alert.sh by `lhm apply alert`.
 # Scans journal for priority<=err since last run and posts to webhook.
 set -eu
+umask 077
 WEBHOOK_URL='${webhook_url}'
 STATE_FILE='/var/lib/lhm/alert-last-run'
-SINCE=$(cat "$STATE_FILE" 2>/dev/null || date -u '+%Y-%m-%d %H:%M:%S' -d '1 hour ago')
-NOW=$(date -u '+%Y-%m-%d %H:%M:%S')
+NOW_EPOCH=$(date -u '+%s')
+NOW="@$NOW_EPOCH"
+RAW_SINCE=$(cat "$STATE_FILE" 2>/dev/null || true)
+case "$RAW_SINCE" in
+    @[0-9]*)
+        case "${RAW_SINCE#@}" in
+            *[!0-9]*) SINCE="@$((NOW_EPOCH - 3600))" ;;
+            *) SINCE="$RAW_SINCE" ;;
+        esac
+        ;;
+    [0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]\ [0-9][0-9]:[0-9][0-9]:[0-9][0-9])
+        # Legacy state files stored UTC without a zone; qualify explicitly.
+        SINCE="$RAW_SINCE UTC"
+        ;;
+    *)
+        SINCE="@$((NOW_EPOCH - 3600))"
+        ;;
+esac
 
-ERRS=$(journalctl --since "$SINCE" --until "$NOW" -p err --no-pager -q | tail -n 50 || true)
+ERRS_TMP=$(mktemp)
+STATE_TMP=""
+trap 'rm -f "$ERRS_TMP" ${STATE_TMP:+"$STATE_TMP"}' EXIT
+
+if ! journalctl --since "$SINCE" --until "$NOW" -p err --no-pager -q >"$ERRS_TMP"; then
+    echo "lhm-alert: journalctl failed; keeping state at $SINCE" >&2
+    exit 1
+fi
+ERRS=$(tail -n 50 "$ERRS_TMP")
 BANS=$(/usr/bin/fail2ban-client status sshd 2>/dev/null | sed -n 's/.*Currently banned:[[:space:]]*//p' || true)
 case "$BANS" in
     ''|*[!0-9]*) BANS=0 ;;
@@ -42,5 +67,10 @@ PY
     fi
 fi
 if [ "$DELIVERED" -eq 1 ]; then
-    mkdir -p "$(dirname "$STATE_FILE")" && echo "$NOW" > "$STATE_FILE"
+    STATE_DIR=$(dirname "$STATE_FILE")
+    mkdir -p "$STATE_DIR"
+    STATE_TMP=$(mktemp "$STATE_DIR/.alert-last-run.XXXXXX")
+    printf '%s\n' "$NOW" > "$STATE_TMP"
+    mv -f "$STATE_TMP" "$STATE_FILE"
+    STATE_TMP=""
 fi

@@ -297,4 +297,17 @@ PATH=$base/bin:$PATH reject 'Injected publish failure' setup -r
 assert_missing "$home/.freshdir"
 assert_no_paths "$tree" "$home" -name '.dot-sync.*' -print
 
+# Collecting an owner-only file onto a wider-mode repo target warns in preview and apply.
+fresh
+printf old >"$tree/secret"
+chmod 0644 -- "$tree/secret"
+printf private >"$home/.secret"
+chmod 0600 -- "$home/.secret"
+run collect
+grep -Fq 'WARN: Permissions widen (owner-only source exposed to group/other; mode bits only, ACLs not evaluated): 0600 -> 0644' "$base/out"
+[[ $(<"$tree/secret") == old ]]
+run collect -r
+grep -Fq 'WARN: Permissions widen (owner-only source exposed to group/other; mode bits only, ACLs not evaluated): 0600 -> 0644' "$base/out"
+[[ $(<"$tree/secret") == private && $(stat -c '%a' -- "$tree/secret") == 644 ]]
+
 printf 'PASS: isolated dotfile sync\n'

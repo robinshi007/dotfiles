@@ -198,22 +198,52 @@ def test_apply_all_runs_modules_in_order(
             return subprocess.CompletedProcess(cmd, 0, "", "")
         if cmd[:1] == ["fail2ban-client"]:
             if cmd[1:2] == ["-d"]:
-                dump = "['set', 'sshd', 'bantime.increment', True]\n"
+                dump = (
+                    "['set', 'sshd', 'bantime.increment', True]\n"
+                    "['set', 'sshd', 'action', 'nftables-multiport', 'port', '22345']\n"
+                )
                 return subprocess.CompletedProcess(cmd, 0, dump, "")
             if cmd[1:2] == ["get"]:
                 return subprocess.CompletedProcess(cmd, 0, "28800\n", "")
             out = "Status for the jail: sshd\n|- Currently banned: 0\n"
             return subprocess.CompletedProcess(cmd, 0, out, "")
-        if cmd == ["systemctl", "is-enabled", "fail2ban"]:
+        if cmd[:2] == ["systemctl", "is-enabled"]:
             return subprocess.CompletedProcess(cmd, 0, "enabled\n", "")
+        if cmd == ["augenrules", "--load"]:
+            configured.add("audit")
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+        if cmd == ["auditctl", "-s"]:
+            state = "enabled 2\n" if "audit" in configured else "enabled 1\n"
+            return subprocess.CompletedProcess(cmd, 0, state, "")
+        if cmd == ["auditctl", "-l"]:
+            if "audit" in configured:
+                rules_out = (
+                    "\n".join(f"-w {m} -k {m}" for m in audit.REQUIRED_LIVE_MARKERS) + "\n"
+                )
+                return subprocess.CompletedProcess(cmd, 0, rules_out, "")
+            return subprocess.CompletedProcess(cmd, 0, "No rules\n", "")
         if cmd[:1] == [str(root / "lhm-backup.sh")]:
+            import hashlib
+            import io
+            import tarfile
+
             target = tmp_path / "backups"
             target.mkdir(parents=True, exist_ok=True)
             archive = target / "lhm-backup-20261122T020000Z.tar.gz"
-            archive.write_bytes(b"archive")
-            archive.with_name(archive.name + ".sha256").write_text("x\n", encoding="utf-8")
+            with tarfile.open(archive, "w:gz") as tf:
+                payload = b"ok\n"
+                info = tarfile.TarInfo("etc/hostname")
+                info.size = len(payload)
+                tf.addfile(info, io.BytesIO(payload))
+            digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+            archive.with_name(archive.name + ".sha256").write_text(
+                f"{digest}  {archive.name}\n", encoding="utf-8"
+            )
+            return subprocess.CompletedProcess(cmd, 0, "", "")
         if cmd[:4] == ["systemctl", "show", "-p", "LoadState"]:
             return subprocess.CompletedProcess(cmd, 0, "loaded\n", "")
+        if cmd[:4] == ["systemctl", "show", "-p", "NeedDaemonReload"]:
+            return subprocess.CompletedProcess(cmd, 0, "no\n", "")
         if cmd in (
             ["systemctl", "is-active", "ssh.socket"],
             ["systemctl", "is-active", "sshd.socket"],
@@ -245,6 +275,8 @@ def test_apply_all_runs_modules_in_order(
             return subprocess.CompletedProcess(cmd, 0, "install ok installed\t0.36.2-9\n", "")
         if cmd[:2] == ["dpkg-query", "-W"]:
             return subprocess.CompletedProcess(cmd, 1, "", "not installed")
+        if cmd == ["/usr/sbin/nft", "-j", "list", "chains"]:
+            return subprocess.CompletedProcess(cmd, 0, '{"nftables":[]}', "")
         if cmd[:2] == ["sysctl", "-n"]:
             wanted = {"kernel.kptr_restrict": "2", "kernel.dmesg_restrict": "1"}
             return subprocess.CompletedProcess(cmd, 0, wanted.get(cmd[2], "1") + "\n", "")
@@ -366,6 +398,7 @@ def test_check_lists_all_eleven_areas_without_unknown(
     tmp_path: Path,
 ) -> None:
     fake_exec.responses.append(("ufw status verbose", 0, "Status: inactive\n", ""))
+    fake_exec.responses.append(("systemctl show -p LoadState", 0, "not-found\n", ""))
     monkeypatch.setattr(cli, "Runner", lambda **kw: Runner(exec_fn=fake_exec, **kw))
     monkeypatch.setattr(ssh, "HOME_ROOT", tmp_path / "absent-home")
     monkeypatch.setattr(
@@ -406,3 +439,67 @@ def test_apply_all_abort_stops_and_exits_3(
     assert rc == cli.EXIT_ABORT
     assert calls == ["updates", "firewall"]
     assert "aborted at 'firewall'" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    "bad_args",
+    [
+        ["--webhook", "http://hooks.example/secret", "--target", "/tmp/b"],
+        ["--webhook", "https://hooks.example/ok", "--target", "relative/path"],
+        ["--webhook", "https://hooks.example/ok", "--target", "/tmp/b", "--keep", "0"],
+        ["--webhook", "https://hooks.example/ok", "--target", "/tmp/b", "--allow", "badrule"],
+        ["--webhook", "https://hooks.example/ok", "--target", "/tmp/b", "--bantime", "0s"],
+    ],
+)
+def test_apply_all_validates_all_args_before_running_any_module(
+    bad_args: list[str],
+    fake_exec: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    calls: list[str] = []
+
+    def fake_apply(self: Any, runner: Runner, **options: object) -> list[StepResult]:
+        calls.append(self.name)
+        return [StepResult(self.name, Status.OK)]
+
+    monkeypatch.setattr(cli, "is_root", lambda: True)
+    monkeypatch.setattr(cli, "Runner", lambda **kw: Runner(exec_fn=fake_exec, **kw))
+    for module in MODULES:
+        monkeypatch.setattr(type(module), "apply", fake_apply, raising=False)
+    rc = cli.main(["apply", "all", *bad_args])
+    assert rc == cli.EXIT_USAGE
+    assert calls == []
+    assert "secret" not in capsys.readouterr().err
+
+
+def test_apply_all_accepts_webhook_file_without_echoing_secret(
+    tmp_path: Path,
+    fake_exec: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    secret_dir = tmp_path / "sec"
+    secret_dir.mkdir(mode=0o700)
+    secret_file = secret_dir / "webhook"
+    secret_file.write_text("https://hooks.example/topsecret-token\n", encoding="utf-8")
+    secret_file.chmod(0o600)
+    seen_webhooks: list[str] = []
+
+    def fake_apply(self: Any, runner: Runner, **options: object) -> list[StepResult]:
+        if self.name == "alert":
+            seen_webhooks.append(str(options.get("webhook", "")))
+        return [StepResult(self.name, Status.OK)]
+
+    monkeypatch.setattr(cli, "is_root", lambda: True)
+    monkeypatch.setattr(cli, "Runner", lambda **kw: Runner(exec_fn=fake_exec, **kw))
+    for module in MODULES:
+        monkeypatch.setattr(type(module), "apply", fake_apply, raising=False)
+    rc = cli.main(
+        ["apply", "all", "--webhook-file", str(secret_file), "--target", str(tmp_path / "b")]
+    )
+    assert rc == cli.EXIT_OK
+    assert seen_webhooks == ["https://hooks.example/topsecret-token"]
+    captured = capsys.readouterr()
+    assert "topsecret-token" not in captured.out
+    assert "topsecret-token" not in captured.err

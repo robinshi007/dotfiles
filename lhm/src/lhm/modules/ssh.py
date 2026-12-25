@@ -823,6 +823,40 @@ class _Inspection(TypedDict):
     effective: dict[str, str]
 
 
+def managed_port_from_dropin() -> int | None:
+    """Return the validated port from the trusted managed SSH drop-in, or None."""
+    try:
+        snapshot = ssh_runtime.dropin_snapshot(require_trusted=True)
+        if snapshot is None:
+            return None
+        managed_port, _ = ssh_config.parse_managed_dropin(
+            snapshot, dropin=SSHD_DROPIN, error_cls=SshError
+        )
+        return managed_port
+    except (OSError, SshError):
+        return None
+
+
+def effective_ports(runner: Runner | None) -> list[int] | None:
+    """Resolve effective SSH ports from live listener evidence and trusted SSH drop-in.
+
+    Combines live SSH listener ports (from ``checks.current_ssh_ports``) with
+    the trusted managed drop-in port so migrations (e.g. 22 + 22345) cover all
+    active and configured ports. Returns ``None`` when live listener evidence is
+    unavailable or incomplete.
+    """
+    managed = managed_port_from_dropin()
+    if runner is None or runner.dry_run:
+        return [managed] if managed is not None else None
+    live = checks.current_ssh_ports(runner)
+    if live is None:
+        return None
+    ports = set(live)
+    if managed is not None:
+        ports.add(managed)
+    return sorted(ports) if ports else None
+
+
 def inspect(runner: Runner, *, port: int | None = None) -> _Inspection:
     """Read-only state used by ``check``."""
     snapshot = None

@@ -6,9 +6,21 @@ from dataclasses import dataclass
 from fnmatch import fnmatch
 from typing import TypedDict
 
-from lhm.core import checks
+from lhm.core import apt_timer, checks
 from lhm.core.report import Status, StepResult, render_table
 from lhm.core.runner import CommandError, Runner
+
+_APT_PROTECTED = tuple(
+    dict.fromkeys(
+        unit.removesuffix(".service").removesuffix(".timer")
+        for unit in (
+            apt_timer.UNIT,
+            apt_timer.DOWNLOAD_UNIT,
+            apt_timer.TIMER,
+            apt_timer.DOWNLOAD_TIMER,
+        )
+    )
+)
 
 PROTECTED_PATTERNS = (
     "ssh",
@@ -22,9 +34,12 @@ PROTECTED_PATTERNS = (
     "cron",
     "rsyslog",
     "unattended-upgrades",
+    *_APT_PROTECTED,
     "getty@*",
     "lhm-*",
     "network*",
+    "NetworkManager",
+    "NetworkManager-*",
     "resolved",
     "systemd-resolved",
     "logind",

@@ -17,6 +17,7 @@ from lhm.modules import fail2ban_client as client
 from lhm.modules import fail2ban_policy as policy
 from lhm.modules import fail2ban_recovery as recovery
 from lhm.modules import firewall
+from lhm.modules import ssh as ssh_module
 from lhm.modules.fail2ban_client import jail_increment_active as jail_increment_active
 from lhm.modules.fail2ban_client import jail_setting as jail_setting
 from lhm.modules.fail2ban_policy import (
@@ -240,10 +241,17 @@ def _apply_fail2ban_locked(
         )
         if stale_direct and caddy_mode == "off":
             caddy_notice = "Caddy direct attestation expired or configuration changed; disabling"
+        detected_ssh_ports = ssh_module.effective_ports(runner)
+        ssh_port_spec = (
+            ",".join(str(p) for p in detected_ssh_ports)
+            if detected_ssh_ports
+            else str(ssh_module.managed_port_from_dropin() or SSH_PORT)
+        )
         desired = desired_conf(
             bantime=bantime,
             findtime=findtime,
             maxretry=maxretry,
+            ssh_port=ssh_port_spec,
             caddy_maxretry=caddy_maxretry,
             caddy_mode=caddy_mode,
             direct=direct,
@@ -291,7 +299,7 @@ def _apply_fail2ban_locked(
     else:
         plan.append(f"  - {' '.join(PACKAGES)} already installed")
     plan.append(
-        f"  - write {JAIL_DROPIN} (sshd jail: port {SSH_PORT}, mode aggressive, "
+        f"  - write {JAIL_DROPIN} (sshd jail: port {ssh_port_spec}, mode aggressive, "
         f"maxretry {maxretry}, findtime {findtime}, bantime {bantime}, "
         f"bantime.increment 2^n factor 3 maxtime 4w)"
         if jail_needed
@@ -394,6 +402,7 @@ def _apply_fail2ban_locked(
                 caddy_notice=caddy_notice,
                 caddy_jail=caddy_jail,
                 bantime=bantime,
+                expected_ssh_ports=detected_ssh_ports,
             )
         )
         return results
@@ -484,6 +493,7 @@ def _apply_fail2ban_locked(
             caddy_notice=caddy_notice,
             caddy_jail=caddy_jail,
             bantime=bantime,
+            expected_ssh_ports=detected_ssh_ports,
         )
         results.extend(verification)
         if transactional and (
@@ -551,6 +561,9 @@ class _Inspection(TypedDict):
     active: bool | None
     jail_dropin: str
     jail_current: bool
+    ssh_ports: list[int] | None
+    sshd_jail_ports: list[int] | None
+    sshd_action_ports: list[int] | None
     caddy_filter: str
     caddy_filter_present: bool | None
     caddy_enabled: bool | None
@@ -574,6 +587,14 @@ def inspect(runner: Runner, *, probe_package: bool = True) -> _Inspection:
         active = None
     files = JailFiles(JAIL_DROPIN, LEGACY_JAIL_LOCAL)
     current = policy.read(JAIL_DROPIN)
+    detected_ssh_ports = ssh_module.effective_ports(runner)
+    ssh_port_spec = (
+        ",".join(str(p) for p in detected_ssh_ports)
+        if detected_ssh_ports
+        else str(ssh_module.managed_port_from_dropin() or SSH_PORT)
+    )
+    sshd_jail_ports = policy.configured_sshd_ports(current)
+    action_ports = client.jail_action_ports(runner, "sshd") if active else None
     caddy_mode, caddy_jail = recovery.configured_caddy(current or "")
     try:
         caddy_live = client.jail_live(runner, caddy_jail) if caddy_jail is not None else None
@@ -602,10 +623,13 @@ def inspect(runner: Runner, *, probe_package: bool = True) -> _Inspection:
         "active": active,
         "jail_dropin": str(JAIL_DROPIN),
         "jail_current": (
-            current == desired_conf(caddy_mode=expected_mode, direct=direct)
+            current == desired_conf(ssh_port=ssh_port_spec, caddy_mode=expected_mode, direct=direct)
             if expected_mode != "file" or direct is not None
             else False
         ),
+        "ssh_ports": detected_ssh_ports,
+        "sshd_jail_ports": sshd_jail_ports,
+        "sshd_action_ports": sorted(action_ports) if action_ports is not None else None,
         "caddy_filter": str(filter_path),
         "caddy_filter_present": client.query_presence(filter_path, regular=True),
         "caddy_enabled": caddy_enabled,

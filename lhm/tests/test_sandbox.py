@@ -182,3 +182,112 @@ def test_rollback_delete_prints_red_minus(unit_dir: Path) -> None:
         colors.set_output(None)
     assert stream.getvalue() == f"\033[31m- {path}\033[0m\n"
     assert not path.exists()
+
+
+def test_daemon_reload_failure_rolls_back_all_dropins(
+    unit_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(sandbox, "confirm_once", lambda plan: True)
+    reload_failed = False
+
+    def exec_fn(cmd: list[str], _timeout: float | None) -> subprocess.CompletedProcess[str]:
+        nonlocal reload_failed
+        if cmd[:4] == ["systemctl", "show", "-p", "LoadState"]:
+            return subprocess.CompletedProcess(cmd, 0, "loaded\n", "")
+        if cmd == ["systemctl", "daemon-reload"] and not reload_failed:
+            reload_failed = True
+            return subprocess.CompletedProcess(cmd, 1, "", "D-Bus error")
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    results = sandbox.apply_sandbox(Runner(exec_fn=exec_fn), services=["nginx", "fail2ban"])
+    assert results[-1].name == "daemon-reload"
+    assert results[-1].status is Status.FAIL
+    assert not sandbox.dropin_path("nginx").exists()
+    assert not sandbox.dropin_path("fail2ban").exists()
+    assert not sandbox.pending_marker_path("nginx").exists()
+    assert not sandbox.pending_marker_path("fail2ban").exists()
+
+
+def test_first_service_restart_failure_rolls_back_all_modified_services(
+    unit_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(sandbox, "confirm_once", lambda plan: True)
+    failed_once = False
+
+    def exec_fn(cmd: list[str], _timeout: float | None) -> subprocess.CompletedProcess[str]:
+        nonlocal failed_once
+        if cmd[:4] == ["systemctl", "show", "-p", "LoadState"]:
+            return subprocess.CompletedProcess(cmd, 0, "loaded\n", "")
+        if cmd == ["systemctl", "restart", "nginx.service"] and not failed_once:
+            failed_once = True
+            return subprocess.CompletedProcess(cmd, 1, "", "226/NAMESPACE")
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    results = sandbox.apply_sandbox(Runner(exec_fn=exec_fn), services=["nginx", "fail2ban"])
+    assert results[-1].name == "restart nginx.service"
+    assert results[-1].status is Status.FAIL
+    # Both nginx AND fail2ban drop-ins must be rolled back cleanly.
+    assert not sandbox.dropin_path("nginx").exists()
+    assert not sandbox.dropin_path("fail2ban").exists()
+
+
+def test_pending_marker_or_need_daemon_reload_prevents_skip(
+    fake_exec: Any, unit_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from lhm import checkers
+
+    path = sandbox.dropin_path("fail2ban")
+    path.parent.mkdir(parents=True)
+    path.write_text(sandbox.desired_dropin("fail2ban"), encoding="utf-8")
+    sandbox.pending_marker_path("fail2ban").write_text("pending\n", encoding="utf-8")
+    fake_exec.responses.extend(
+        [
+            ("systemctl show -p LoadState --value nginx.service", 0, "not-found\n", ""),
+            ("systemctl show -p LoadState --value fail2ban.service", 0, "loaded\n", ""),
+            ("systemctl show -p NeedDaemonReload --value fail2ban.service", 0, "no\n", ""),
+        ]
+    )
+    ok, detail = checkers.check_sandbox(Runner(exec_fn=fake_exec))
+    assert ok is False
+    assert "activation pending" in detail
+
+    monkeypatch.setattr(sandbox, "confirm_once", lambda plan: True)
+    results = sandbox.apply_sandbox(Runner(exec_fn=fake_exec), services=["fail2ban"])
+    assert any(r.name == "restart fail2ban.service" and r.status is Status.CHANGED for r in results)
+    assert not sandbox.pending_marker_path("fail2ban").exists()
+
+
+def test_load_state_probe_failure_is_unknown_and_fails_apply(
+    fake_exec: Any, unit_dir: Path
+) -> None:
+    from lhm import checkers
+
+    fake_exec.responses.append(("systemctl show -p LoadState", 1, "", "dbus unavailable"))
+    ok, detail = checkers.check_sandbox(Runner(exec_fn=fake_exec))
+    assert ok is None
+    assert "unverifiable" in detail
+    results = sandbox.apply_sandbox(Runner(exec_fn=fake_exec), services=["fail2ban"])
+    assert results[0].status is Status.FAIL
+    assert "LoadState" in results[0].detail
+
+
+def test_invalid_utf8_dropin_is_unknown_and_fails_apply(
+    fake_exec: Any, unit_dir: Path
+) -> None:
+    from lhm import checkers
+
+    path = sandbox.dropin_path("fail2ban")
+    path.parent.mkdir(parents=True)
+    path.write_bytes(b"\xff\xfe")
+    fake_exec.responses.extend(
+        [
+            ("systemctl show -p LoadState --value nginx.service", 0, "not-found\n", ""),
+            ("systemctl show -p LoadState --value fail2ban.service", 0, "loaded\n", ""),
+        ]
+    )
+    ok, detail = checkers.check_sandbox(Runner(exec_fn=fake_exec))
+    assert ok is None
+    assert "unreadable" in detail
+    results = sandbox.apply_sandbox(Runner(exec_fn=fake_exec), services=["fail2ban"])
+    assert results[0].status is Status.FAIL
+    assert "UTF-8" in results[0].detail

@@ -6,7 +6,7 @@
 #   sudo ./run.sh --no-build                       # reuse the last image
 #
 # Each scenario gets a FRESH container (systemd as PID 1) so a failed apply
-# never leaks state into the next test. Exit codes: 0 all pass, 1 any FAIL.
+# never leaks state into the next test. Exit codes: 0 pass, 1 any FAIL, 77 all SKIPPED.
 set -uo pipefail
 
 HERE=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
@@ -89,6 +89,8 @@ wait_for_systemd() {
 }
 
 declare -A RESULT
+PASSED_TOTAL=0
+SKIPPED_TOTAL=0
 FAILED_TOTAL=0
 for path in "${CHOSEN[@]}"; do
     name=$(basename -- "$path" .sh)
@@ -122,8 +124,8 @@ for path in "${CHOSEN[@]}"; do
         "$container" bash "/opt/scenarios/$(basename -- "$path")"
     rc=$?
     case "$rc" in
-        0) RESULT[$name]="PASS" ;;
-        77) RESULT[$name]="SKIPPED (environment)" ;;
+        0) RESULT[$name]="PASS"; PASSED_TOTAL=$((PASSED_TOTAL + 1)) ;;
+        77) RESULT[$name]="SKIPPED (environment)"; SKIPPED_TOTAL=$((SKIPPED_TOTAL + 1)) ;;
         *) RESULT[$name]="FAIL (exit $rc)"; FAILED_TOTAL=$((FAILED_TOTAL + 1)) ;;
     esac
     if [ "$rc" -ne 0 ]; then
@@ -139,4 +141,10 @@ for path in "${CHOSEN[@]}"; do
     name=$(basename -- "$path" .sh)
     printf '  %-42s %s\n' "$name" "${RESULT[$name]:-not run}"
 done
-[ "$FAILED_TOTAL" -eq 0 ] || exit 1
+if [ "$FAILED_TOTAL" -ne 0 ]; then
+    exit 1
+fi
+if [ "$PASSED_TOTAL" -eq 0 ] && [ "$SKIPPED_TOTAL" -gt 0 ]; then
+    exit 77
+fi
+exit 0

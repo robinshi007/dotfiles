@@ -3,6 +3,7 @@
 **What this repo does:** 根目录脚本在个人账户与 Git 工作树之间同步配置，并初始化开发环境。`lhm/` 提供管理 Debian/Ubuntu 主机的 Python CLI，能以 root 身份更改软件源、登录策略、防火墙、服务与定时任务。审查假设单机、少量管理员、低频交互操作，同时考虑 systemd 定时器与手工操作重叠、执行中断和重启。
 
 - **日期与基线**：2026-12-25，`main` / `a9b8f4b194bd`。审查开始时工作树已有 `opencode.jsonc` 修改；未评估该本地工具配置，也未改动它。
+- **修复状态**：本报告全部 18 项问题均已逐项核实确认并在当前提交中修复（同步更新对应单元/Shell 回归测试与文档）。已在当前环境完成 `ruff check`、`py_compile`、`uv lock --check --offline`、`uv build --build-constraints build-constraints.txt --require-hashes`、WSL `bash -n` / `dash -n`、`test_dot_sync.sh`、`test_precheck.sh` 及模板/集成入口隔离实测；Linux 专属 `lhm` 全量 `pytest` 与特权 Docker/VM 集成测试待在目标 Linux 环境复跑确认。
 - **范围**：304 个受 Git 管理的文件；其中 `lhm/src/lhm/` 有 108 个 Python 源文件（39,404 行），`lhm/tests/` 有 93 个 `test_*.py` 文件，`lhm/templates/` 有 19 个模板。按风险抽查，重点沿入口追踪至实际写入、运行态验证、故障恢复及对应测试。下文 `core/`、`modules/` 相对 `lhm/src/lhm/`，同目录连续引用省略重复前缀，行号对应上述基线。
 - **证据标识**：**实测**表示实际运行本地工具或测试；**隔离复现**使用临时文件、模拟命令或模拟系统状态；**静态**表示从代码与平台语义推导。所有复现均未对宿主机执行加固。
 

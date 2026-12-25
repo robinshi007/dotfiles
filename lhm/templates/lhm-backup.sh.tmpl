@@ -5,26 +5,103 @@
 set -eu
 TARGET_DIR='${target_dir}'
 KEEP=${keep}
-STAMP=$(date -u '+%Y%m%dT%H%M%SZ')
-OUT="$TARGET_DIR/lhm-backup-$STAMP.tar.gz"
+MARKER="$TARGET_DIR/.lhm-backup-dir"
+LOCK_FILE="$TARGET_DIR/.lhm-backup.lock"
 
 # 0700 dir + 077 umask: archives are 0600 (they contain /etc/shadow and keys).
 umask 077
-mkdir -p "$TARGET_DIR"
-chmod 700 "$TARGET_DIR"
-tar_rc=0
-tar -czf "$OUT" --one-file-system /etc /home || tar_rc=$?
-# GNU tar exits 1 when a file changes while being read (non-fatal on live hosts).
-if [ "$tar_rc" -ne 0 ] && [ "$tar_rc" -ne 1 ]; then
-    # Never leave a truncated archive behind: verify would accept it and
-    # rotation would then delete the last good backup.
-    rm -f "$OUT" "$OUT.sha256"
-    echo "lhm-backup: tar failed (rc=$tar_rc), removed $OUT" >&2
+
+# Re-verify dedicated target directory on every run; never chmod an arbitrary directory.
+if [ ! -d "$TARGET_DIR" ] || [ -L "$TARGET_DIR" ]; then
+    echo "lhm-backup: refusing missing or symlink target $TARGET_DIR" >&2
     exit 1
 fi
-sha256sum "$OUT" > "$OUT.sha256"
+REAL_TARGET=$(realpath -e "$TARGET_DIR" 2>/dev/null || true)
+if [ "$REAL_TARGET" != "$TARGET_DIR" ]; then
+    echo "lhm-backup: refusing target with symlinked path component: $TARGET_DIR" >&2
+    exit 1
+fi
+EXPECTED_UID=$(id -u)
+TARGET_UID=$(stat -c '%u' "$TARGET_DIR")
+TARGET_MODE=$(stat -c '%a' "$TARGET_DIR")
+if [ "$TARGET_UID" -ne "$EXPECTED_UID" ] || [ "$TARGET_MODE" != "700" ]; then
+    echo "lhm-backup: refusing target $TARGET_DIR with uid=$TARGET_UID mode=$TARGET_MODE (want uid=$EXPECTED_UID mode=700)" >&2
+    exit 1
+fi
+if [ ! -f "$MARKER" ] || [ -L "$MARKER" ] || [ "$(stat -c '%u' "$MARKER")" -ne "$EXPECTED_UID" ]; then
+    echo "lhm-backup: refusing target $TARGET_DIR without trusted $MARKER" >&2
+    exit 1
+fi
+if [ -L "$LOCK_FILE" ]; then
+    echo "lhm-backup: refusing symlink lock $LOCK_FILE" >&2
+    exit 1
+fi
 
-# rotate: keep newest $KEEP backups
-ls -1t "$TARGET_DIR"/lhm-backup-*.tar.gz 2>/dev/null | tail -n +$((KEEP + 1)) | while read -r f; do
-    rm -f "$f" "$f.sha256"
+# Serialize concurrent runs (e.g. systemd timer + manual invocation) on this target.
+exec 9>"$LOCK_FILE"
+flock -x 9
+
+STAGE_DIR=$(mktemp -d "$TARGET_DIR/.lhm-stage.XXXXXX")
+trap 'rm -rf "$STAGE_DIR"' EXIT
+
+STAMP=$(date -u '+%Y%m%dT%H%M%SZ')
+BASE="lhm-backup-$STAMP"
+if [ -e "$TARGET_DIR/$BASE.tar.gz" ] || [ -e "$TARGET_DIR/$BASE-warn.tar.gz" ]; then
+    seq=1
+    while [ -e "$TARGET_DIR/$BASE-$seq.tar.gz" ] || [ -e "$TARGET_DIR/$BASE-$seq-warn.tar.gz" ]; do
+        seq=$((seq + 1))
+    done
+    BASE="$BASE-$seq"
+fi
+
+STAGE_ARCHIVE="$STAGE_DIR/archive.tar.gz"
+tar_rc=0
+tar -czf "$STAGE_ARCHIVE" --one-file-system /etc /home || tar_rc=$?
+# GNU tar exits 1 when a file changes while being read (non-fatal on live hosts).
+if [ "$tar_rc" -eq 0 ]; then
+    FINAL_NAME="$BASE.tar.gz"
+elif [ "$tar_rc" -eq 1 ]; then
+    FINAL_NAME="$BASE-warn.tar.gz"
+    echo "lhm-backup: warning: files changed during read (tar rc=1); publishing $FINAL_NAME" >&2
+else
+    echo "lhm-backup: tar failed (rc=$tar_rc); existing backups left untouched" >&2
+    exit 1
+fi
+
+# Verify archive readability and manifest integrity before publishing or rotating.
+if [ ! -s "$STAGE_ARCHIVE" ] || ! tar -tzf "$STAGE_ARCHIVE" >/dev/null 2>&1; then
+    echo "lhm-backup: staged archive failed integrity check; aborting without rotation" >&2
+    exit 1
+fi
+(
+    cd "$STAGE_DIR"
+    mv "archive.tar.gz" "$FINAL_NAME"
+    sha256sum "$FINAL_NAME" > "$FINAL_NAME.sha256"
+    sha256sum -c "$FINAL_NAME.sha256" >/dev/null
+)
+
+mv "$STAGE_DIR/$FINAL_NAME" "$TARGET_DIR/$FINAL_NAME"
+mv "$STAGE_DIR/$FINAL_NAME.sha256" "$TARGET_DIR/$FINAL_NAME.sha256"
+
+# Rotate: keep newest $KEEP backups, but never evict the newest complete backup.
+PROTECTED_COMPLETE=""
+for f in $(ls -1t "$TARGET_DIR"/lhm-backup-*.tar.gz 2>/dev/null); do
+    case "$f" in
+        *-warn.tar.gz) ;;
+        *)
+            PROTECTED_COMPLETE="$f"
+            break
+            ;;
+    esac
+done
+
+count=0
+for f in $(ls -1t "$TARGET_DIR"/lhm-backup-*.tar.gz 2>/dev/null); do
+    count=$((count + 1))
+    if [ "$count" -gt "$KEEP" ]; then
+        if [ -n "$PROTECTED_COMPLETE" ] && [ "$f" = "$PROTECTED_COMPLETE" ]; then
+            continue
+        fi
+        rm -f "$f" "$f.sha256"
+    fi
 done

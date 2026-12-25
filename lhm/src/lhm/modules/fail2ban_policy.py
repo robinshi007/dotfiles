@@ -115,11 +115,56 @@ def seconds(value: str) -> int | None:
     return int(match.group(1)) * scale[match.group(2)]
 
 
+def port_spec(value: str | int) -> str:
+    """Validate a single or comma-separated TCP port specification for sshd."""
+    raw = str(value).strip()
+    if not raw:
+        raise JailError("invalid ssh_port: empty port specification")
+    ports: list[int] = []
+    for token in raw.split(","):
+        if not re.fullmatch(r"[0-9]{1,5}", token):
+            raise JailError(f"invalid ssh_port {value!r}: expected comma-separated TCP ports")
+        port = int(token)
+        if not 1 <= port <= 65535:
+            raise JailError(f"invalid ssh_port {value!r}: port {port} out of range 1..65535")
+        if port not in ports:
+            ports.append(port)
+    return ",".join(str(p) for p in ports)
+
+
+def configured_sshd_ports(text: str | None) -> list[int] | None:
+    """Parse numeric ``port = ...`` values under ``[sshd]`` in a jail drop-in."""
+    if not text:
+        return None
+    in_sshd = False
+    for line in text.splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#") or stripped.startswith(";"):
+            continue
+        if stripped.startswith("[") and stripped.endswith("]"):
+            in_sshd = stripped[1:-1].strip() == "sshd"
+            continue
+        if in_sshd and re.match(r"^port\s*=", stripped):
+            _, _, rhs = stripped.partition("=")
+            ports: set[int] = set()
+            for token in rhs.strip().split(","):
+                item = token.strip().lower()
+                if item == "ssh":
+                    ports.add(22)
+                elif re.fullmatch(r"[0-9]{1,5}", item) and 1 <= int(item) <= 65535:
+                    ports.add(int(item))
+                else:
+                    return None
+            return sorted(ports) if ports else None
+    return None
+
+
 def desired_conf(
     *,
     bantime: str = SSHD_BANTIME,
     findtime: str = SSHD_FINDTIME,
     maxretry: str = SSHD_MAXRETRY,
+    ssh_port: str | int = SSH_PORT,
     caddy: bool = False,
     caddy_maxretry: str = CADDY_MAXRETRY,
     hostname: str = "",
@@ -135,7 +180,7 @@ def desired_conf(
         bantime=time_value("bantime", bantime),
         findtime=time_value("findtime", findtime),
         maxretry=retry_value("maxretry", maxretry),
-        ssh_port=str(SSH_PORT),
+        ssh_port=port_spec(ssh_port),
         hostname=hostname or socket.gethostname(),
     )
     if mode == "unmanaged":
@@ -188,7 +233,7 @@ def desired_caddy_filter(*, protected_paths: tuple[str, ...] = ()) -> str:
 def read(path: Path) -> str | None:
     try:
         return path.read_text(encoding="utf-8")
-    except OSError:
+    except (OSError, UnicodeDecodeError):
         return None
 
 
@@ -200,6 +245,8 @@ def managed_text(path: Path, header: str) -> str | None:
         text = path.read_text(encoding="utf-8")
     except FileNotFoundError:
         return None
+    except UnicodeDecodeError as exc:
+        raise JailError(f"refusing to overwrite non-UTF-8 {path}") from exc
     if not text.startswith(header):
         raise JailError(f"refusing to overwrite unmanaged {path}")
     return text

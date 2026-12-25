@@ -87,7 +87,7 @@ work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 trap 'exit 1' HUP INT TERM
 mkdir -- "$work/src" "$work/dist"
-git -C "$repo" archive --format=tar "$commit" -- lhm/pyproject.toml lhm/src/lhm lhm/templates |
+git -C "$repo" archive --format=tar "$commit" -- lhm/pyproject.toml lhm/build-constraints.txt lhm/src/lhm lhm/templates |
     tar -xf - -C "$work/src" --strip-components=1 --no-same-permissions
 manifest=$("$python" -I -S -B -c '
 import hashlib
@@ -103,6 +103,7 @@ print(json.dumps(templates))
 ' "$work/src/templates")
 
 uv --no-config build --wheel --no-sources --no-managed-python --no-python-downloads \
+    --build-constraints "$work/src/build-constraints.txt" --require-hashes \
     --python "$python" --out-dir "$work/dist" "$work/src"
 shopt -s nullglob
 wheels=("$work/dist/"*.whl)

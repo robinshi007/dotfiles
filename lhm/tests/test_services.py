@@ -11,6 +11,9 @@ UNIT_FILES = """ssh.service enabled enabled
 cron.service enabled enabled
 nginx.service enabled enabled
 unattended-upgrades.service enabled enabled
+apt-daily.timer enabled enabled
+apt-daily-upgrade.timer enabled enabled
+NetworkManager.service enabled enabled
 getty@tty1.service enabled enabled
 lhm-backup.timer enabled enabled
 docker.service enabled enabled
@@ -34,6 +37,10 @@ def test_protected_set_excludes_essentials() -> None:
         "cron.service",
         "rsyslog.service",
         "unattended-upgrades.service",
+        "apt-daily.timer",
+        "apt-daily-upgrade.timer",
+        "apt-daily.service",
+        "apt-daily-upgrade.service",
         "getty@tty1.service",
         "lhm-backup.timer",
         "systemd-resolved.service",
@@ -42,6 +49,8 @@ def test_protected_set_excludes_essentials() -> None:
         "polkit.service",
         "sudo.service",
         "networking.service",
+        "NetworkManager.service",
+        "NetworkManager-wait-online.service",
         "dbus.service",
     ):
         assert services.is_protected(unit), unit
@@ -179,3 +188,17 @@ def test_cleanup_without_candidates_is_skipped(fake_exec: Any) -> None:
     results = services.apply_cleanup_services(Runner(exec_fn=fake_exec), select="all")
     assert results[0].status is Status.SKIPPED
     assert "no non-protected enabled units" in results[0].detail
+
+
+def test_cleanup_select_all_never_disables_network_or_apt_timers(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(services.sys.stdin, "isatty", lambda: True)
+    monkeypatch.setattr("builtins.input", lambda prompt="": "y")
+    enabled = StatefulExec()
+    services.apply_cleanup_services(Runner(exec_fn=enabled), select="all")
+    disabled = {call[-1] for call in enabled.calls if call[:2] == ["systemctl", "disable"]}
+    assert disabled == {"nginx.service", "docker.service"}
+    assert not (
+        disabled & {"NetworkManager.service", "apt-daily.timer", "apt-daily-upgrade.timer"}
+    )

@@ -32,8 +32,9 @@ Run `term_info` to display `TERM`, `COLORTERM`, `LANG`, `LC_CTYPE`, and `LC_ALL`
 
 ## Safety and limits
 
-- Setup creates missing files and saves originals it will replace under `$HOME/.dotfiles-backup/batch.XXXXXXXX/`, preserving paths relative to `$HOME`. Collect makes no backup, skips missing home files with a warning, and does not discover new configs. Neither command deletes configs or rewrites identical files.
+- Setup creates missing files and saves originals it will replace under `$HOME/.dotfiles-backup/batch.XXXXXXXX/`, preserving paths relative to `$HOME`. Collect makes no backup, skips missing home files with a warning, preserves private file permissions via private temporary staging, and does not discover new configs. Neither command deletes configs or rewrites identical files.
 - Symlinks on managed paths, non-regular file entries, mapping collisions, and home targets inside the repository are rejected. The batch is not transactional: a failure can leave some changes applied. Avoid concurrent edits during a run.
+- `precheck.sh` detects managed Python versions from `uv python list --output-format json` and only updates recognized managed `PATH` blocks in `~/.bash_local`; duplicate, malformed, or unclosed markers are refused without modifying the file.
 
 ## Platform and tests
 
@@ -43,4 +44,4 @@ Run `./test_dot_sync.sh` from the repository root. It uses an isolated temporary
 
 Run `./test_term_info.sh` from the repository root to check Bash defaults and `term_info` in an isolated temporary home.
 
-Run `./test_precheck.sh` from the repository root to check `precheck.sh` option handling and `~/.bash_local` Python `PATH` updates in an isolated temporary home.
+Run `./test_precheck.sh` from the repository root to check `precheck.sh` option handling, `uv` Python update detection, and `~/.bash_local` managed `PATH` updates in an isolated temporary home.
