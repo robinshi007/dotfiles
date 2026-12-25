@@ -191,4 +191,4 @@ Linux 全量 pytest：**4,810 通过、13 失败、46 跳过**。其中 3 个失
 
 **复审后文档更新**：已更正初审报告的修复状态，并同步 README、设计及集成测试说明，包括 R15 的权限提示。以上结果和行号仍对应 `0d96710`；本次文档更新未修改实现或测试。
 
-**后续修复状态（2026-12-25，基于 `428d621` 之后提交）**：本报告全部 16 项发现（`R1`–`R14`、`R16`；`R15` 已于 `428d621` 修复）均已完成源码修复、对应单元/Shell/集成场景（含 `04_fail2ban.sh` 与 `07_sandbox_logging_alert_backup.sh`）回归测试补齐，并同步更新 `README.md`、`lhm/README.md`、`lhm/DESIGN.md` 与 `lhm/integration/README.md`。当前 Windows + WSL Debian 环境已完成 `ruff check`、`py_compile`、`git diff --check`、可模拟 Python 单元测试子集、`bash -n` / `dash -n`、`test_dot_sync.sh`、`test_precheck.sh` 及 `lhm-backup.sh` / `lhm-alert.sh` / `install-cli.sh` / `04_fail2ban.sh` 关键路径的隔离实测；**Linux 目标机全量 `pytest` 与特权 Docker/VM 集成测试尚未重跑**，在完成这两项实机复验前仍不建议将 `lhm apply all` 用于无人值守生产部署。以上原文发现、统计与行号保持 `0d96710` 基线不变。
+**后续验收（2026-12-26）**：[第三轮复审](2026-12-26-architecture-security-reliability-review.md)核对了 `428d621` 的文档更正和 `3ed8ac9` 的代码、测试及文档变更。本报告 **9 项通过、7 项部分修复**；仍有反例的项目为 R1、R2、R4、R5、R6、R10、R13。Debian 13 全量 pytest 为 **4,856 通过、0 失败、48 跳过**，原 13 个失败用例已恢复。特权 Docker/VM 场景尚未重跑，仍建议暂缓将 `lhm apply all` 用于无人值守生产部署。以上原文发现、统计与行号保持 `0d96710` 基线不变。

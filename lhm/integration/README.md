@@ -78,22 +78,31 @@ require a verified rescue/emergency console.
 
 ## Scenarios
 
-| # | what it proves |
+| # | what it checks |
 |---|----------------|
 | 01 updates | `lhm apply updates --security-only --dry-run` plans an isolated security upgrade without an ordinary upgrade fallback or writing `51-lhm` |
 | 02 ssh | user + key, drop-in, `sshd -T` agreement, listener on 22345, **real** key login and watchdog confirmation observed by the original apply, non-TTY bypass/wrong key/password refused |
 | 03 firewall | after fresh-session SSH confirmation, standalone rejects an unverified PTY; the shared firewall step activates UFW with default deny incoming and `22345/tcp` **first** in rule order |
-| 04 fail2ban | service active, sshd jail port(s) matched to detected container SSH listeners, `bantime.increment` in config dump, unchanged `jail.local`, test ban listed by the daemon and `f2b-chain` sshd rule `dport`(s) verified against SSH listeners; live Caddy check skipped when absent |
+| 04 fail2ban | active service, sshd port text in drop-in, `bantime.increment` in config dump, unchanged `jail.local`, IPv4 test ban listed by daemon, combined sshd rule ports compared with detected ports; live Caddy check skipped when absent |
 | 05 sysctl | live `kptr_restrict=2`, `dmesg_restrict=1`, `rp_filter=1`, second run is a no-op |
 | 06 audit | rules drop-in + `augenrules --check`; live audit only where the kernel allows it (see below) |
-| 07 … | SSH sandbox refused, Fail2Ban sandbox checked when loaded, persistent journal, alert configured via `0600` `--webhook-file` with persistent timer and failed-delivery retry state check, backup marker/archive/manifest checks plus `KEEP=1` survival alongside a newer damaged archive |
+| 07 sandbox/logging/alert/backup | SSH sandbox refused, Fail2Ban sandbox checked when loaded, persistent journal, `0600` webhook file and persistent timer, retry timestamp, backup marker, latest archive and manifest after removing a damaged fixture with `KEEP=1` |
 | 08 idempotent | after confirming SSH, second apply of ssh/sysctl/fail2ban reports no CHANGED and file hashes are identical |
 | 09 rollback | `lhm rollback` restores the original, backs the current file up first, fails closed without a backup |
 
-Note that Scenario 07 exercises delivery-failure window persistence against an
-unreachable local URL rather than a real external webhook endpoint; run the
-full privileged suite in a disposable Linux VM to validate Scenarios 04 and 07
-end to end.
+Coverage limits from the [2026-12-26 review](../../docs/reviews/2026-12-26-architecture-security-reliability-review.md):
+
+* **04:** The socket parser misses `Listen` entries ending in `(Stream)` and
+  can fall back to `sshd -T`. The drop-in substring check for `port = 22`
+  also matches `port = 2222`. Independently compare the full `[sshd]` port
+  list with actual listeners and verify rules and set membership separately
+  for each address family in use.
+* **07:** The unreachable local webhook checks retry state. Successful receipt,
+  oversized logs and recovery after a second service fails remain untested.
+  The backup check accepts a readable `-warn` copy and never forces a warning
+  run. In a disposable VM, retain the digest of a complete backup, exercise
+  warning rotation with a manually named copy containing spaces, then check
+  that the original and manifest survive and the original still restores.
 
 Each scenario is capped by `SCENARIO_TIMEOUT` seconds (default 1800); override
 for a slow VM: `sudo SCENARIO_TIMEOUT=3600 ./run.sh`.
