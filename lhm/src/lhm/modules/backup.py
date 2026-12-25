@@ -16,7 +16,7 @@ from lhm.core.files import (
     render_template,
     write_dropin,
 )
-from lhm.core.fs_trust import UnsafeEntryError, open_dir
+from lhm.core.fs_trust import UnsafeEntryError, open_dir, open_regular
 from lhm.core.mutations import mutations_allowed
 from lhm.core.report import Status, StepResult
 from lhm.core.runner import CommandError, Runner
@@ -143,21 +143,10 @@ def _verify_or_create_target(target_dir: Path, *, create: bool) -> bool:
     if not parts:
         raise TargetError("refusing backup target '/': use a dedicated directory")
 
-    leaf_depth = len(parts)
+    parent_parts, leaf_name = parts[:-1], parts[-1]
     created_leaf = False
 
-    def check_dir(depth: int, info: os.stat_result) -> None:
-        if depth == leaf_depth:
-            if info.st_uid != uid:
-                raise TargetError(
-                    f"refusing backup target {target_dir}: owned by uid {info.st_uid} (want {uid})"
-                )
-            if stat.S_IMODE(info.st_mode) != 0o700:
-                raise TargetError(
-                    f"refusing existing backup target {target_dir}: mode "
-                    f"{stat.S_IMODE(info.st_mode):04o} (want 0700); refusing to chmod"
-                )
-            return
+    def check_ancestor(_depth: int, info: os.stat_result) -> None:
         if info.st_uid not in {0, uid}:
             raise TargetError(
                 f"refusing backup target {target_dir}: untrusted ancestor owner uid {info.st_uid}"
@@ -168,53 +157,81 @@ def _verify_or_create_target(target_dir: Path, *, create: bool) -> bool:
                 "writable ancestor directory without sticky bit"
             )
 
+    def check_leaf(depth: int, info: os.stat_result) -> None:
+        if depth == 0:
+            check_ancestor(0, info)
+            return
+        if info.st_uid != uid:
+            raise TargetError(
+                f"refusing backup target {target_dir}: owned by uid {info.st_uid} (want {uid})"
+            )
+        if stat.S_IMODE(info.st_mode) != 0o700:
+            raise TargetError(
+                f"refusing existing backup target {target_dir}: mode "
+                f"{stat.S_IMODE(info.st_mode):04o} (want 0700); refusing to chmod"
+            )
+
+    def check_marker(info: os.stat_result) -> None:
+        if (
+            info.st_uid != uid
+            or (info.st_mode & 0o077) != 0
+            or info.st_nlink != 1
+            or info.st_size != len(MARKER_CONTENT)
+        ):
+            raise TargetError(
+                f"refusing backup target {target_dir}: untrusted {MARKER_NAME} marker"
+            )
+
     def mkdir_leaf(depth: int) -> int | None:
         nonlocal created_leaf
-        if create and depth == leaf_depth:
+        if create and depth == 1:
             created_leaf = True
             return 0o700
         return None
 
     root_fd = os.open(_TRUST_ROOT, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
     try:
-        with open_dir(
-            root_fd,
-            parts,
-            check=check_dir,
-            mkdir=mkdir_leaf if create else None,
-        ) as (dir_fd, _):
-            try:
-                marker_info = os.stat(MARKER_NAME, dir_fd=dir_fd, follow_symlinks=False)
-            except FileNotFoundError as exc:
-                if not created_leaf:
-                    raise TargetError(
-                        f"refusing existing directory without {MARKER_NAME}: {target_dir}"
-                    ) from exc
-                mfd = os.open(
-                    MARKER_NAME,
-                    os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
-                    0o600,
-                    dir_fd=dir_fd,
-                )
+        with open_dir(root_fd, parent_parts, check=check_ancestor) as (parent_fd, _):
+            if not create:
                 try:
-                    os.write(mfd, MARKER_CONTENT)
-                    os.fsync(mfd)
-                finally:
-                    os.close(mfd)
-                os.fsync(dir_fd)
+                    os.stat(leaf_name, dir_fd=parent_fd, follow_symlinks=False)
+                except FileNotFoundError:
+                    return False
+            with open_dir(
+                parent_fd,
+                (leaf_name,),
+                check=check_leaf,
+                mkdir=mkdir_leaf if create else None,
+            ) as (dir_fd, _):
+                try:
+                    with open_regular(dir_fd, MARKER_NAME, check=check_marker) as (mfd, _):
+                        raw = os.read(mfd, len(MARKER_CONTENT) + 1)
+                except FileNotFoundError as exc:
+                    if not created_leaf:
+                        raise TargetError(
+                            f"refusing existing directory without {MARKER_NAME}: {target_dir}"
+                        ) from exc
+                    mfd = os.open(
+                        MARKER_NAME,
+                        os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+                        0o600,
+                        dir_fd=dir_fd,
+                    )
+                    try:
+                        os.write(mfd, MARKER_CONTENT)
+                        os.fsync(mfd)
+                    finally:
+                        os.close(mfd)
+                    os.fsync(dir_fd)
+                    return True
+                if raw != MARKER_CONTENT:
+                    raise TargetError(
+                        f"refusing backup target {target_dir}: invalid {MARKER_NAME} marker content"
+                    )
                 return True
-            if (
-                not stat.S_ISREG(marker_info.st_mode)
-                or marker_info.st_uid != uid
-                or marker_info.st_nlink != 1
-            ):
-                raise TargetError(
-                    f"refusing backup target {target_dir}: untrusted {MARKER_NAME} marker"
-                )
-            return True
+    except TargetError:
+        raise
     except FileNotFoundError as exc:
-        if not create and target_dir.parent.is_dir() and not target_dir.exists():
-            return False
         raise TargetError(f"backup parent directory does not exist: {target_dir.parent}") from exc
     except (NotADirectoryError, UnsafeEntryError) as exc:
         raise TargetError(f"refusing unsafe backup target {target_dir}: {exc}") from exc
@@ -222,6 +239,11 @@ def _verify_or_create_target(target_dir: Path, *, create: bool) -> bool:
         raise TargetError(f"cannot verify backup target {target_dir}: {exc}") from exc
     finally:
         os.close(root_fd)
+
+
+def preflight_target(target_dir: Path) -> bool:
+    """Read-only on-site validation of ``target_dir`` without creating or mutating it."""
+    return _verify_or_create_target(target_dir, create=False)
 
 
 def desired_script(target: Path, keep: int = DEFAULT_KEEP) -> str:
@@ -273,13 +295,8 @@ def _file_current(
     return True, None
 
 
-def _read(path: Path) -> str | None:
-    content, _ = _read_state(path)
-    return content
-
-
-def newest_archive(target: Path) -> Path | None:
-    """Newest regular ``lhm-backup-*.tar.gz`` in ``target``, or None."""
+def _sorted_archives(target: Path) -> list[Path]:
+    """Regular ``lhm-backup-*.tar.gz`` files in ``target``, newest first."""
     try:
         archives = [
             path
@@ -287,10 +304,14 @@ def newest_archive(target: Path) -> Path | None:
             if not path.is_symlink() and path.is_file()
         ]
     except OSError:
-        return None
-    if not archives:
-        return None
-    return max(archives, key=lambda path: path.stat().st_mtime)
+        return []
+    return sorted(archives, key=lambda path: path.stat().st_mtime, reverse=True)
+
+
+def newest_archive(target: Path) -> Path | None:
+    """Newest regular ``lhm-backup-*.tar.gz`` in ``target``, or None."""
+    archives = _sorted_archives(target)
+    return archives[0] if archives else None
 
 
 def _sha256_file(path: Path) -> str:
@@ -301,47 +322,69 @@ def _sha256_file(path: Path) -> str:
     return digest.hexdigest()
 
 
-def verify_archive(target: Path) -> StepResult:
-    """FAIL-gating: archive must be readable tar.gz and match its sha256 manifest."""
-    archive = newest_archive(target)
-    if archive is None:
-        return StepResult("verify", Status.FAIL, f"no {ARCHIVE_GLOB} in {target}")
+def _verify_one_archive(archive: Path) -> str | None:
+    """Return None when ``archive`` and its manifest pass integrity checks, else error detail."""
     manifest = archive.with_name(archive.name + ".sha256")
     if manifest.is_symlink() or not manifest.is_file():
-        return StepResult("verify", Status.FAIL, f"manifest missing: {manifest.name}")
+        return f"manifest missing: {manifest.name}"
     try:
         if archive.stat().st_size == 0:
-            return StepResult("verify", Status.FAIL, f"archive is empty: {archive.name}")
+            return f"archive is empty: {archive.name}"
         manifest_text = manifest.read_text(encoding="utf-8")
     except (OSError, UnicodeDecodeError) as exc:
-        return StepResult("verify", Status.FAIL, f"cannot read manifest {manifest.name}: {exc}")
+        return f"cannot read manifest {manifest.name}: {exc}"
 
     lines = [line for line in manifest_text.splitlines() if line.strip()]
     if len(lines) != 1:
-        return StepResult("verify", Status.FAIL, f"invalid manifest {manifest.name}")
+        return f"invalid manifest {manifest.name}"
     match = _SHA256_LINE.fullmatch(lines[0])
     if match is None:
-        return StepResult("verify", Status.FAIL, f"malformed sha256 manifest {manifest.name}")
+        return f"malformed sha256 manifest {manifest.name}"
     want_hash, listed_name = match.group(1).lower(), match.group(2)
     if Path(listed_name).name != archive.name:
-        return StepResult(
-            "verify",
-            Status.FAIL,
-            f"manifest {manifest.name} names {listed_name!r}, expected {archive.name!r}",
-        )
+        return f"manifest {manifest.name} names {listed_name!r}, expected {archive.name!r}"
     try:
         actual_hash = _sha256_file(archive)
     except OSError as exc:
-        return StepResult("verify", Status.FAIL, f"cannot hash {archive.name}: {exc}")
+        return f"cannot hash {archive.name}: {exc}"
     if actual_hash != want_hash:
-        return StepResult("verify", Status.FAIL, f"sha256 mismatch for {archive.name}")
+        return f"sha256 mismatch for {archive.name}"
     try:
         with tarfile.open(archive, "r:gz") as tf:
             for _ in tf:
                 pass
     except (tarfile.TarError, OSError, EOFError, zlib.error) as exc:
-        return StepResult("verify", Status.FAIL, f"corrupt archive {archive.name}: {exc}")
-    return StepResult("verify", Status.OK, f"{archive.name} + {manifest.name} verified")
+        return f"corrupt archive {archive.name}: {exc}"
+    return None
+
+
+def verify_archive(target: Path) -> StepResult:
+    """FAIL-gating: newest archive must verify, and a verified complete backup must exist."""
+    archives = _sorted_archives(target)
+    if not archives:
+        return StepResult("verify", Status.FAIL, f"no {ARCHIVE_GLOB} in {target}")
+    archive = archives[0]
+    err = _verify_one_archive(archive)
+    if err is not None:
+        return StepResult("verify", Status.FAIL, err)
+    if archive.name.endswith("-warn.tar.gz"):
+        for candidate in archives[1:]:
+            if candidate.name.endswith("-warn.tar.gz"):
+                continue
+            if _verify_one_archive(candidate) is None:
+                return StepResult(
+                    "verify",
+                    Status.OK,
+                    f"{archive.name} verified (warning copy; complete backup "
+                    f"{candidate.name} verified)",
+                )
+        return StepResult(
+            "verify",
+            Status.FAIL,
+            f"latest archive {archive.name} is a warning copy and no verified complete backup "
+            "exists",
+        )
+    return StepResult("verify", Status.OK, f"{archive.name} + {archive.name}.sha256 verified")
 
 
 def apply_backup(runner: Runner, *, target: str = "", keep: int = DEFAULT_KEEP) -> list[StepResult]:
@@ -423,7 +466,7 @@ def apply_backup(runner: Runner, *, target: str = "", keep: int = DEFAULT_KEEP) 
         ]
 
     if target_ready and not script_needed and not service_needed and not timer_needed:
-        timer_state = probe_service(runner, UNIT)
+        timer_state = probe_service(runner, UNIT, require_persistent_enable=True)
         if timer_state.active is True and timer_state.enabled is True:
             verify = verify_archive(target_dir)
             return [
@@ -464,12 +507,12 @@ def apply_backup(runner: Runner, *, target: str = "", keep: int = DEFAULT_KEEP) 
         results.append(StepResult("daemon-reload", Status.CHANGED))
         runner.run(["systemctl", "enable", "--now", UNIT])
         results.append(StepResult(f"enable --now {UNIT}", Status.CHANGED))
-        timer_state = probe_service(runner, UNIT)
+        timer_state = probe_service(runner, UNIT, require_persistent_enable=True)
         if timer_state.active is not True or timer_state.enabled is not True:
             detail = (
                 f"{UNIT} is not active"
                 if timer_state.active is not True
-                else f"{UNIT} is not enabled"
+                else f"{UNIT} is not enabled (persistent enable required)"
             )
             results.append(StepResult(f"verify {UNIT}", Status.FAIL, detail))
             return results
@@ -510,7 +553,7 @@ def _probe_regular(path: Path, *, mode: int | None = None) -> tuple[bool | None,
 
 def inspect(runner: Runner, *, target: str = "") -> dict[str, object]:
     """Read-only state used by ``check``."""
-    state = probe_service(runner, UNIT)
+    state = probe_service(runner, UNIT, require_persistent_enable=True)
     script_present, script_meta = _probe_regular(SCRIPT, mode=0o755)
     service_present, service_meta = _probe_regular(SERVICE_UNIT, mode=0o644)
     timer_present, timer_meta = _probe_regular(TIMER_UNIT, mode=0o644)

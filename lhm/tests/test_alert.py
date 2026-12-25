@@ -44,10 +44,24 @@ def test_https_only_enforcement(url: str, fake_exec: Any, paths: dict[str, Path]
     assert not paths["script"].exists()
 
 
+def _mock_ssh_ports(fake_exec: Any, ports: tuple[int, ...] = (22345,)) -> None:
+    lines = ["State  Recv-Q Send-Q Local Address:Port  Peer Address:Port Process"]
+    for idx, port in enumerate(ports, start=3):
+        lines.append(f'LISTEN 0 128 0.0.0.0:{port} 0.0.0.0:* users:(("sshd",pid=1,fd={idx}))')
+    fake_exec.responses.extend(
+        [
+            ("systemctl is-active ssh.socket", 3, "inactive\n", ""),
+            ("systemctl is-active sshd.socket", 3, "inactive\n", ""),
+            ("ss -tlnp", 0, "\n".join(lines) + "\n", ""),
+        ]
+    )
+
+
 def test_apply_installs_script_and_units(
     fake_exec: Any, paths: dict[str, Path], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(alert, "confirm_once", lambda plan: True)
+    _mock_ssh_ports(fake_exec)
     fake_exec.responses.append(("systemctl is-active lhm-alert.timer", 0, "active\n", ""))
     fake_exec.responses.append(("systemctl is-enabled lhm-alert.timer", 0, "enabled\n", ""))
     results = alert.apply_alert(
@@ -62,7 +76,7 @@ def test_apply_installs_script_and_units(
     assert paths["script"].stat().st_mode & 0o777 == 0o700
     text = paths["script"].read_text(encoding="utf-8")
     assert "WEBHOOK_URL='https://hooks.example/services/abc'" in text
-    assert 'RAW_SINCE=$(cat "$STATE_FILE" 2>/dev/null' in text  # shell vars survive rendering
+    assert 'if ! RAW_SINCE=$(cat "$STATE_FILE"); then' in text  # shell vars survive rendering
     assert "NOW_EPOCH=$(date -u '+%s')" in text
     assert 'journalctl --since "$SINCE" --until "$NOW"' in text
     assert "DELIVERED=1" in text
@@ -76,6 +90,7 @@ def test_rotated_script_backup_keeps_0700(
     fake_exec: Any, paths: dict[str, Path], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(alert, "confirm_once", lambda plan: True)
+    _mock_ssh_ports(fake_exec)
     paths["script"].parent.mkdir(parents=True)
     paths["script"].write_text("WEBHOOK_URL='https://old.example/x'\n", encoding="utf-8")
     paths["script"].chmod(0o644)  # e.g. an older, world-readable install
@@ -105,6 +120,7 @@ def test_verify_fails_when_timer_inactive(
     fake_exec: Any, paths: dict[str, Path], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(alert, "confirm_once", lambda plan: True)
+    _mock_ssh_ports(fake_exec)
     fake_exec.responses.append(("systemctl is-active lhm-alert.timer", 3, "inactive\n", ""))
     results = alert.apply_alert(Runner(exec_fn=fake_exec), webhook="https://hooks.example/x")
     assert results[-1].status is Status.FAIL
@@ -114,6 +130,7 @@ def test_verify_fails_when_timer_active_but_disabled(
     fake_exec: Any, paths: dict[str, Path], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(alert, "confirm_once", lambda plan: True)
+    _mock_ssh_ports(fake_exec)
     fake_exec.responses.append(("systemctl is-active lhm-alert.timer", 0, "active\n", ""))
     fake_exec.responses.append(("systemctl is-enabled lhm-alert.timer", 1, "disabled\n", ""))
     results = alert.apply_alert(Runner(exec_fn=fake_exec), webhook="https://hooks.example/x")
@@ -122,6 +139,48 @@ def test_verify_fails_when_timer_active_but_disabled(
     ok, detail = checkers.check_alert(Runner(exec_fn=fake_exec))
     assert ok is False
     assert "not enabled" in detail
+
+
+def test_verify_and_check_reject_runtime_enabled_timer(
+    fake_exec: Any, paths: dict[str, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(alert, "confirm_once", lambda plan: True)
+    _mock_ssh_ports(fake_exec)
+    fake_exec.responses.extend(
+        [
+            ("systemctl is-active lhm-alert.timer", 0, "active\n", ""),
+            ("systemctl is-enabled lhm-alert.timer", 0, "enabled-runtime\n", ""),
+        ]
+    )
+    results = alert.apply_alert(Runner(exec_fn=fake_exec), webhook="https://hooks.example/x")
+    assert results[-1].status is Status.FAIL
+    assert "not enabled" in results[-1].detail
+    ok, detail = checkers.check_alert(Runner(exec_fn=fake_exec))
+    assert ok is False
+    assert "not enabled" in detail
+
+
+def test_apply_fails_closed_preserving_existing_port_when_ssh_probe_fails(
+    fake_exec: Any, paths: dict[str, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(alert, "confirm_once", lambda plan: True)
+    paths["script"].parent.mkdir(parents=True)
+    original = alert.desired_script("https://hooks.example/ok", ssh_port="2222")
+    paths["script"].write_text(original, encoding="utf-8")
+    paths["script"].chmod(0o700)
+    # SSH probe unavailable (neither socket nor ss nor sshd -T gives ports).
+    fake_exec.responses.extend(
+        [
+            ("systemctl is-active ssh.socket", 1, "", "bus error"),
+            ("systemctl is-active sshd.socket", 1, "", "bus error"),
+            ("ss -tlnp", 127, "", "not found"),
+            ("sshd -T", 127, "", "not found"),
+        ]
+    )
+    results = alert.apply_alert(Runner(exec_fn=fake_exec), webhook="https://hooks.example/ok")
+    assert results[0].status is Status.FAIL
+    assert "SSH port" in results[0].detail
+    assert paths["script"].read_text(encoding="utf-8") == original
 
 
 def test_dry_run_writes_nothing(fake_exec: Any, paths: dict[str, Path]) -> None:
@@ -152,6 +211,7 @@ def test_verbose_install_hides_the_webhook_script(
     from lhm.core import colors
 
     monkeypatch.setattr(alert, "confirm_once", lambda plan: True)
+    _mock_ssh_ports(fake_exec)
     colors.configure("always", verbose=True)
     stream = io.StringIO()
     colors.set_output(stream)
@@ -170,6 +230,7 @@ def test_verbose_script_backup_hides_the_old_webhook(
     from lhm.core import colors
 
     monkeypatch.setattr(alert, "confirm_once", lambda plan: True)
+    _mock_ssh_ports(fake_exec)
     paths["script"].parent.mkdir(parents=True)
     paths["script"].write_text("WEBHOOK_URL='https://old.example/oldtok'\n", encoding="utf-8")
     colors.configure("always", verbose=True)
@@ -194,6 +255,7 @@ def test_rendered_alert_script_python_compiles_and_sends_payload(
     from contextlib import nullcontext
 
     monkeypatch.setattr(alert, "confirm_once", lambda plan: True)
+    _mock_ssh_ports(fake_exec)
     alert.apply_alert(Runner(exec_fn=fake_exec), webhook="https://hooks.example/services/ok")
     text = paths["script"].read_text(encoding="utf-8")
     match = re.search(r"<<'PY'[^\n]*\n(.*?)\nPY\n", text, re.DOTALL)
@@ -227,16 +289,9 @@ def test_alert_uses_detected_custom_and_multi_ssh_ports(
     fake_exec: Any, paths: dict[str, Path], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(alert, "confirm_once", lambda plan: True)
-    ss_out = (
-        "State  Recv-Q Send-Q Local Address:Port  Peer Address:Port Process\n"
-        'LISTEN 0 128 0.0.0.0:22 0.0.0.0:* users:(("sshd",pid=1,fd=3))\n'
-        'LISTEN 0 128 0.0.0.0:2222 0.0.0.0:* users:(("sshd",pid=1,fd=4))\n'
-    )
+    _mock_ssh_ports(fake_exec, (22, 2222))
     fake_exec.responses.extend(
         [
-            ("systemctl is-active ssh.socket", 3, "inactive\n", ""),
-            ("systemctl is-active sshd.socket", 3, "inactive\n", ""),
-            ("ss -tlnp", 0, ss_out, ""),
             ("systemctl is-active lhm-alert.timer", 0, "active\n", ""),
             ("systemctl is-enabled lhm-alert.timer", 0, "enabled\n", ""),
         ]
@@ -252,6 +307,7 @@ def test_permission_drift_and_symlink_handling(
     fake_exec: Any, paths: dict[str, Path], monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     monkeypatch.setattr(alert, "confirm_once", lambda plan: True)
+    _mock_ssh_ports(fake_exec)
     paths["script"].parent.mkdir(parents=True)
     paths["script"].write_text(
         alert.desired_script("https://hooks.example/ok"), encoding="utf-8"
@@ -293,6 +349,10 @@ def test_read_webhook_file_enforces_trust_and_redacts(tmp_path: Path) -> None:
     secret_file.chmod(0o600)
     assert alert.read_webhook_file(secret_file) == "https://hooks.example/supersecret"
 
+    # Double-slash path rejected cleanly as WebhookError (R3).
+    with pytest.raises(alert.WebhookError, match="canonical absolute"):
+        alert.read_webhook_file("//var/example")
+
     # Too-permissive mode refused.
     secret_file.chmod(0o644)
     with pytest.raises(alert.WebhookError, match="chmod 600"):
@@ -329,15 +389,18 @@ def test_read_webhook_file_enforces_trust_and_redacts(tmp_path: Path) -> None:
         alert.read_webhook_file(raw)
 
 
+@pytest.mark.parametrize("unit_mode", [0o644, 0o664])
 def test_invalid_utf8_script_returns_unknown_and_fails_apply(
-    fake_exec: Any, paths: dict[str, Path]
+    unit_mode: int, fake_exec: Any, paths: dict[str, Path]
 ) -> None:
     paths["script"].parent.mkdir(parents=True)
     paths["script"].write_bytes(b"\xff\xfe")
     paths["script"].chmod(0o700)
     paths["timer"].parent.mkdir(parents=True)
     paths["timer"].write_text(alert.desired_timer(), encoding="utf-8")
+    paths["timer"].chmod(unit_mode)
     paths["service"].write_text(alert.desired_service(), encoding="utf-8")
+    paths["service"].chmod(unit_mode)
     fake_exec.responses.extend(
         [
             ("systemctl is-active lhm-alert.timer", 0, "active\n", ""),
@@ -347,6 +410,8 @@ def test_invalid_utf8_script_returns_unknown_and_fails_apply(
     ok, detail = checkers.check_alert(Runner(exec_fn=fake_exec))
     assert ok is None
     assert "unreadable" in detail
+    if unit_mode == 0o664:
+        assert "mode/owner" in detail
     results = alert.apply_alert(Runner(exec_fn=fake_exec), webhook="https://hooks.example/ok")
     assert results[0].status is Status.FAIL
     assert "UTF-8" in results[0].detail

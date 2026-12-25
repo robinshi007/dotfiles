@@ -277,7 +277,12 @@ def test_updates_policy_status_for_query_and_check(
     reason = "private apt-daily runtime unverified; retry as root"
     if current is None:
         state["apt_policy_error"] = reason
-    fake_exec.responses.append(("ufw status verbose", 0, "Status: inactive\n", ""))
+    fake_exec.responses.extend(
+        [
+            ("ufw status verbose", 0, "Status: inactive\n", ""),
+            ("systemctl show -p LoadState", 0, "not-found\n", ""),
+        ]
+    )
     monkeypatch.setattr(updates, "inspect", lambda _runner: state)
     monkeypatch.setattr(cli, "Runner", _runner_factory(fake_exec))
 

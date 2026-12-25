@@ -123,6 +123,53 @@ append_bash_local() {
     printf '%s\n' "$content" >> ~/.bash_local
 }
 
+validate_uv_python_block() {
+    local marker='# precheck uv python:'
+    if [[ ! -f ~/.bash_local ]] || ! grep -qs "^${marker}" ~/.bash_local; then
+        return 0
+    fi
+    local rc=0
+    awk '
+        /^# precheck uv python:/ {
+            markers++
+            if (markers > 1) { err = "duplicate"; exit 2 }
+            expect_path = 1
+            next
+        }
+        expect_path {
+            if ($0 !~ /^export PATH="[^":]*(\/uv\/python\/|cpython-)[^":]*:\$PATH"$/) {
+                err = "unrecognized"
+                exit 3
+            }
+            expect_path = 0
+            next
+        }
+        END {
+            if (err != "") exit (err == "duplicate" ? 2 : 3)
+            if (expect_path) exit 4
+        }
+    ' ~/.bash_local || rc=$?
+    case "$rc" in
+        0) return 0 ;;
+        2)
+            error "Multiple '${marker}' markers found in ~/.bash_local; fix manually (file left unchanged)."
+            return 1
+            ;;
+        3)
+            error "Line after '${marker}' in ~/.bash_local is not a single managed uv python PATH export; fix manually (file left unchanged)."
+            return 1
+            ;;
+        4)
+            error "Orphan '${marker}' marker at end of ~/.bash_local; fix manually (file left unchanged)."
+            return 1
+            ;;
+        *)
+            error "Failed to validate ~/.bash_local (rc=$rc); file left unchanged."
+            return 1
+            ;;
+    esac
+}
+
 update_uv_python_path() {
     local export_line=$1
     local marker='# precheck uv python:'
@@ -131,6 +178,7 @@ update_uv_python_path() {
         append_bash_local "$(printf '# precheck uv python: default to uv-managed python\n%s' "$export_line")"
         return 0
     fi
+    validate_uv_python_block || return 1
     local tmp_local rc=0
     tmp_local=$(mktemp "${HOME}/.bash_local.XXXXXX")
     awk -v line="$export_line" '
@@ -142,7 +190,7 @@ update_uv_python_path() {
             next
         }
         expect_path {
-            if ($0 !~ /^export PATH="[^"]*(\/uv\/python\/|cpython-)[^"]*:\$PATH"$/) {
+            if ($0 !~ /^export PATH="[^":]*(\/uv\/python\/|cpython-)[^":]*:\$PATH"$/) {
                 err = "unrecognized"
                 exit 3
             }
@@ -173,7 +221,7 @@ update_uv_python_path() {
             ;;
         3)
             rm -f -- "$tmp_local"
-            error "Line after '${marker}' in ~/.bash_local is not a managed uv python PATH export; fix manually (file left unchanged)."
+            error "Line after '${marker}' in ~/.bash_local is not a single managed uv python PATH export; fix manually (file left unchanged)."
             return 1
             ;;
         4)
@@ -208,6 +256,7 @@ fi
 
 if ((APPLY)); then
     info "Apply mode (-r): will create/install (update/delete: $( ((ASSUME_YES)) && echo auto-yes || echo ask ))"
+    validate_uv_python_block || exit 1
 else
     info "Check-only mode. Re-run with -r to apply, add -y to skip prompts."
     exit 0
@@ -260,25 +309,40 @@ latest_rc=0
 latest=$(uv_list_pythons installed | tail -1) || latest_rc=$?
 fresh_rc=0
 fresh=$(uv_list_pythons available | tail -1) || fresh_rc=$?
+target_py=""
 if ((latest_rc != 0)); then
     warn "Could not query uv-managed installed pythons; skipping python update check"
 elif [[ -z "$latest" ]]; then
-    info "Installing latest cpython via uv..."
-    uv python install
+    if ((fresh_rc == 0)) && [[ -n "$fresh" ]]; then
+        info "Installing cpython ${fresh} via uv..."
+        uv python install "$fresh"
+        target_py=$fresh
+    else
+        info "Installing latest cpython via uv..."
+        uv python install
+    fi
 elif ((fresh_rc != 0)) || [[ -z "$fresh" ]]; then
     warn "Could not query available uv python versions (installed: $latest)"
+    target_py=$latest
 elif [[ "$fresh" != "$latest" && "$(printf '%s\n%s\n' "$latest" "$fresh" | sort -V | tail -1)" == "$fresh" ]]; then
     # an even newer stable release exists: that's an update -> ask
     if confirm "Newer python than ${latest} available (${fresh}). Install it?"; then
-        uv python install
+        uv python install "$fresh"
+        target_py=$fresh
     else
         info "Skipped: newer python"
+        target_py=$latest
     fi
 else
     info "OK: python $latest (latest available) already installed"
+    target_py=$latest
 fi
 
-default_py=$(uv python find --managed-python 2>/dev/null || true)
+if [[ -n "$target_py" ]]; then
+    default_py=$(uv python find --managed-python "$target_py" 2>/dev/null || true)
+else
+    default_py=$(uv python find --managed-python 2>/dev/null || true)
+fi
 if [[ -n "$default_py" && -f "$default_py" ]]; then
     py_dir=$(dirname "$default_py")
     export_line="export PATH=\"${py_dir}:\$PATH\""

@@ -50,10 +50,6 @@ def _read_conf_state() -> tuple[str | None, str | None]:
         return None, f"{SYSCTL_DROPIN} unreadable: {exc.strerror or exc}"
 
 
-def _read_conf() -> str | None:
-    content, _ = _read_conf_state()
-    return content
-
 
 def read_value(runner: Runner, key: str) -> str | None:
     """Read one live kernel setting via ``sysctl -n``."""

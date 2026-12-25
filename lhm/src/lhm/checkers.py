@@ -153,6 +153,8 @@ def check_fail2ban(runner: Runner) -> tuple[bool | None, str]:
     ssh_ports = state.get("ssh_ports")
     jail_ports = state.get("sshd_jail_ports")
     action_ports = state.get("sshd_action_ports")
+    nft_state = state.get("sshd_nft_state")
+    nft_ports = state.get("sshd_nft_ports")
     if ssh_ports is None:
         unknown.append("effective SSH ports unverifiable")
     else:
@@ -161,13 +163,29 @@ def check_fail2ban(runner: Runner) -> tuple[bool | None, str]:
         if jail_ports is not None and not want_ports.issubset(jail_ports):
             have_str = ",".join(str(p) for p in jail_ports)
             problems.append(f"sshd jail port(s) {have_str} do not cover SSH port(s) {want_str}")
-        if state["active"] is True:
-            if action_ports is None:
-                unknown.append("live sshd ban action port unverifiable")
-            elif not want_ports.issubset(action_ports):
-                live_str = ",".join(str(p) for p in action_ports)
+    if state["active"] is True:
+        if action_ports is None:
+            unknown.append("live sshd ban action port unverifiable")
+        elif not action_ports:
+            problems.append("live sshd jail has no ban actions loaded")
+        elif ssh_ports is not None and not set(ssh_ports).issubset(action_ports):
+            live_str = ",".join(str(p) for p in action_ports)
+            want_str = ",".join(str(p) for p in ssh_ports)
+            problems.append(
+                f"live sshd ban action port(s) {live_str} do not cover SSH port(s) {want_str}"
+            )
+        if nft_state == "mismatch":
+            problems.append(
+                "sshd has active ban(s) but no nftables rule in inet f2b-table f2b-chain"
+            )
+        elif nft_state == "unverified":
+            unknown.append("nftables f2b-table/f2b-chain state unverifiable")
+        elif nft_state == "verified" and ssh_ports is not None:
+            if not set(ssh_ports).issubset(nft_ports or ()):
+                nft_str = ",".join(str(p) for p in (nft_ports or ())) or "none"
+                want_str = ",".join(str(p) for p in ssh_ports)
                 problems.append(
-                    f"live sshd ban action port(s) {live_str} do not cover SSH port(s) {want_str}"
+                    f"nftables sshd rule port(s) {nft_str} do not cover SSH port(s) {want_str}"
                 )
     if state["caddy_enabled"] and not state["caddy_filter_present"]:
         if state["caddy_filter_present"] is None:
@@ -197,7 +215,8 @@ def check_sysctl() -> tuple[bool | None, str]:
     state = sysctl_module.inspect()
     problems: list[str] = []
     unknown: list[str] = []
-    if state["dropin_current"] is None:
+    config_unreadable = state["dropin_current"] is None
+    if config_unreadable:
         unknown.append("99-lhm.conf unreadable or invalid UTF-8")
     elif not state["dropin_current"]:
         problems.append("99-lhm.conf missing or differs")
@@ -206,6 +225,8 @@ def check_sysctl() -> tuple[bool | None, str]:
             unknown.append(f"{key}=unavailable")
         elif spec["current"] != spec["want"]:
             problems.append(f"{key}={spec['current']}")
+    if config_unreadable:
+        return None, ", ".join(unknown + problems)
     if problems:
         return False, ", ".join(problems + unknown)
     if unknown:
@@ -218,6 +239,7 @@ def check_sandbox(runner: Runner) -> tuple[bool | None, str]:
     problems: list[str] = []
     unknown: list[str] = []
     installed_services: list[str] = []
+    config_unreadable = False
     for service, spec in state.items():
         inst = spec.get("installed")
         if inst is None:
@@ -227,14 +249,18 @@ def check_sandbox(runner: Runner) -> tuple[bool | None, str]:
             continue
         installed_services.append(service)
         if spec["current"] is None:
+            config_unreadable = True
             unknown.append(f"{service} drop-in unreadable")
         elif not spec["current"]:
             problems.append(f"{service} drop-in missing or differs")
         pending = spec.get("activation_pending")
         if pending is None:
+            config_unreadable = True
             unknown.append(f"{service} activation state unverifiable")
         elif pending:
             problems.append(f"{service} activation pending")
+    if config_unreadable:
+        return None, ", ".join(unknown + problems)
     if problems:
         return False, ", ".join(problems + unknown)
     if unknown:
@@ -294,6 +320,7 @@ def check_audit(runner: Runner) -> tuple[bool | None, str]:
     state = audit_module.inspect(runner)
     problems: list[str] = []
     unknown: list[str] = []
+    config_unreadable = state["rules_current"] is None
     if state["installed"] is None:
         unknown.append("package status unverifiable")
     elif not state["installed"]:
@@ -302,7 +329,7 @@ def check_audit(runner: Runner) -> tuple[bool | None, str]:
         unknown.append("auditd status unverifiable")
     elif not state["active"]:
         problems.append("auditd not active")
-    if state["rules_current"] is None:
+    if config_unreadable:
         unknown.append("99-lhm.rules unreadable")
     elif not state["rules_current"]:
         problems.append("99-lhm.rules missing or differs")
@@ -314,6 +341,8 @@ def check_audit(runner: Runner) -> tuple[bool | None, str]:
         unknown.append("live kernel audit rules unverifiable")
     elif not state["live_rules_match"]:
         problems.append("live kernel audit rules missing or differ")
+    if config_unreadable:
+        return None, ", ".join(unknown + problems)
     if problems:
         return False, ", ".join(problems + unknown)
     if unknown:
@@ -323,16 +352,19 @@ def check_audit(runner: Runner) -> tuple[bool | None, str]:
 
 def _check_timer_module(
     state: dict[str, object], *, label: str
-) -> tuple[list[str], list[str]]:
+) -> tuple[list[str], list[str], bool]:
     problems: list[str] = []
     unknown: list[str] = []
+    config_unreadable = False
     if state["script_present"] is None:
+        config_unreadable = True
         unknown.append(f"{label} script unreadable")
     elif not state["script_present"]:
         problems.append(f"{label} script missing")
     elif state.get("script_metadata_ok") is False:
         problems.append(f"{label} script mode/owner differs")
     if state["timer_present"] is None or state["service_present"] is None:
+        config_unreadable = True
         unknown.append("systemd units unreadable")
     elif not (state["timer_present"] and state["service_present"]):
         problems.append("systemd units missing")
@@ -348,12 +380,12 @@ def _check_timer_module(
         unknown.append("timer enabled state unverifiable")
     elif not state["enabled"]:
         problems.append("timer not enabled")
-    return problems, unknown
+    return problems, unknown, config_unreadable
 
 
 def check_alert(runner: Runner) -> tuple[bool | None, str]:
     state = alert_module.inspect(runner)
-    problems, unknown = _check_timer_module(state, label="alert")
+    problems, unknown, config_unreadable = _check_timer_module(state, label="alert")
     if state["script_present"] is True:
         ssh_ports = state.get("ssh_ports")
         script_port = state.get("script_ssh_port")
@@ -363,6 +395,8 @@ def check_alert(runner: Runner) -> tuple[bool | None, str]:
             want = ",".join(str(p) for p in ssh_ports)
             if script_port != want:
                 problems.append(f"alert SSH port {script_port or 'missing'} differs from {want}")
+    if config_unreadable:
+        return None, ", ".join(unknown + problems)
     if problems:
         return False, ", ".join(problems + unknown)
     if unknown:
@@ -372,7 +406,9 @@ def check_alert(runner: Runner) -> tuple[bool | None, str]:
 
 def check_backup(runner: Runner) -> tuple[bool | None, str]:
     state = backup_module.inspect(runner)
-    problems, unknown = _check_timer_module(state, label="backup")
+    problems, unknown, config_unreadable = _check_timer_module(state, label="backup")
+    if config_unreadable:
+        return None, ", ".join(unknown + problems)
     if problems:
         return False, ", ".join(problems + unknown)
     if unknown:

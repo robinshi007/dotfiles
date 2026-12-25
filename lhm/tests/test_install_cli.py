@@ -390,6 +390,30 @@ def test_refuses_uncommitted_script_migration_and_symlink(install: Install) -> N
     assert not (install.cwd / "sudo-called").exists()
 
 
+@pytest.mark.parametrize(
+    ("kind", "expected_error"),
+    [
+        ("missing", "missing required files"),
+        ("symlink", "unexpected file"),
+    ],
+)
+def test_refuses_missing_or_symlinked_build_constraints(
+    install: Install, kind: str, expected_error: str
+) -> None:
+    constraints = install.repo / "lhm/build-constraints.txt"
+    constraints.unlink()
+    if kind == "symlink":
+        external = install.tmp / "external-constraints.txt"
+        external.write_text("hatchling==1.33.0 --hash=sha256:0\n")
+        constraints.symlink_to(external)
+    install.commit()
+    result = install.run("--dry-run")
+    assert result.returncode != 0
+    assert expected_error in result.stderr
+    assert not (install.cwd / "built-digest").exists()
+    assert not (install.cwd / "sudo-called").exists()
+
+
 def test_tty_refusal_does_not_use_sudo(install: Install) -> None:
     code, output = install.confirm(b"n\n")
     assert code == 3 and "Aborted" in output

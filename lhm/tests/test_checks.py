@@ -114,6 +114,36 @@ def test_probe_service_missing_unit_is_unknown(fake_exec: Any) -> None:
     assert state.enabled is None
 
 
+@pytest.mark.parametrize(
+    ("rc", "out", "persistent_expected", "generic_expected"),
+    [
+        (0, "enabled\n", True, True),
+        (0, "enabled-runtime\n", False, True),
+        (1, "disabled\n", False, False),
+        (0, "static\n", False, True),
+    ],
+)
+def test_probe_service_require_persistent_enable(
+    fake_exec: Any,
+    rc: int,
+    out: str,
+    persistent_expected: bool,
+    generic_expected: bool,
+) -> None:
+    fake_exec.responses.extend(
+        [
+            ("systemctl is-active lhm-alert.timer", 0, "active\n", ""),
+            ("systemctl is-enabled lhm-alert.timer", rc, out, ""),
+        ]
+    )
+    runner = Runner(exec_fn=fake_exec)
+    strict = checks.probe_service(runner, "lhm-alert.timer", require_persistent_enable=True)
+    generic = checks.probe_service(runner, "lhm-alert.timer")
+    assert strict.active is True
+    assert strict.enabled is persistent_expected
+    assert generic.enabled is generic_expected
+
+
 def test_sshd_effective_config_uses_sshd_t(fake_exec: Any) -> None:
     fake_exec.responses.append(("sshd -T", 0, SSHD_T, ""))
     config = checks.sshd_effective_config(Runner(exec_fn=fake_exec))

@@ -9,7 +9,40 @@ from lhm.core.report import Status
 from lhm.core.runner import Runner
 from lhm.modules import audit
 
-LIVE_RULES = "\n".join(f"-w {marker} -k {marker}" for marker in audit.REQUIRED_LIVE_MARKERS) + "\n"
+# Independent realistic `auditctl -l` sample matching Debian/Ubuntu kernel output
+# (stripped trailing slashes, /run/utmp, exit,always, numeric auid!=-1, -F key=).
+LIVE_RULES = (
+    """\
+-w /var/log/faillog -p wa -k logins
+-w /var/log/lastlog -p wa -k logins
+-w /run/utmp -p wa -k session
+-w /var/log/btmp -p wa -k logins
+-w /etc/group -p wa -k identity
+-w /etc/passwd -p wa -k identity
+-w /etc/gshadow -p wa -k identity
+-w /etc/shadow -p wa -k identity
+-w /etc/sudoers -p wa -k scope
+-w /etc/sudoers.d -p wa -k scope
+-w /etc/cron.d -p wa -k cron
+-w /etc/cron.daily -p wa -k cron
+-w /etc/cron.hourly -p wa -k cron
+-w /etc/cron.weekly -p wa -k cron
+-w /etc/cron.monthly -p wa -k cron
+-w /etc/ssh/sshd_config -p wa -k sshd
+-w /etc/ssh/sshd_config.d -p wa -k sshd
+-w /etc/systemd/system -p wa -k systemd
+-w /etc/systemd/system.conf.d -p wa -k systemd
+-w /etc/audit -p wa -k auditconfig
+-w /etc/nftables.conf -p wa -k firewall
+-w /etc/ufw -p wa -k firewall
+"""
+    "-a exit,always -F arch=b64 -S init_module,finit_module,delete_module "
+    "-F auid>=1000 -F auid!=-1 -F key=modules\n"
+    "-a exit,always -F arch=b64 -S execve -F euid=0 "
+    "-F auid>=1000 -F auid!=4294967295 -F key=root-cmd\n"
+    "-a exit,always -F arch=b32 -S execve -F euid=0 "
+    "-F auid>=1000 -F auid!=-1 -F key=root-cmd\n"
+)
 
 
 @pytest.fixture
@@ -193,6 +226,84 @@ def test_immutable_mismatch_refuses_blind_reload(
     assert not any(call == ["augenrules", "--load"] for call in fake_exec.calls)
 
 
+@pytest.mark.parametrize(
+    "mutation",
+    [
+        "drop_shadow_and_firewall",
+        "weaken_shadow_perm",
+        "drop_b32_on_x86",
+        "add_filter_to_watch",
+    ],
+)
+def test_structured_audit_verification_catches_missing_or_altered_rules(
+    mutation: str,
+    fake_exec: Any,
+    rules: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(audit.platform, "machine", lambda: "x86_64")
+    lines = LIVE_RULES.splitlines()
+    if mutation == "drop_shadow_and_firewall":
+        mutated = "\n".join(
+            line for line in lines if "/etc/shadow" not in line and "-k firewall" not in line
+        )
+    elif mutation == "weaken_shadow_perm":
+        mutated = LIVE_RULES.replace(
+            "-w /etc/shadow -p wa -k identity", "-w /etc/shadow -p r -k identity"
+        )
+    elif mutation == "drop_b32_on_x86":
+        mutated = "\n".join(line for line in lines if "arch=b32" not in line)
+    else:
+        mutated = LIVE_RULES.replace(
+            "-w /etc/shadow -p wa -k identity",
+            "-a always,exit -S all -F path=/etc/shadow -F perm=wa -F auid>=1000 -F key=identity",
+        )
+    rules.parent.mkdir(parents=True)
+    rules.write_text(audit.desired_rules(), encoding="utf-8")
+    _active(fake_exec)
+    fake_exec.responses.append(("augenrules --check", 0, "", ""))
+    fake_exec.responses.append(("auditctl -s", 0, "enabled 2\n", ""))
+    fake_exec.responses.append(("auditctl -l", 0, mutated + "\n", ""))
+
+    assert audit.live_rules_match_text(mutated, machine="x86_64") is False
+    # Locked immutable with mismatched live rules -> refuses reload with reboot hint.
+    results = audit.apply_audit(Runner(exec_fn=fake_exec))
+    assert results[0].status is Status.FAIL
+    assert "reboot" in results[0].detail
+    assert not any(call == ["augenrules", "--load"] for call in fake_exec.calls)
+    ok, detail = checkers.check_audit(Runner(exec_fn=fake_exec))
+    assert ok is False
+    assert "live kernel audit rules" in detail
+
+
+def test_audit4_watch_format_and_non_x86_b32_handling() -> None:
+    audit4 = LIVE_RULES.replace(
+        "-w /etc/shadow -p wa -k identity",
+        "-a always,exit -S all -F path=/etc/shadow -F perm=wa -F key=identity",
+    ).replace(
+        "-w /etc/ufw -p wa -k firewall",
+        "-a always,exit -S all -F dir=/etc/ufw -F perm=wa -F key=firewall",
+    )
+    assert audit.live_rules_match_text(audit4, machine="x86_64") is True
+    without_b32 = "\n".join(
+        line for line in LIVE_RULES.splitlines() if "arch=b32" not in line
+    )
+    assert audit.live_rules_match_text(without_b32, machine="x86_64") is False
+    assert audit.live_rules_match_text(without_b32, machine="aarch64") is True
+
+
+def test_unsupported_auditctl_output_is_unverified(fake_exec: Any, rules: Path) -> None:
+    rules.parent.mkdir(parents=True)
+    rules.write_text(audit.desired_rules(), encoding="utf-8")
+    _active(fake_exec)
+    fake_exec.responses.append(("auditctl -s", 0, "enabled 2\n", ""))
+    fake_exec.responses.append(("auditctl -l", 0, "LIST_RULES: unsupported kernel output\n", ""))
+    assert audit.live_rules_match_text("LIST_RULES: unsupported kernel output\n") is None
+    ok, detail = checkers.check_audit(Runner(exec_fn=fake_exec))
+    assert ok is None
+    assert "unverifiable" in detail
+
+
 def test_check_audit_returns_unknown_when_auditctl_unverifiable(
     fake_exec: Any, rules: Path
 ) -> None:
@@ -206,17 +317,39 @@ def test_check_audit_returns_unknown_when_auditctl_unverifiable(
     assert "unverifiable" in detail
 
 
+@pytest.mark.parametrize("enabled_val", ["2", "1"])
 def test_invalid_utf8_rules_file_returns_unknown_and_fails_apply(
-    fake_exec: Any, rules: Path
+    enabled_val: str, fake_exec: Any, rules: Path
 ) -> None:
     rules.parent.mkdir(parents=True)
     rules.write_bytes(b"\xff\xfe")
     _active(fake_exec)
-    fake_exec.responses.append(("auditctl -s", 0, "enabled 2\n", ""))
+    fake_exec.responses.append(("auditctl -s", 0, f"enabled {enabled_val}\n", ""))
     fake_exec.responses.append(("auditctl -l", 0, LIVE_RULES, ""))
     ok, detail = checkers.check_audit(Runner(exec_fn=fake_exec))
     assert ok is None
     assert "unreadable" in detail
+    if enabled_val == "1":
+        assert "not immutable" in detail
     results = audit.apply_audit(Runner(exec_fn=fake_exec))
     assert results[0].status is Status.FAIL
     assert "UTF-8" in results[0].detail
+
+
+def test_never_exit_watch_rule_does_not_satisfy_required_watch(
+    fake_exec: Any, rules: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(audit.platform, "machine", lambda: "x86_64")
+    rules.parent.mkdir(parents=True)
+    rules.write_text(audit.desired_rules(), encoding="utf-8")
+    _active(fake_exec)
+    fake_exec.responses.append(("auditctl -s", 0, "enabled 2\n", ""))
+    mutated = LIVE_RULES.replace(
+        "-w /etc/shadow -p wa -k identity",
+        "-a never,exit -S all -F path=/etc/shadow -F perm=wa -F key=identity",
+    )
+    assert mutated != LIVE_RULES
+    fake_exec.responses.append(("auditctl -l", 0, mutated, ""))
+    ok, detail = checkers.check_audit(Runner(exec_fn=fake_exec))
+    assert ok is False
+    assert "live kernel audit rules" in detail

@@ -190,3 +190,5 @@ Linux 全量 pytest：**4,810 通过、13 失败、46 跳过**。其中 3 个失
 **未验证范围**：按风险复审，未逐行重审全部未变更源码、个人工具配置（含 `opencode.jsonc`）、外部插件或所有测试夹具。未运行特权 Docker/VM、Ubuntu 26.04、在线安装升级、真实 SSH 断连恢复、内核审计加载、真实封禁、外部 Webhook 投递、生产数据恢复或 WAF/Docker 生产部署。
 
 **复审后文档更新**：已更正初审报告的修复状态，并同步 README、设计及集成测试说明，包括 R15 的权限提示。以上结果和行号仍对应 `0d96710`；本次文档更新未修改实现或测试。
+
+**后续修复状态（2026-12-25，基于 `428d621` 之后提交）**：本报告全部 16 项发现（`R1`–`R14`、`R16`；`R15` 已于 `428d621` 修复）均已完成源码修复、对应单元/Shell/集成场景（含 `04_fail2ban.sh` 与 `07_sandbox_logging_alert_backup.sh`）回归测试补齐，并同步更新 `README.md`、`lhm/README.md`、`lhm/DESIGN.md` 与 `lhm/integration/README.md`。当前 Windows + WSL Debian 环境已完成 `ruff check`、`py_compile`、`git diff --check`、可模拟 Python 单元测试子集、`bash -n` / `dash -n`、`test_dot_sync.sh`、`test_precheck.sh` 及 `lhm-backup.sh` / `lhm-alert.sh` / `install-cli.sh` / `04_fail2ban.sh` 关键路径的隔离实测；**Linux 目标机全量 `pytest` 与特权 Docker/VM 集成测试尚未重跑**，在完成这两项实机复验前仍不建议将 `lhm apply all` 用于无人值守生产部署。以上原文发现、统计与行号保持 `0d96710` 基线不变。

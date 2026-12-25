@@ -63,7 +63,9 @@ def _probe(runner: Runner, cmd: list[str]) -> tuple[bool, str]:
     return result.ok, result.stdout
 
 
-def probe_service(runner: Runner, name: str) -> ServiceState:
+def probe_service(
+    runner: Runner, name: str, *, require_persistent_enable: bool = False
+) -> ServiceState:
     active_ok, active_out = _probe(runner, ["systemctl", "is-active", name])
     enabled_ok, enabled_out = _probe(runner, ["systemctl", "is-enabled", name])
 
@@ -71,10 +73,26 @@ def probe_service(runner: Runner, name: str) -> ServiceState:
     if active_ok or active_out.strip() in {"inactive", "failed", "unknown"}:
         active = active_out.strip() == "active"
     enabled: bool | None = None
-    if enabled_ok:
+    enabled_state = enabled_out.strip()
+    if require_persistent_enable:
+        if enabled_ok and enabled_state == "enabled":
+            enabled = True
+        elif enabled_state in {
+            "enabled-runtime",
+            "disabled",
+            "masked",
+            "masked-runtime",
+            "static",
+            "indirect",
+            "not-found",
+            "linked",
+            "linked-runtime",
+        }:
+            enabled = False
+    elif enabled_ok:
         # rc=0 also covers static/enabled-runtime/indirect units.
         enabled = True
-    elif enabled_out.strip() in {"disabled", "masked", "not-found"}:
+    elif enabled_state in {"disabled", "masked", "not-found"}:
         enabled = False
     return ServiceState(name=name, active=active, enabled=enabled)
 

@@ -12,6 +12,43 @@ if [ ! -f /etc/fail2ban/jail.local ]; then
 fi
 jail_local_before=$(sha256sum /etc/fail2ban/jail.local | cut -d' ' -f1)
 
+detect_ssh_ports() {
+    local ports=""
+    for unit in ssh.socket sshd.socket; do
+        if [ "$(systemctl is-active "$unit" 2>/dev/null || true)" = "active" ]; then
+            ports=$(systemctl show -p Listen --value "$unit" 2>/dev/null \
+                | grep -oE ':[0-9]+$' | tr -d ':' || true)
+            if [ -n "$ports" ]; then
+                printf '%s\n' "$ports" | sort -nu | paste -sd, -
+                return 0
+            fi
+        fi
+    done
+    if command -v ss >/dev/null 2>&1; then
+        ports=$(ss -tlnp 2>/dev/null | awk '/"sshd"/ {print $4}' \
+            | grep -oE ':[0-9]+$' | tr -d ':' || true)
+        if [ -n "$ports" ]; then
+            printf '%s\n' "$ports" | sort -nu | paste -sd, -
+            return 0
+        fi
+    fi
+    if command -v sshd >/dev/null 2>&1; then
+        ports=$(sshd -T 2>/dev/null | awk '$1 == "port" {print $2}' || true)
+        if [ -n "$ports" ]; then
+            printf '%s\n' "$ports" | sort -nu | paste -sd, -
+            return 0
+        fi
+    fi
+    return 1
+}
+
+expected_ssh_ports=$(detect_ssh_ports || true)
+if [ -n "$expected_ssh_ports" ]; then
+    ok "detected container SSH port(s): $expected_ssh_ports"
+else
+    fail "could not detect container SSH port(s)"
+fi
+
 run_lhm apply fail2ban
 expect_lhm_ok "apply fail2ban"
 
@@ -21,7 +58,7 @@ assert_eq "$(systemctl is-enabled fail2ban 2>&1)" "enabled" "fail2ban enabled"
 dropin=/etc/fail2ban/jail.d/99-lhm.local
 assert_file "$dropin" "jail.d/99-lhm.local written"
 jail=$(cat "$dropin")
-assert_contains "$jail" "port = 22345" "sshd jail uses port 22345"
+assert_contains "$jail" "port = $expected_ssh_ports" "sshd jail uses container SSH port(s) $expected_ssh_ports"
 assert_contains "$jail" "backend = systemd" "sshd jail uses the systemd backend"
 assert_contains "$jail" "mode = aggressive" "sshd jail uses aggressive mode"
 assert_contains "$jail" "maxretry = 3" "sshd jail maxretry 3"
@@ -84,8 +121,23 @@ if command -v nft >/dev/null 2>&1; then
     sleep 1
     banned=$(fail2ban-client status sshd 2>&1)
     assert_contains "$banned" "203.0.113.7" "banned IP listed by the jail"
-    ruleset=$(nft list ruleset 2>&1)
-    assert_contains "$ruleset" "f2b-table" "ban created the f2b nftables table"
+    ruleset=$(nft --numeric list chain inet f2b-table f2b-chain 2>&1)
+    assert_contains "$ruleset" "@addr-set-sshd" "ban created sshd rule in f2b-table"
+    sshd_rules=$(printf '%s\n' "$ruleset" | grep -E 'saddr @addr6?-set-sshd.*(reject|drop)' || true)
+    if [ -n "$sshd_rules" ]; then
+        ok "found sshd reject/drop rule(s) in f2b-chain"
+    else
+        fail "no sshd reject/drop rule found in f2b-chain"
+    fi
+    nft_ports=$(
+        printf '%s\n' "$sshd_rules" \
+            | grep -oE '(tcp|th) dport (\{[^}]+\}|[0-9]+)' \
+            | grep -oE '[0-9]+' \
+            | sort -nu \
+            | paste -sd, - || true
+    )
+    assert_eq "$nft_ports" "$expected_ssh_ports" \
+        "f2b-chain sshd dport(s) match container SSH port(s) ($expected_ssh_ports)"
     # Unban again so the jail is left clean for the log/state assertions.
     fail2ban-client set sshd unbanip 203.0.113.7 >/dev/null 2>&1 || true
 else

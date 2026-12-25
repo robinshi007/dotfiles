@@ -103,11 +103,6 @@ def _read_state(path: Path) -> tuple[str | None, str | None]:
         return None, f"{path} unreadable: {exc.strerror or exc}"
 
 
-def _read(path: Path) -> str | None:
-    content, _ = _read_state(path)
-    return content
-
-
 def _marker_present(service: str) -> bool | None:
     text, err = _read_state(pending_marker_path(service))
     if err is not None:
@@ -165,29 +160,48 @@ def _rollback_all(
     changes: dict[str, Path | None],
     restarted: set[str],
     failed_service: str | None = None,
+    preexisting_markers: set[str] | None = None,
 ) -> str:
-    """Restore every drop-in changed during this run and reload/restart affected units."""
+    """Restore every drop-in changed during this run and reload/restart affected units.
+
+    Activation markers are cleared only after drop-in restore, recovery
+    ``daemon-reload``, and any required recovery ``restart`` succeed.
+    """
     notes: list[str] = []
     rolled_back: list[str] = []
+    keep_markers = preexisting_markers or set()
     for svc, backup in changes.items():
         try:
             note = _rollback_dropin(svc, backup)
-            remove_file(pending_marker_path(svc), missing_ok=True)
             rolled_back.append(svc)
             notes.append(f"{unit_name(svc)}: {note}" if len(changes) > 1 else note)
         except OSError as exc:
             notes.append(f"{unit_name(svc)}: rollback failed ({exc})")
     if rolled_back:
-        runner.run(["systemctl", "daemon-reload"], check=False)
-        to_restart = [
+        reload_res = runner.run(["systemctl", "daemon-reload"], check=False)
+        if not reload_res.ok:
+            detail = f"recovery daemon-reload failed (rc={reload_res.returncode})"
+            if reload_res.stderr.strip():
+                detail += f": {reload_res.stderr.strip()}"
+            notes.append(f"{detail}; activation markers retained")
+            return "; ".join(notes)
+        to_restart = {
             svc for svc in rolled_back if svc in restarted or svc == failed_service
-        ]
-        for svc in to_restart:
-            retry = runner.run(["systemctl", "restart", unit_name(svc)], check=False)
-            if not retry.ok:
-                notes.append(
-                    f"{unit_name(svc)}: recovery restart failed; inspect service from the console"
-                )
+        }
+        for svc in rolled_back:
+            if svc in to_restart:
+                retry = runner.run(["systemctl", "restart", unit_name(svc)], check=False)
+                if not retry.ok:
+                    notes.append(
+                        f"{unit_name(svc)}: recovery restart failed "
+                        "(activation marker retained); inspect service from the console"
+                    )
+                    continue
+            if svc not in keep_markers:
+                try:
+                    remove_file(pending_marker_path(svc), missing_ok=True)
+                except OSError as exc:
+                    notes.append(f"{unit_name(svc)}: failed to clear activation marker ({exc})")
     return "; ".join(notes) if notes else "no drop-in change to undo"
 
 
@@ -217,6 +231,7 @@ def apply_sandbox(runner: Runner, *, services: Sequence[str] = ()) -> list[StepR
 
     pending_write: list[str] = []
     pending_activate: list[str] = []
+    preexisting_markers: set[str] = set()
     for service in usable:
         content, err = _read_state(dropin_path(service))
         if err is not None:
@@ -230,11 +245,21 @@ def apply_sandbox(runner: Runner, *, services: Sequence[str] = ()) -> list[StepR
                     f"activation marker unreadable: {pending_marker_path(service)}",
                 )
             ]
+        if marker:
+            preexisting_markers.add(service)
         needs_write = content != desired_dropin(service)
-        needs_reload = False if runner.dry_run else (_needs_reload(runner, service) is True)
+        reload_state = False if runner.dry_run else _needs_reload(runner, service)
+        if reload_state is None:
+            return [
+                StepResult(
+                    "sandbox",
+                    Status.FAIL,
+                    f"cannot determine NeedDaemonReload for {unit_name(service)}",
+                )
+            ]
         if needs_write:
             pending_write.append(service)
-        if needs_write or marker or needs_reload:
+        if needs_write or marker or reload_state:
             pending_activate.append(service)
 
     for service in missing:
@@ -320,7 +345,9 @@ def apply_sandbox(runner: Runner, *, services: Sequence[str] = ()) -> list[StepR
                 )
         reload_res = runner.run(["systemctl", "daemon-reload"], check=False)
         if not reload_res.ok:
-            restored = _rollback_all(runner, changes, restarted)
+            restored = _rollback_all(
+                runner, changes, restarted, preexisting_markers=preexisting_markers
+            )
             detail = f"daemon-reload failed (rc={reload_res.returncode})"
             if reload_res.stderr.strip():
                 detail += f": {reload_res.stderr.strip()}"
@@ -338,7 +365,13 @@ def apply_sandbox(runner: Runner, *, services: Sequence[str] = ()) -> list[StepR
             if not restart.ok:
                 # A broken unit would leave the service down or leave other
                 # unverified drop-ins behind: roll back every change from this run.
-                restored = _rollback_all(runner, changes, restarted, failed_service=service)
+                restored = _rollback_all(
+                    runner,
+                    changes,
+                    restarted,
+                    failed_service=service,
+                    preexisting_markers=preexisting_markers,
+                )
                 detail = f"restart failed (rc={restart.returncode})"
                 if restart.stderr.strip():
                     detail += f": {restart.stderr.strip()}"
@@ -349,7 +382,11 @@ def apply_sandbox(runner: Runner, *, services: Sequence[str] = ()) -> list[StepR
             remove_file(pending_marker_path(service), missing_ok=True)
             results.append(StepResult(f"restart {unit_name(service)}", Status.CHANGED))
     except (CommandError, OSError, ValueError) as exc:
-        restored = _rollback_all(runner, changes, restarted) if changes else ""
+        restored = (
+            _rollback_all(runner, changes, restarted, preexisting_markers=preexisting_markers)
+            if changes
+            else ""
+        )
         detail = f"{exc}; {restored}" if restored else str(exc)
         results.append(StepResult("sandbox", Status.FAIL, detail))
         for service in usable:
@@ -396,7 +433,26 @@ def _verify_all(runner: Runner, services: Sequence[str]) -> list[StepResult]:
             )
             continue
         marker = _marker_present(service)
-        if marker is not False or _needs_reload(runner, service) is True:
+        reload_state = _needs_reload(runner, service)
+        if marker is None:
+            steps.append(
+                StepResult(
+                    f"verify {unit_name(service)}",
+                    Status.FAIL,
+                    f"activation marker unreadable: {pending_marker_path(service)}",
+                )
+            )
+            continue
+        if reload_state is None:
+            steps.append(
+                StepResult(
+                    f"verify {unit_name(service)}",
+                    Status.FAIL,
+                    f"cannot determine NeedDaemonReload for {unit_name(service)}",
+                )
+            )
+            continue
+        if marker or reload_state:
             steps.append(
                 StepResult(
                     f"verify {unit_name(service)}",
@@ -435,9 +491,9 @@ def inspect(runner: Runner | None = None) -> dict[str, _ServiceState]:
             _needs_reload(runner, service) if runner is not None and installed is True else False
         )
         pending: bool | None
-        if marker is None:
+        if marker is None or reload_needed is None:
             pending = None
-        elif marker or reload_needed is True:
+        elif marker or reload_needed:
             pending = True
         else:
             pending = False

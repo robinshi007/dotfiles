@@ -15,7 +15,7 @@ from lhm.core.files import (
     render_template,
     write_dropin,
 )
-from lhm.core.fs_trust import UnsafeEntryError, open_regular
+from lhm.core.fs_trust import UnsafeEntryError, open_dir, open_regular
 from lhm.core.report import Status, StepResult
 from lhm.core.runner import CommandError, Runner
 from lhm.modules import ssh as ssh_module
@@ -97,14 +97,22 @@ def validate_webhook(url: str) -> str:
 
 def read_webhook_file(path: str | Path) -> str:
     """Read and validate a webhook URL from a private, trusted regular file."""
-    target = Path(path)
+    raw_path = os.fspath(path)
+    if not raw_path or raw_path.startswith("//"):
+        raise WebhookError(
+            f"refusing webhook file {path}: path must be a canonical absolute path"
+        )
+    target = Path(raw_path)
     if not target.is_absolute():
         target = Path.cwd() / target
     if ".." in target.parts:
         raise WebhookError(f"refusing webhook file {path}: contains '..'")
     uid, _ = _expected_owner()
     allowed_uids = {0, uid}
-    parts = target.relative_to(Path("/")).parts
+    try:
+        parts = target.relative_to(Path("/")).parts
+    except ValueError as exc:
+        raise WebhookError(f"refusing webhook file {path}: invalid path") from exc
     if not parts:
         raise WebhookError(f"refusing webhook file {path}: invalid path")
 
@@ -135,13 +143,17 @@ def read_webhook_file(path: str | Path) -> str:
 
     root_fd = os.open("/", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
     try:
-        with open_regular(root_fd, parts, check_dir=check_dir, check_file=check_file) as (
-            fd,
-            _,
+        with (
+            open_dir(root_fd, parts[:-1], check=check_dir) as (parent_fd, _),
+            open_regular(parent_fd, parts[-1], check=check_file) as (fd, _),
         ):
             raw = os.read(fd, _MAX_WEBHOOK_BYTES + 1)
+    except WebhookError:
+        raise
     except (FileNotFoundError, NotADirectoryError, UnsafeEntryError) as exc:
         raise WebhookError(f"cannot read webhook file {path}: {exc}") from exc
+    except ValueError as exc:
+        raise WebhookError(f"refusing webhook file {path}: {exc}") from exc
     except OSError as exc:
         raise WebhookError(f"cannot read webhook file {path}: {exc.strerror or exc}") from exc
     finally:
@@ -227,16 +239,20 @@ def _file_current(
     return True, None
 
 
-def _read(path: Path) -> str | None:
-    content, _ = _read_state(path)
-    return content
+def _existing_script_port(content: str | None) -> str | None:
+    if content is None:
+        return None
+    match = _ALERT_PORT_RE.search(content)
+    return match.group(1) if match is not None else None
 
 
-def _resolve_ssh_port(runner: Runner) -> str:
+def _resolve_ssh_port(runner: Runner, existing_script: str | None) -> tuple[str | None, bool]:
     detected = ssh_module.effective_ports(runner)
     if detected:
-        return ",".join(str(p) for p in detected)
-    return str(ssh_module.managed_port_from_dropin() or SSH_PORT)
+        return ",".join(str(p) for p in detected), True
+    if runner.dry_run:
+        return _existing_script_port(existing_script) or str(SSH_PORT), False
+    return None, False
 
 
 def apply_alert(runner: Runner, *, webhook: str = "") -> list[StepResult]:
@@ -245,8 +261,27 @@ def apply_alert(runner: Runner, *, webhook: str = "") -> list[StepResult]:
     except WebhookError as exc:
         return [StepResult("alert", Status.FAIL, str(exc))]
 
+    existing_script, script_read_err = _read_state(SCRIPT)
+    if script_read_err is not None:
+        return [StepResult("alert", Status.FAIL, script_read_err)]
+    _, timer_read_err = _read_state(TIMER_UNIT)
+    if timer_read_err is not None:
+        return [StepResult("alert", Status.FAIL, timer_read_err)]
+    _, service_read_err = _read_state(SERVICE_UNIT)
+    if service_read_err is not None:
+        return [StepResult("alert", Status.FAIL, service_read_err)]
+
+    ssh_port_spec, ssh_port_confirmed = _resolve_ssh_port(runner, existing_script)
+    if ssh_port_spec is None:
+        return [
+            StepResult(
+                "alert",
+                Status.FAIL,
+                "cannot confirm effective SSH port(s); existing alert configuration preserved",
+            )
+        ]
+
     owner = _expected_owner()
-    ssh_port_spec = _resolve_ssh_port(runner)
     script = desired_script(url, ssh_port=ssh_port_spec)
     timer = desired_timer()
     service = desired_service()
@@ -267,6 +302,11 @@ def apply_alert(runner: Runner, *, webhook: str = "") -> list[StepResult]:
         if script_needed
         else f"  - {SCRIPT} already current (skip)"
     )
+    if not ssh_port_confirmed:
+        plan.append(
+            "  - WARNING: SSH port unconfirmed in dry-run; "
+            "live SSH listeners will be probed on apply"
+        )
     plan.append(f"  - write {TIMER_UNIT}" if timer_needed else f"  - {TIMER_UNIT} current (skip)")
     plan.append(
         f"  - write {SERVICE_UNIT}" if service_needed else f"  - {SERVICE_UNIT} current (skip)"
@@ -300,7 +340,7 @@ def apply_alert(runner: Runner, *, webhook: str = "") -> list[StepResult]:
         ]
 
     if not script_needed and not timer_needed and not service_needed:
-        timer_state = probe_service(runner, UNIT)
+        timer_state = probe_service(runner, UNIT, require_persistent_enable=True)
         if timer_state.active is True and timer_state.enabled is True:
             return [
                 StepResult(f"install {SCRIPT}", Status.SKIPPED, "already current"),
@@ -349,11 +389,13 @@ def apply_alert(runner: Runner, *, webhook: str = "") -> list[StepResult]:
 
 
 def _verify(runner: Runner) -> StepResult:
-    state = probe_service(runner, UNIT)
+    state = probe_service(runner, UNIT, require_persistent_enable=True)
     if state.active is not True:
         return StepResult("verify", Status.FAIL, f"{UNIT} is not active")
     if state.enabled is not True:
-        return StepResult("verify", Status.FAIL, f"{UNIT} is not enabled")
+        return StepResult(
+            "verify", Status.FAIL, f"{UNIT} is not enabled (persistent enable required)"
+        )
     return StepResult("verify", Status.OK, f"{UNIT} enabled and active")
 
 
@@ -381,15 +423,11 @@ def _probe_regular(
 
 def inspect(runner: Runner) -> dict[str, object]:
     """Read-only state used by ``check`` (no webhook secret is printed)."""
-    state = probe_service(runner, UNIT)
+    state = probe_service(runner, UNIT, require_persistent_enable=True)
     script_present, script_meta, script_text = _probe_regular(SCRIPT, mode=0o700)
     timer_present, timer_meta, _ = _probe_regular(TIMER_UNIT, mode=0o644)
     service_present, service_meta, _ = _probe_regular(SERVICE_UNIT, mode=0o644)
-    script_ssh_port: str | None = None
-    if script_text is not None:
-        match = _ALERT_PORT_RE.search(script_text)
-        if match is not None:
-            script_ssh_port = match.group(1)
+    script_ssh_port = _existing_script_port(script_text)
     ssh_ports = ssh_module.effective_ports(runner) if script_present else None
     return {
         "script": str(SCRIPT),

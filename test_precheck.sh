@@ -43,8 +43,15 @@ case "${1-} ${2-}" in
         esac
         ;;
     "python find")
-        if [[ -n "${FAKE_PY_VER:-}" ]]; then
-            printf '%s/.local/share/uv/python/cpython-%s/bin/python3\n' "$HOME" "$FAKE_PY_VER"
+        ver=${FAKE_PY_VER:-}
+        for arg in "${@:3}"; do
+            case "$arg" in
+                --*) ;;
+                *) ver=$arg ;;
+            esac
+        done
+        if [[ -n "$ver" ]]; then
+            printf '%s/.local/share/uv/python/cpython-%s/bin/python3\n' "$HOME" "$ver"
         else
             exit 1
         fi
@@ -123,7 +130,7 @@ grep -qx -- 'export CUSTOM=1' "$home/.bash_local"
 grep -qx -- '# precheck uv python: default to uv-managed python' "$home/.bash_local"
 
 # Refuses to overwrite a user-modified line after the marker (file unchanged byte-for-byte)
-printf '# precheck local bin\nexport PATH="$HOME/.local/bin:$PATH"\n# precheck uv python: default to uv-managed python\nexport MY_SETTING=1\n' >"$home/.bash_local"
+printf '# precheck uv python: default to uv-managed python\nexport MY_SETTING=1\n' >"$home/.bash_local"
 cp -- "$home/.bash_local" "$base/expected_bash_local"
 if run_precheck 3.13.2 -r -y; then
     printf 'FAIL: expected custom line after marker to fail\n' >&2
@@ -131,8 +138,27 @@ if run_precheck 3.13.2 -r -y; then
 fi
 cmp -- "$base/expected_bash_local" "$home/.bash_local"
 
+# R11: Refuses mixed PATH with user directories before or after managed dir (without mutating file at all)
+printf '# precheck uv python: default to uv-managed python\nexport PATH="/opt/local/bin:%s/.local/share/uv/python/cpython-3.13.1/bin:$PATH"\n' \
+    "$home" >"$home/.bash_local"
+cp -- "$home/.bash_local" "$base/expected_bash_local"
+if run_precheck 3.13.2 -r -y; then
+    printf 'FAIL: expected mixed PATH (prefix dir) after marker to fail\n' >&2
+    exit 1
+fi
+cmp -- "$base/expected_bash_local" "$home/.bash_local"
+
+printf '# precheck uv python: default to uv-managed python\nexport PATH="%s/.local/share/uv/python/cpython-3.13.1/bin:/opt/local/bin:$PATH"\n' \
+    "$home" >"$home/.bash_local"
+cp -- "$home/.bash_local" "$base/expected_bash_local"
+if run_precheck 3.13.2 -r -y; then
+    printf 'FAIL: expected mixed PATH (suffix dir) after marker to fail\n' >&2
+    exit 1
+fi
+cmp -- "$base/expected_bash_local" "$home/.bash_local"
+
 # Refuses orphan marker at EOF (file unchanged byte-for-byte)
-printf '# precheck local bin\nexport PATH="$HOME/.local/bin:$PATH"\nexport KEEP=1\n# precheck uv python: default to uv-managed python\n' >"$home/.bash_local"
+printf 'export KEEP=1\n# precheck uv python: default to uv-managed python\n' >"$home/.bash_local"
 cp -- "$home/.bash_local" "$base/expected_bash_local"
 if run_precheck 3.13.2 -r -y; then
     printf 'FAIL: expected orphan marker to fail\n' >&2
@@ -141,7 +167,7 @@ fi
 cmp -- "$base/expected_bash_local" "$home/.bash_local"
 
 # Refuses duplicate markers (file unchanged byte-for-byte)
-printf '# precheck local bin\nexport PATH="$HOME/.local/bin:$PATH"\n# precheck uv python: 1\nexport PATH="%s/.local/share/uv/python/cpython-3.13.1/bin:$PATH"\n# precheck uv python: 2\nexport PATH="%s/.local/share/uv/python/cpython-3.13.1/bin:$PATH"\n' \
+printf '# precheck uv python: 1\nexport PATH="%s/.local/share/uv/python/cpython-3.13.1/bin:$PATH"\n# precheck uv python: 2\nexport PATH="%s/.local/share/uv/python/cpython-3.13.1/bin:$PATH"\n' \
     "$home" "$home" >"$home/.bash_local"
 cp -- "$home/.bash_local" "$base/expected_bash_local"
 if run_precheck 3.13.2 -r -y; then
@@ -152,21 +178,42 @@ cmp -- "$base/expected_bash_local" "$home/.bash_local"
 
 # JSON python detection tests (require jq or python3)
 if command -v jq >/dev/null 2>&1 || command -v python3 >/dev/null 2>&1; then
+    seed_py 3.13.5
     rm -f -- "$home/.bash_local"
-    # System-only python (empty managed list) triggers `uv python install`
+    # System-only python (empty managed list) triggers `uv python install 3.13.5` and updates PATH to 3.13.5
     : >"$base/uv.log"
     FAKE_UV_LOG="$base/uv.log" FAKE_UV_INSTALLED_JSON='[]' \
         FAKE_UV_AVAILABLE_JSON="$(json_available 3.13.5 3.13.5)" \
         run_precheck "" -r -y
-    grep -Fxq -- 'python install' "$base/uv.log"
+    grep -Fxq -- 'python install 3.13.5' "$base/uv.log"
+    grep -Fxq -- 'python find --managed-python 3.13.5' "$base/uv.log"
+    grep -Fq -- "cpython-3.13.5/bin" "$home/.bash_local"
 
-    # Outdated managed python + prerelease available: offers stable 3.13.5, ignores 3.15.0a2
+    # R13: Outdated managed python + prerelease available: confirmed upgrade installs and selects exact 3.13.5
+    rm -f -- "$home/.bash_local"
     : >"$base/uv.log"
     FAKE_UV_LOG="$base/uv.log" FAKE_UV_INSTALLED_JSON="$(json_installed 3.13.2)" \
         FAKE_UV_AVAILABLE_JSON="$(json_available 3.13.5 3.13.2)" \
         run_precheck 3.13.2 -r -y
-    grep -Fxq -- 'python install' "$base/uv.log"
+    grep -Fxq -- 'python install 3.13.5' "$base/uv.log"
+    grep -Fxq -- 'python find --managed-python 3.13.5' "$base/uv.log"
+    grep -Fq -- "cpython-3.13.5/bin" "$home/.bash_local"
     ! grep -Fq -- '3.15.0a2' "$base/out"
+
+    # R13: Declined upgrade skips install and keeps currently installed 3.13.2 in PATH
+    rm -f -- "$home/.bash_local"
+    : >"$base/uv.log"
+    printf 'n\nn\n' | (
+        HOME=$home SHELL=/bin/bash NO_COLOR=1 PATH=$bin:$PATH \
+            FAKE_PY_VER=3.13.2 \
+            FAKE_UV_LOG="$base/uv.log" \
+            FAKE_UV_INSTALLED_JSON="$(json_installed 3.13.2)" \
+            FAKE_UV_AVAILABLE_JSON="$(json_available 3.13.5 3.13.2)" \
+            "$here/precheck.sh" -r
+    ) >"$base/out" 2>&1
+    ! grep -Fq -- 'python install' "$base/uv.log"
+    grep -Fxq -- 'python find --managed-python 3.13.2' "$base/uv.log"
+    grep -Fq -- "cpython-3.13.2/bin" "$home/.bash_local"
 
     # Query failure must not report "latest available"
     FAKE_UV_LIST_FAIL=1 run_precheck 3.13.2 -r -y

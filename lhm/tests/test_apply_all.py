@@ -200,13 +200,39 @@ def test_apply_all_runs_modules_in_order(
             if cmd[1:2] == ["-d"]:
                 dump = (
                     "['set', 'sshd', 'bantime.increment', True]\n"
-                    "['set', 'sshd', 'action', 'nftables-multiport', 'port', '22345']\n"
+                    "['multi-set', 'sshd', 'action', 'nftables-multiport', "
+                    "[['actionstart', 'nft add rule inet f2b-table f2b-chain "
+                    "meta l4proto \\\\{ tcp \\\\} th dport \\\\{ 22345 \\\\} "
+                    "ip saddr @addr-set-sshd reject']]]\n"
                 )
                 return subprocess.CompletedProcess(cmd, 0, dump, "")
+            if cmd == ["fail2ban-client", "get", "sshd", "actions"]:
+                return subprocess.CompletedProcess(
+                    cmd, 0, "The jail sshd has the following actions:\nnftables-multiport\n", ""
+                )
+            if cmd == [
+                "fail2ban-client",
+                "get",
+                "sshd",
+                "action",
+                "nftables-multiport",
+                "actionstart",
+            ]:
+                return subprocess.CompletedProcess(
+                    cmd,
+                    0,
+                    "nft add rule inet f2b-table f2b-chain meta l4proto \\{ tcp \\} "
+                    "th dport \\{ 22345 \\} ip saddr @addr-set-sshd reject\n",
+                    "",
+                )
             if cmd[1:2] == ["get"]:
                 return subprocess.CompletedProcess(cmd, 0, "28800\n", "")
             out = "Status for the jail: sshd\n|- Currently banned: 0\n"
             return subprocess.CompletedProcess(cmd, 0, out, "")
+        if cmd == ["nft", "--numeric", "list", "chain", "inet", "f2b-table", "f2b-chain"]:
+            return subprocess.CompletedProcess(
+                cmd, 1, "", "Error: No such file or directory\n"
+            )
         if cmd[:2] == ["systemctl", "is-enabled"]:
             return subprocess.CompletedProcess(cmd, 0, "enabled\n", "")
         if cmd == ["augenrules", "--load"]:
@@ -218,7 +244,34 @@ def test_apply_all_runs_modules_in_order(
         if cmd == ["auditctl", "-l"]:
             if "audit" in configured:
                 rules_out = (
-                    "\n".join(f"-w {m} -k {m}" for m in audit.REQUIRED_LIVE_MARKERS) + "\n"
+                    "-w /var/log/faillog -p wa -k logins\n"
+                    "-w /var/log/lastlog -p wa -k logins\n"
+                    "-w /run/utmp -p wa -k session\n"
+                    "-w /var/log/btmp -p wa -k logins\n"
+                    "-w /etc/group -p wa -k identity\n"
+                    "-w /etc/passwd -p wa -k identity\n"
+                    "-w /etc/gshadow -p wa -k identity\n"
+                    "-w /etc/shadow -p wa -k identity\n"
+                    "-w /etc/sudoers -p wa -k scope\n"
+                    "-w /etc/sudoers.d -p wa -k scope\n"
+                    "-w /etc/cron.d -p wa -k cron\n"
+                    "-w /etc/cron.daily -p wa -k cron\n"
+                    "-w /etc/cron.hourly -p wa -k cron\n"
+                    "-w /etc/cron.weekly -p wa -k cron\n"
+                    "-w /etc/cron.monthly -p wa -k cron\n"
+                    "-w /etc/ssh/sshd_config -p wa -k sshd\n"
+                    "-w /etc/ssh/sshd_config.d -p wa -k sshd\n"
+                    "-w /etc/systemd/system -p wa -k systemd\n"
+                    "-w /etc/systemd/system.conf.d -p wa -k systemd\n"
+                    "-w /etc/audit -p wa -k auditconfig\n"
+                    "-w /etc/nftables.conf -p wa -k firewall\n"
+                    "-w /etc/ufw -p wa -k firewall\n"
+                    "-a exit,always -F arch=b64 -S init_module,finit_module,delete_module "
+                    "-F auid>=1000 -F auid!=-1 -F key=modules\n"
+                    "-a exit,always -F arch=b64 -S execve -F euid=0 -F auid>=1000 "
+                    "-F auid!=-1 -F key=root-cmd\n"
+                    "-a exit,always -F arch=b32 -S execve -F euid=0 -F auid>=1000 "
+                    "-F auid!=-1 -F key=root-cmd\n"
                 )
                 return subprocess.CompletedProcess(cmd, 0, rules_out, "")
             return subprocess.CompletedProcess(cmd, 0, "No rules\n", "")
@@ -336,16 +389,32 @@ def test_apply_all_requires_webhook_and_target(
 
 
 def test_apply_all_requires_ssh_user_with_key(
-    fake_exec: Any, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    tmp_path: Path,
+    fake_exec: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
     monkeypatch.setattr(cli, "Runner", lambda **kw: Runner(exec_fn=fake_exec, **kw))
-    rc = cli.main(["apply", "all", "--dry-run", "--webhook", "https://x/y", "--target", "/tmp/b"])
+    rc = cli.main(
+        [
+            "apply",
+            "all",
+            "--dry-run",
+            "--webhook",
+            "https://x/y",
+            "--target",
+            str(tmp_path / "b"),
+        ]
+    )
     assert rc == 0
     assert "ssh skipped" in capsys.readouterr().err
 
 
 def test_apply_all_stops_on_first_fail(
-    fake_exec: Any, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    tmp_path: Path,
+    fake_exec: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
     calls: list[str] = []
 
@@ -366,7 +435,7 @@ def test_apply_all_stops_on_first_fail(
             "--webhook",
             "https://x/y",
             "--target",
-            "/tmp/b",
+            str(tmp_path / "b"),
         ]
     )
     assert rc == 1
@@ -421,7 +490,10 @@ def test_apply_alert_requires_webhook_flag() -> None:
 
 
 def test_apply_all_abort_stops_and_exits_3(
-    fake_exec: Any, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    tmp_path: Path,
+    fake_exec: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
     calls: list[str] = []
 
@@ -435,7 +507,7 @@ def test_apply_all_abort_stops_and_exits_3(
     monkeypatch.setattr(cli, "Runner", lambda **kw: Runner(exec_fn=fake_exec, **kw))
     for module in MODULES:
         monkeypatch.setattr(type(module), "apply", fake_apply, raising=False)
-    rc = cli.main(["apply", "all", "--webhook", "https://x/y", "--target", "/tmp/b"])
+    rc = cli.main(["apply", "all", "--webhook", "https://x/y", "--target", str(tmp_path / "b")])
     assert rc == cli.EXIT_ABORT
     assert calls == ["updates", "firewall"]
     assert "aborted at 'firewall'" in capsys.readouterr().err
@@ -444,15 +516,23 @@ def test_apply_all_abort_stops_and_exits_3(
 @pytest.mark.parametrize(
     "bad_args",
     [
-        ["--webhook", "http://hooks.example/secret", "--target", "/tmp/b"],
-        ["--webhook", "https://hooks.example/ok", "--target", "relative/path"],
-        ["--webhook", "https://hooks.example/ok", "--target", "/tmp/b", "--keep", "0"],
-        ["--webhook", "https://hooks.example/ok", "--target", "/tmp/b", "--allow", "badrule"],
-        ["--webhook", "https://hooks.example/ok", "--target", "/tmp/b", "--bantime", "0s"],
+        ["--webhook", "http://hooks.example/tok9x7z", "--target", "{target}"],
+        ["--webhook", "https://hooks.example/tok9x7z", "--target", "relative/path"],
+        ["--webhook", "https://hooks.example/tok9x7z", "--target", "{target}", "--keep", "0"],
+        [
+            "--webhook",
+            "https://hooks.example/tok9x7z",
+            "--target",
+            "{target}",
+            "--allow",
+            "badrule",
+        ],
+        ["--webhook", "https://hooks.example/tok9x7z", "--target", "{target}", "--bantime", "0s"],
     ],
 )
 def test_apply_all_validates_all_args_before_running_any_module(
     bad_args: list[str],
+    tmp_path: Path,
     fake_exec: Any,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
@@ -467,10 +547,67 @@ def test_apply_all_validates_all_args_before_running_any_module(
     monkeypatch.setattr(cli, "Runner", lambda **kw: Runner(exec_fn=fake_exec, **kw))
     for module in MODULES:
         monkeypatch.setattr(type(module), "apply", fake_apply, raising=False)
-    rc = cli.main(["apply", "all", *bad_args])
+    resolved = [str(tmp_path / "b") if arg == "{target}" else arg for arg in bad_args]
+    rc = cli.main(["apply", "all", *resolved])
     assert rc == cli.EXIT_USAGE
     assert calls == []
-    assert "secret" not in capsys.readouterr().err
+    assert "tok9x7z" not in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    ("kind", "expected_err"),
+    [
+        ("unmarked-0700", ".lhm-backup-dir"),
+        ("wrong-mode", "0700"),
+        ("missing-parent", "does not exist"),
+    ],
+)
+def test_apply_all_preflights_backup_target_before_any_module(
+    kind: str,
+    expected_err: str,
+    tmp_path: Path,
+    fake_exec: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    calls: list[str] = []
+
+    def fake_apply(self: Any, runner: Runner, **options: object) -> list[StepResult]:
+        calls.append(self.name)
+        return [StepResult(self.name, Status.OK)]
+
+    monkeypatch.setattr(cli, "is_root", lambda: True)
+    monkeypatch.setattr(cli, "Runner", lambda **kw: Runner(exec_fn=fake_exec, **kw))
+    for module in MODULES:
+        monkeypatch.setattr(type(module), "apply", fake_apply, raising=False)
+
+    if kind == "unmarked-0700":
+        target = tmp_path / "legacy-backups"
+        target.mkdir(mode=0o700)
+        target.chmod(0o700)
+    elif kind == "wrong-mode":
+        target = tmp_path / "open-backups"
+        target.mkdir(mode=0o755)
+        target.chmod(0o755)
+    else:
+        target = tmp_path / "no-such-parent" / "backups"
+
+    rc = cli.main(
+        [
+            "apply",
+            "all",
+            "--dry-run",
+            "--webhook",
+            "https://hooks.example/ok",
+            "--target",
+            str(target),
+        ]
+    )
+    assert rc == cli.EXIT_USAGE
+    assert calls == []
+    err = capsys.readouterr().err
+    assert "lhm:" in err
+    assert expected_err in err
 
 
 def test_apply_all_accepts_webhook_file_without_echoing_secret(

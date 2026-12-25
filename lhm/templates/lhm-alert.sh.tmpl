@@ -6,28 +6,59 @@ set -eu
 umask 077
 WEBHOOK_URL='${webhook_url}'
 STATE_FILE='/var/lib/lhm/alert-last-run'
+STATE_DIR=$(dirname "$STATE_FILE")
 NOW_EPOCH=$(date -u '+%s')
 NOW="@$NOW_EPOCH"
-RAW_SINCE=$(cat "$STATE_FILE" 2>/dev/null || true)
-case "$RAW_SINCE" in
-    @[0-9]*)
-        case "${RAW_SINCE#@}" in
-            *[!0-9]*) SINCE="@$((NOW_EPOCH - 3600))" ;;
-            *) SINCE="$RAW_SINCE" ;;
-        esac
-        ;;
-    [0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]\ [0-9][0-9]:[0-9][0-9]:[0-9][0-9])
-        # Legacy state files stored UTC without a zone; qualify explicitly.
-        SINCE="$RAW_SINCE UTC"
-        ;;
-    *)
-        SINCE="@$((NOW_EPOCH - 3600))"
-        ;;
-esac
 
 ERRS_TMP=$(mktemp)
 STATE_TMP=""
 trap 'rm -f "$ERRS_TMP" ${STATE_TMP:+"$STATE_TMP"}' EXIT
+
+write_state() {
+    mkdir -p "$STATE_DIR"
+    STATE_TMP=$(mktemp "$STATE_DIR/.alert-last-run.XXXXXX")
+    printf '%s\n' "$1" > "$STATE_TMP"
+    mv -f "$STATE_TMP" "$STATE_FILE"
+    STATE_TMP=""
+}
+
+if [ -L "$STATE_FILE" ]; then
+    echo "lhm-alert: refusing symlink state file $STATE_FILE" >&2
+    exit 1
+elif [ -e "$STATE_FILE" ]; then
+    if [ ! -f "$STATE_FILE" ]; then
+        echo "lhm-alert: refusing non-regular state file $STATE_FILE" >&2
+        exit 1
+    fi
+    if ! RAW_SINCE=$(cat "$STATE_FILE"); then
+        echo "lhm-alert: failed to read state file $STATE_FILE" >&2
+        exit 1
+    fi
+    case "$RAW_SINCE" in
+        @[0-9]*)
+            case "${RAW_SINCE#@}" in
+                ''|*[!0-9]*)
+                    echo "lhm-alert: invalid state timestamp in $STATE_FILE" >&2
+                    exit 1
+                    ;;
+                *) SINCE="$RAW_SINCE" ;;
+            esac
+            ;;
+        [0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]\ [0-9][0-9]:[0-9][0-9]:[0-9][0-9])
+            # Legacy state files stored UTC without a zone; qualify explicitly.
+            SINCE="$RAW_SINCE UTC"
+            ;;
+        *)
+            echo "lhm-alert: unrecognized state timestamp in $STATE_FILE" >&2
+            exit 1
+            ;;
+    esac
+else
+    # First run: persist the pending window start before collection/delivery so
+    # an initial failure is retried rather than skipped on the next timer run.
+    SINCE="@$((NOW_EPOCH - 3600))"
+    write_state "$SINCE"
+fi
 
 if ! journalctl --since "$SINCE" --until "$NOW" -p err --no-pager -q >"$ERRS_TMP"; then
     echo "lhm-alert: journalctl failed; keeping state at $SINCE" >&2
@@ -67,10 +98,5 @@ PY
     fi
 fi
 if [ "$DELIVERED" -eq 1 ]; then
-    STATE_DIR=$(dirname "$STATE_FILE")
-    mkdir -p "$STATE_DIR"
-    STATE_TMP=$(mktemp "$STATE_DIR/.alert-last-run.XXXXXX")
-    printf '%s\n' "$NOW" > "$STATE_TMP"
-    mv -f "$STATE_TMP" "$STATE_FILE"
-    STATE_TMP=""
+    write_state "$NOW"
 fi

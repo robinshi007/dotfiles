@@ -338,3 +338,77 @@ def test_symlink_target_is_refused_without_touching_destination(
     assert "symlink" in results[0].detail
     assert real.stat().st_mode & 0o777 == 0o755
     assert fake_exec.calls == []
+
+
+def test_verify_archive_requires_verified_complete_backup_when_newest_is_warn(
+    paths: dict[str, Path],
+) -> None:
+    target = paths["target"]
+    target.mkdir()
+    warn = _write_archive(
+        target, name="lhm-backup-20261124T020000Z-warn.tar.gz", payload=b"warn\n"
+    )
+    os.utime(warn, (1_900_000_000, 1_900_000_000))
+    # Only a -warn archive -> must FAIL (no verified complete backup).
+    only_warn = backup.verify_archive(target)
+    assert only_warn.status is Status.FAIL
+    assert "no verified complete backup" in only_warn.detail
+
+    # Corrupt complete archive alongside valid -warn archive -> still FAIL.
+    corrupt = target / "lhm-backup-20261123T020000Z.tar.gz"
+    corrupt.write_bytes(b"corrupt")
+    corrupt.with_name(corrupt.name + ".sha256").write_text(
+        f"{hashlib.sha256(b'corrupt').hexdigest()}  {corrupt.name}\n", encoding="utf-8"
+    )
+    os.utime(corrupt, (1_850_000_000, 1_850_000_000))
+    with_corrupt = backup.verify_archive(target)
+    assert with_corrupt.status is Status.FAIL
+
+    # Adding an older valid complete archive -> PASSES and names both archives.
+    good = _write_archive(target, name="lhm-backup-20261122T020000Z.tar.gz", payload=b"good\n")
+    os.utime(good, (1_800_000_000, 1_800_000_000))
+    ok = backup.verify_archive(target)
+    assert ok.status is Status.OK
+    assert warn.name in ok.detail
+    assert good.name in ok.detail
+
+
+@pytest.mark.parametrize("marker_content", [b"", b"wrong-marker\n"])
+def test_empty_or_corrupt_backup_marker_is_refused(
+    marker_content: bytes, paths: dict[str, Path], fake_exec: Any
+) -> None:
+    target = paths["target"]
+    target.mkdir(mode=0o700)
+    target.chmod(0o700)
+    marker = target / backup.MARKER_NAME
+    marker.write_bytes(marker_content)
+    marker.chmod(0o600)
+    results = backup.apply_backup(Runner(exec_fn=fake_exec), target=str(target), keep=7)
+    assert results[0].status is Status.FAIL
+    assert "marker" in results[0].detail
+    assert fake_exec.calls == []
+
+
+def test_runtime_enabled_backup_timer_is_rejected(
+    paths: dict[str, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(backup, "confirm_once", lambda plan: True)
+    calls: list[list[str]] = []
+    runner = _runner(
+        calls,
+        on_script=(paths["script"], lambda: _write_archive(paths["target"])),
+        timer_active="active",
+        timer_enabled="enabled-runtime",
+    )
+    # Override is-enabled rc=0 for enabled-runtime
+    orig_exec = runner.exec_fn
+
+    def exec_fn(cmd: list[str], timeout: float | None) -> subprocess.CompletedProcess[str]:
+        if cmd[:2] == ["systemctl", "is-enabled"]:
+            calls.append(list(cmd))
+            return subprocess.CompletedProcess(cmd, 0, "enabled-runtime\n", "")
+        return orig_exec(cmd, timeout)
+
+    results = backup.apply_backup(Runner(exec_fn=exec_fn), target=str(paths["target"]), keep=7)
+    assert results[-1].status is Status.FAIL
+    assert "not enabled" in results[-1].detail

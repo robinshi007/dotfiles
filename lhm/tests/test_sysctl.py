@@ -149,5 +149,5 @@ def test_no_drift_reads_spot_values_once_before_verify(fake_exec: Any, dropin: P
     runner = Runner(exec_fn=fake_exec)
     results = sysctl.apply_sysctl(runner)
     assert [r.status for r in results] == [Status.SKIPPED, Status.SKIPPED, Status.OK]
-    probes = [cmd for cmd in runner.history if cmd[:2] == ["sysctl", "-n"]]
+    probes = [res for res in runner.history if res.cmd[:2] == ["sysctl", "-n"]]
     assert len(probes) == 7

@@ -1,6 +1,9 @@
 """Audit module: auditd, /etc/audit/rules.d/99-lhm.rules and augenrules."""
 
+import platform
+import shlex
 import stat
+from dataclasses import dataclass
 from pathlib import Path
 from typing import TypedDict
 
@@ -15,15 +18,226 @@ PACKAGE = "auditd"
 TEMPLATE = "audit-rules.tmpl"
 RULES_DROPIN = Path("/etc/audit/rules.d/99-lhm.rules")
 LOAD_TIMEOUT = 120.0
-REQUIRED_LIVE_MARKERS = (
-    "/etc/passwd",
-    "identity",
-    "scope",
-    "sshd",
-    "auditconfig",
-    "modules",
-    "root-cmd",
-)
+
+_X86_MACHINES = frozenset({"x86_64", "amd64", "i386", "i686"})
+_ARCH_ALIASES: dict[str, str] = {
+    "b64": "b64",
+    "x86_64": "b64",
+    "c000003e": "b64",
+    "0xc000003e": "b64",
+    "aarch64": "b64",
+    "c00000b7": "b64",
+    "0xc00000b7": "b64",
+    "b32": "b32",
+    "i386": "b32",
+    "i686": "b32",
+    "40000003": "b32",
+    "0x40000003": "b32",
+    "40000028": "b32",
+    "0x40000028": "b32",
+}
+_CONTROL_FLAGS = frozenset({"-D", "-b", "-f", "-e", "-r", "--backlog_wait_time"})
+
+
+@dataclass(frozen=True)
+class _WatchRule:
+    path: str
+    perms: frozenset[str]
+    key: str | None
+
+
+@dataclass(frozen=True)
+class _SyscallRule:
+    action_list: frozenset[str]
+    arch: str | None
+    syscall: str
+    filters: frozenset[str]
+    key: str | None
+
+
+AuditRule = _WatchRule | _SyscallRule
+
+
+def _norm_watch_path(raw: str) -> str:
+    path = raw.rstrip("/") or "/"
+    if path == "/var/run":
+        return "/run"
+    if path.startswith("/var/run/"):
+        return "/run/" + path[len("/var/run/") :]
+    return path
+
+
+def _norm_arch(raw: str) -> str:
+    return _ARCH_ALIASES.get(raw.lower(), raw.lower())
+
+
+def _norm_filter(expr: str) -> str:
+    compact = expr.replace(" ", "")
+    if compact in {"auid!=-1", "auid!=4294967295", "auid!=unset"}:
+        return "auid!=unset"
+    return compact
+
+
+def _parse_audit_line(line: str) -> list[AuditRule] | None:
+    """Parse one ``auditctl -l`` or rules-file line into normalized rules.
+
+    Returns ``[]`` for comments/blank lines/control directives (when allowed by
+    caller), a non-empty list of normalized rules for valid ``-w``/``-a`` lines,
+    or ``None`` if the line is malformed or uses an unsupported output format.
+    """
+    stripped = line.strip()
+    if not stripped or stripped.startswith("#"):
+        return []
+    try:
+        tokens = shlex.split(stripped)
+    except ValueError:
+        return None
+    if not tokens:
+        return []
+    if tokens[0] in _CONTROL_FLAGS:
+        return []
+    if tokens[0] == "-w":
+        path: str | None = None
+        perms: frozenset[str] | None = None
+        key: str | None = None
+        i = 0
+        while i < len(tokens):
+            tok = tokens[i]
+            if tok == "-w" and i + 1 < len(tokens):
+                path = _norm_watch_path(tokens[i + 1])
+                i += 2
+            elif tok == "-p" and i + 1 < len(tokens):
+                raw_p = tokens[i + 1]
+                if not raw_p or any(c not in "rwxa" for c in raw_p):
+                    return None
+                perms = frozenset(raw_p)
+                i += 2
+            elif tok == "-k" and i + 1 < len(tokens):
+                key = tokens[i + 1]
+                i += 2
+            elif tok == "-F" and i + 1 < len(tokens) and tokens[i + 1].startswith("key="):
+                key = tokens[i + 1][4:]
+                i += 2
+            else:
+                return None
+        if path is None or perms is None:
+            return None
+        return [_WatchRule(path=path, perms=perms, key=key)]
+    if tokens[0] == "-a":
+        if len(tokens) < 2 or "," not in tokens[1]:
+            return None
+        action_list = frozenset(part.strip() for part in tokens[1].split(",") if part.strip())
+        if len(action_list) != 2:
+            return None
+        arch: str | None = None
+        key = None
+        syscalls: list[str] = []
+        filters: set[str] = set()
+        watch_path: str | None = None
+        watch_perms: frozenset[str] | None = None
+        i = 2
+        while i < len(tokens):
+            tok = tokens[i]
+            if tok == "-S" and i + 1 < len(tokens):
+                syscalls.extend(s.strip() for s in tokens[i + 1].split(",") if s.strip())
+                i += 2
+            elif tok == "-k" and i + 1 < len(tokens):
+                key = tokens[i + 1]
+                i += 2
+            elif tok == "-F" and i + 1 < len(tokens):
+                expr = tokens[i + 1]
+                if expr.startswith("arch="):
+                    arch = _norm_arch(expr[5:])
+                elif expr.startswith("key="):
+                    key = expr[4:]
+                elif expr.startswith(("path=", "dir=")):
+                    watch_path = _norm_watch_path(expr.split("=", 1)[1])
+                elif expr.startswith("perm="):
+                    raw_p = expr[5:]
+                    if not raw_p or any(c not in "rwxa" for c in raw_p):
+                        return None
+                    watch_perms = frozenset(raw_p)
+                else:
+                    filters.add(_norm_filter(expr))
+                i += 2
+            else:
+                return None
+        # Audit 4.x prints watch rules as `-a always,exit -S all -F path=/dir=... -F perm=...`.
+        if (
+            action_list == frozenset({"always", "exit"})
+            and watch_path is not None
+            and watch_perms is not None
+            and not filters
+            and (not syscalls or syscalls == ["all"])
+        ):
+            return [_WatchRule(path=watch_path, perms=watch_perms, key=key)]
+        if not syscalls:
+            if watch_path is not None or filters:
+                return [
+                    _SyscallRule(
+                        action_list=action_list,
+                        arch=arch,
+                        syscall="all",
+                        filters=frozenset(filters),
+                        key=key,
+                    )
+                ]
+            return None
+        return [
+            _SyscallRule(
+                action_list=action_list,
+                arch=arch,
+                syscall=sc,
+                filters=frozenset(filters),
+                key=key,
+            )
+            for sc in syscalls
+        ]
+    return None
+
+
+def parse_audit_rules(text: str, *, allow_control: bool = False) -> set[AuditRule] | None:
+    """Parse ``auditctl -l`` output or a rules file into normalized rules.
+
+    Returns ``None`` if any non-empty line is malformed or unsupported.
+    """
+    rules: set[AuditRule] = set()
+    for raw_line in text.splitlines():
+        stripped = raw_line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        if not allow_control:
+            try:
+                head = shlex.split(stripped)[0]
+            except (ValueError, IndexError):
+                return None
+            if head in _CONTROL_FLAGS:
+                return None
+        parsed = _parse_audit_line(stripped)
+        if parsed is None:
+            return None
+        rules.update(parsed)
+    return rules
+
+
+def required_rules(*, machine: str | None = None) -> set[AuditRule]:
+    """Normalized rules from ``desired_rules()`` required on ``machine``.
+
+    Every watch rule in ``audit-rules.tmpl`` is required. The ``arch=b32``
+    syscall rule is required on x86/x86_64 hosts and optional on non-x86
+    architectures (e.g. pure 64-bit aarch64 kernels without 32-bit compat).
+    """
+    parsed = parse_audit_rules(desired_rules(), allow_control=True)
+    if parsed is None:
+        raise ValueError("audit-rules.tmpl contains an unparseable rule")
+    host_arch = (machine if machine is not None else platform.machine()).lower()
+    if host_arch in _X86_MACHINES:
+        return parsed
+    return {
+        rule
+        for rule in parsed
+        if not (isinstance(rule, _SyscallRule) and rule.arch == "b32")
+    }
 
 
 def desired_rules() -> str:
@@ -46,11 +260,6 @@ def _read_rules_state() -> tuple[str | None, str | None]:
         return None, f"{RULES_DROPIN} is not valid UTF-8"
     except OSError as exc:
         return None, f"{RULES_DROPIN} unreadable: {exc.strerror or exc}"
-
-
-def _read_rules() -> str | None:
-    content, _ = _read_rules_state()
-    return content
 
 
 def _auditctl_status(runner: Runner) -> tuple[bool | None, str]:
@@ -80,17 +289,26 @@ def _rules_immutable(runner: Runner) -> bool | None:
     return immutable
 
 
+def live_rules_match_text(out: str, *, machine: str | None = None) -> bool | None:
+    """Compare raw ``auditctl -l`` stdout against required normalized rules."""
+    stripped = out.strip()
+    if not stripped:
+        return None
+    if stripped == "No rules" or "No rules" in stripped.splitlines():
+        return False
+    live = parse_audit_rules(stripped, allow_control=False)
+    if live is None:
+        return None
+    expected = required_rules(machine=machine)
+    return expected <= live
+
+
 def _live_rules_match(runner: Runner) -> bool | None:
-    """Check whether live kernel rules from ``auditctl -l`` include lhm's managed rules."""
+    """Check whether live kernel rules from ``auditctl -l`` include all required rules."""
     result = runner.run(["auditctl", "-l"], timeout=15.0, check=False)
     if not result.ok:
         return None
-    out = result.stdout.strip()
-    if not out:
-        return None
-    if out == "No rules" or "No rules" in out.splitlines():
-        return False
-    return all(marker in out for marker in REQUIRED_LIVE_MARKERS)
+    return live_rules_match_text(result.stdout)
 
 
 def _verify(runner: Runner) -> StepResult:

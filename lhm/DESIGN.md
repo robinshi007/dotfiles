@@ -592,24 +592,30 @@ not actual activation after reboot.
    completed changes may remain.
 6. Verify after every module (sshd -T grep, ss -tlnp listening port, ufw status
    verbose, sysctl spot checks, systemd-analyze security, augenrules --check +
-   live `auditctl -l` / `auditctl -s`, fail2ban-client status, `fail2ban-client
-   get sshd bantime`, and `fail2ban-client -d` for `bantime.increment` and
-   configured sshd action ports). The dump cannot establish live port coverage.
-   Fail2Ban 1.1.0 can emit `multi-set` actions that the parser skips. If SSH
-   detection fails, apply can write the managed port or `22345` and omit the
-   port check entirely. A failed step returns a non-zero exit code. Exit codes:
+   structured `auditctl -l` / `auditctl -s` rule verification, fail2ban-client
+   status, `fail2ban-client get sshd bantime`, `fail2ban-client -d` for
+   `bantime.increment` including Fail2Ban 1.1.0 `multi-set` dumps, live daemon
+   `fail2ban-client get sshd actions` / `actionstart` ports, and live
+   `nft --numeric list chain inet f2b-table f2b-chain` rules distinguishing
+   verified rules, 0-ban on-demand state, active-ban mismatch, and unverified
+   probes). Real `apply fail2ban` and `apply alert` fail closed without
+   overwriting existing config when effective SSH ports cannot be confirmed.
+   A failed step returns a non-zero exit code. Exit codes:
    0 = all steps OK/SKIPPED/CHANGED, 1 = a step FAILed, 2 = usage error, 3 =
    ABORTED (the user or a non-TTY stdin refused the confirmation; the declined
    phase did not run, but completed phases are not undone). `apply all`
-   validates option syntax before dispatch. The backup module verifies target
-   ownership, permissions and marker at the end of the run. Execution stops at the
-   first FAIL (exit 1) or the first ABORTED module (exit 3, naming it).
+   validates option syntax and preflights the backup `--target` (ancestors,
+   mode, ownership, and `.lhm-backup-dir` marker) before dispatching any module.
+   Execution stops at the first FAIL (exit 1) or the first ABORTED module
+   (exit 3, naming it).
    Sandbox writes a per-service pending-activation marker before changing a
-   drop-in. A successful restart clears the marker. If `daemon-reload` or a
+   drop-in. A successful restart clears the marker. `NeedDaemonReload` is
+   tracked as tri-state (`True`/`False`/`None`) so probe failures fail closed
+   during apply/verify and report `UNKNOWN` in `check`. If `daemon-reload` or a
    restart fails, the step FAILs and sandbox attempts to restore each changed
-   drop-in or remove it if newly created. Recovery clears markers before
-   checking service recovery and ignores the recovery reload result.
-   An unavailable `NeedDaemonReload` probe can also pass verification.
+   drop-in (or remove a newly created one), verifies recovery `daemon-reload`
+   and affected service restart, and clears newly written pending markers only
+   for services whose recovery succeeded (retaining markers on recovery failure).
    `sandbox._installed()` distinguishes loaded, `not-found` (skipped) and
    probe errors (FAIL/`UNKNOWN`). The
    whitelist excludes `ssh.service` to keep interactive sudo and
@@ -648,19 +654,22 @@ not actual activation after reboot.
    out-of-band console; see
    [README](README.md#recover-a-failed-ssh-transaction) for legacy v1 recovery
    without replacing the installed worker or deleting the marker.
-7. Secrets: use the interactive `getpass` prompt on a TTY. The parser accepts
-   `--webhook-file PATH`, but the reader calls `open_regular` with unsupported
-   arguments and raises `TypeError`. `--webhook URL` warns on stderr and
-   exposes the URL in the original command line.
+7. Secrets: prefer `--webhook-file PATH` (private `0600` canonical regular file
+   under a trusted parent chain, no symlinks, hard links, or leading `//`) or
+   the interactive `getpass` prompt on a TTY. `--webhook URL` warns on stderr
+   and exposes the URL in the original command line.
    The alert script embeds the webhook URL, so it is installed 0700 root:root
    and its `.bak` is no more permissive than 0700; unit files never contain
-   the URL. Re-runs compare type, mode/owner, UTF-8 content and timer status.
-   `check` also compares the recorded SSH ports with detected ports. Both
-   timer probes accept `enabled-runtime` as enabled until reboot.
-   The alert script tracks UTC epoch windows (`@<epoch>`), aborts without
-   advancing state if `journalctl` fails, and atomically updates the state
-   file after successful delivery or an empty window. Without prior state,
-   each attempt starts one hour before the current time. Shell
+   the URL. Re-runs and `check` compare type, mode/owner, UTF-8 content,
+   detected SSH ports, and timer status (requiring persistent `enabled`,
+   rejecting `enabled-runtime`; unreadable config stays `UNKNOWN` with exit 1
+   even when other drift exists).
+   The alert script tracks UTC epoch windows (`@<epoch>`), persists the initial
+   1-hour lookback start on first run before collection/delivery so an initial
+   failure is retried instead of skipped, refuses symlink/non-regular/corrupt
+   state files without overwriting them, aborts without advancing state if
+   `journalctl` fails, and atomically advances the state file only after
+   delivery succeeds or the window is empty. Shell
    template values are single-quoted, so values with `'` or control characters are
    refused, not escaped. Error messages and plans only echo the webhook's scheme +
    host, never its path/query; `--verbose` prints "(content hidden: contains a
@@ -672,18 +681,27 @@ not actual activation after reboot.
    `/bin`, `/sbin`, `/lib*`, `/boot`, `/dev`, `/proc`, `/sys`, `/run`), shared
    roots (`/tmp`, `/var`, `/var/backups`, `/opt`, `/srv`, `/mnt`, `/media`),
    symlinks, and any character outside `[A-Za-z0-9/_.-]`. Create only a fresh
-   `0700` dedicated directory marked with `.lhm-backup-dir` under trusted
-   ancestors; never `chmod` an existing directory. The backup script uses
-   `umask 077` (archives `0600`), checks the target and marker, and acquires
-   `flock`. It omits ancestor ownership and mode checks. Neither path verifies
-   the marker's contents. The script validates `tar -tzf` and `sha256sum -c`
-   in private staging before publishing the archive and manifest separately.
-   It tags `tar` exit `1` as `-warn`. Rotation protects the newest non-warning
-   filename even if that archive is corrupt or its manifest is missing.
-   `verify_archive()` checks only the newest archive, which can be a warning copy.
-8. Audit verification requires `auditctl -s` (`enabled 2`) and seven marker
-   strings in `auditctl -l`. Missing rules can pass when other entries still
-   contain those strings. When the kernel is already
+   `0700` dedicated directory marked with `.lhm-backup-dir` (exact content
+   `lhm-backup-target-v1\n`, `0600`, single link) under trusted ancestors;
+   never `chmod` an existing directory. Both `apply backup` (and `apply all`
+   preflight) and the timer script walk and verify every ancestor directory's
+   owner and writability, the `0700` leaf directory, and the marker's type,
+   owner, mode, link count, and exact version content before taking `flock`.
+   The script uses `umask 077` (archives `0600`), validates `tar -tzf` and
+   `sha256sum -c` in private staging, publishes `.sha256` before `.tar.gz`,
+   tags `tar` exit `1` as `-warn`, verifies complete archives (`sha256sum -c` +
+   `tar -tzf`) before rotating, never deletes complete backups during `-warn`
+   runs, and refuses to prune complete archives if none verifies.
+   `verify_archive()` validates the newest archive and also requires at least
+   one verified complete (non-`-warn`) archive.
+8. Audit immutability and live rules are observed, not assumed: skipping
+   `augenrules --load` or reporting `OK` requires `auditctl -s` (`enabled 2`)
+   AND normalized rule-by-rule verification of every required watch and syscall
+   rule from `templates/audit-rules.tmpl` against `auditctl -l` (supporting
+   classic `-w` and audit 4.x `always,exit` watch-as-syscall forms, normalizing
+   `/var/run`→`/run` and `auid!=unset`/`-1`/`4294967295`, and treating `arch=b32`
+   as required on x86/x86_64 and optional on non-x86; unparseable output is
+   `UNKNOWN`). When the kernel is already
    locked immutable (`enabled 2`) with mismatched live rules, apply refuses a
    blind reload and fails with a reboot/manual-recovery hint. `lhm rollback`
    is a non-idempotent write: it requires root and, unless the bypass is set,
@@ -697,9 +715,9 @@ not actual activation after reboot.
 | 1 | updates | refresh APT and upgrade (`--security-only` uses a verified isolated security view); configure the independent security worker for `apt-daily-upgrade` |
 | 2 | ssh | optional `ssh-user` provisioning; `ssh-hardening` is standalone |
 | 3 | firewall | allow 22345/tcp and current SSH ports first, default deny incoming / allow outgoing, enable |
-| 4 | fail2ban | apt install fail2ban + nftables; `jail.d/99-lhm.local` uses detected SSH ports with fallback, systemd backend, aggressive mode, maxretry 3, findtime 30m, incremental bantime starting at 8h; optional Caddy jail; never edit `jail.local` |
-| 5 | sysctl+sandbox | sysctl.d template (rp_filter, no icmp redirects accept, kptr_restrict=2, dmesg_restrict, unprivileged_bpf_disabled); sandbox drop-ins for fixed whitelist only (nginx, fail2ban; sshd excluded) with pending-activation tracking and recovery attempts on reload/restart failure |
-| 6 | logging/audit/alert/backup | persistent journald + logrotate; auditd rules + immutability and marker checks; daily alert via a 0700 script with a TTY-configured webhook; daily locked, staged tar backup of `/etc` and `/home` with SHA-256 manifest and rotation |
+| 4 | fail2ban | apt install fail2ban + nftables; `jail.d/99-lhm.local` follows detected SSH ports (live apply fails closed without overwriting existing config if unconfirmed), systemd backend, aggressive mode, maxretry 3, findtime 30m, incremental bantime starting at 8h, live daemon action and nftables rule verification; optional Caddy jail; never edit `jail.local` |
+| 5 | sysctl+sandbox | sysctl.d template (rp_filter, no icmp redirects accept, kptr_restrict=2, dmesg_restrict, unprivileged_bpf_disabled); sandbox drop-ins for fixed whitelist only (nginx, fail2ban; sshd excluded) with tri-state `NeedDaemonReload`, pending-activation tracking, and verified rollback on reload/restart failure |
+| 6 | logging/audit/alert/backup | persistent journald + logrotate; auditd rules + immutability and normalized rule-by-rule live verification; daily alert via a 0700 script configured with `--webhook-file` or TTY prompt, persistent timer, and first-run retry window state; daily locked, staged tar backup of `/etc` and `/home` with ancestor+marker checks, verified SHA-256 manifest, and complete-archive-safe rotation |
 
 **App service (explicit only):** `query app-service UNIT.service` and
 `apply app-service UNIT.service` operate on one guarded systemd service

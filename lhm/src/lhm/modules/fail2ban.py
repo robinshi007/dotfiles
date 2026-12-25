@@ -242,11 +242,25 @@ def _apply_fail2ban_locked(
         if stale_direct and caddy_mode == "off":
             caddy_notice = "Caddy direct attestation expired or configuration changed; disabling"
         detected_ssh_ports = ssh_module.effective_ports(runner)
-        ssh_port_spec = (
-            ",".join(str(p) for p in detected_ssh_ports)
-            if detected_ssh_ports
-            else str(ssh_module.managed_port_from_dropin() or SSH_PORT)
-        )
+        ssh_port_unconfirmed = not detected_ssh_ports
+        if ssh_port_unconfirmed:
+            if not runner.dry_run:
+                return [
+                    StepResult(
+                        "fail2ban",
+                        Status.FAIL,
+                        "cannot confirm effective SSH port(s) from sshd/socket/ss; "
+                        "preserving existing fail2ban configuration",
+                    )
+                ]
+            existing_ports = policy.configured_sshd_ports(current)
+            ssh_port_spec = (
+                ",".join(str(p) for p in existing_ports)
+                if existing_ports
+                else str(ssh_module.managed_port_from_dropin() or SSH_PORT)
+            )
+        else:
+            ssh_port_spec = ",".join(str(p) for p in detected_ssh_ports)
         desired = desired_conf(
             bantime=bantime,
             findtime=findtime,
@@ -305,6 +319,11 @@ def _apply_fail2ban_locked(
         if jail_needed
         else f"  - {JAIL_DROPIN} already current (skip)"
     )
+    if ssh_port_unconfirmed:
+        plan.append(
+            f"  - WARNING: effective SSH port unconfirmed in dry-run "
+            f"(previewing port {ssh_port_spec}; apply requires confirmed SSH ports)"
+        )
     if use_caddy:
         plan.append(
             f"  - write {filter_path} (caddy jail: port {CADDY_PORTS}, "
@@ -564,6 +583,9 @@ class _Inspection(TypedDict):
     ssh_ports: list[int] | None
     sshd_jail_ports: list[int] | None
     sshd_action_ports: list[int] | None
+    sshd_nft_state: client.NftRuleState | None
+    sshd_nft_ports: list[int] | None
+    sshd_currently_banned: int | None
     caddy_filter: str
     caddy_filter_present: bool | None
     caddy_enabled: bool | None
@@ -588,13 +610,24 @@ def inspect(runner: Runner, *, probe_package: bool = True) -> _Inspection:
     files = JailFiles(JAIL_DROPIN, LEGACY_JAIL_LOCAL)
     current = policy.read(JAIL_DROPIN)
     detected_ssh_ports = ssh_module.effective_ports(runner)
-    ssh_port_spec = (
-        ",".join(str(p) for p in detected_ssh_ports)
-        if detected_ssh_ports
-        else str(ssh_module.managed_port_from_dropin() or SSH_PORT)
-    )
     sshd_jail_ports = policy.configured_sshd_ports(current)
-    action_ports = client.jail_action_ports(runner, "sshd") if active else None
+    if detected_ssh_ports:
+        ssh_port_spec = ",".join(str(p) for p in detected_ssh_ports)
+    elif sshd_jail_ports:
+        ssh_port_spec = ",".join(str(p) for p in sshd_jail_ports)
+    else:
+        ssh_port_spec = str(ssh_module.managed_port_from_dropin() or SSH_PORT)
+    if active:
+        currently_banned = client.jail_currently_banned(runner, "sshd")
+        probe = client.probe_sshd_action(runner, currently_banned=currently_banned)
+        action_ports = probe.daemon_ports
+        nft_state: client.NftRuleState | None = probe.nft_state
+        nft_ports = probe.nft_ports
+    else:
+        currently_banned = None
+        action_ports = None
+        nft_state = None
+        nft_ports = None
     caddy_mode, caddy_jail = recovery.configured_caddy(current or "")
     try:
         caddy_live = client.jail_live(runner, caddy_jail) if caddy_jail is not None else None
@@ -630,6 +663,9 @@ def inspect(runner: Runner, *, probe_package: bool = True) -> _Inspection:
         "ssh_ports": detected_ssh_ports,
         "sshd_jail_ports": sshd_jail_ports,
         "sshd_action_ports": sorted(action_ports) if action_ports is not None else None,
+        "sshd_nft_state": nft_state,
+        "sshd_nft_ports": sorted(nft_ports) if nft_ports is not None else None,
+        "sshd_currently_banned": currently_banned,
         "caddy_filter": str(filter_path),
         "caddy_filter_present": client.query_presence(filter_path, regular=True),
         "caddy_enabled": caddy_enabled,

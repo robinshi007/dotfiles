@@ -52,15 +52,25 @@ if project["requires-python"] != "==3.13.*":
     raise SystemExit(1)
 ' || die 'review and commit the Python 3.13 migration before installing'
 
-git -C "$repo" ls-tree -rz --full-tree "$commit" -- \
-    lhm/pyproject.toml lhm/src/lhm lhm/templates |
-    while IFS= read -r -d '' entry; do
-        case "${entry%% *}:${entry#*$'\t'}" in
-            100644:lhm/pyproject.toml|100644:lhm/src/lhm/*.py|100755:lhm/src/lhm/*.py|\
-            100644:lhm/templates/*.tmpl|100755:lhm/templates/*.tmpl) ;;
-            *) die 'committed build inputs contain an unexpected file' ;;
-        esac
-    done
+have_pyproject=false
+have_constraints=false
+have_py=false
+have_tmpl=false
+while IFS= read -r -d '' entry; do
+    case "${entry%% *}:${entry#*$'\t'}" in
+        100644:lhm/pyproject.toml) have_pyproject=true ;;
+        100644:lhm/build-constraints.txt) have_constraints=true ;;
+        100644:lhm/src/lhm/*.py|100755:lhm/src/lhm/*.py) have_py=true ;;
+        100644:lhm/templates/*.tmpl|100755:lhm/templates/*.tmpl) have_tmpl=true ;;
+        *) die 'committed build inputs contain an unexpected file' ;;
+    esac
+done < <(
+    git -C "$repo" ls-tree -rz --full-tree "$commit" -- \
+        lhm/pyproject.toml lhm/build-constraints.txt lhm/src/lhm lhm/templates
+)
+wait "$!"
+"$have_pyproject" && "$have_constraints" && "$have_py" && "$have_tmpl" \
+    || die 'committed build inputs are missing required files'
 
 command -v uv >/dev/null || die 'install uv to build the wheel as an unprivileged user'
 if [[ $mode == update ]]; then

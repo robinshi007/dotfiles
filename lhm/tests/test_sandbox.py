@@ -52,6 +52,9 @@ def test_dropin_content(fake_exec: Any, unit_dir: Path, monkeypatch: pytest.Monk
         ("systemctl show -p LoadState --value fail2ban.service", 0, "loaded\n", "")
     )
     fake_exec.responses.append(
+        ("systemctl show -p NeedDaemonReload --value fail2ban.service", 0, "no\n", "")
+    )
+    fake_exec.responses.append(
         (
             "systemd-analyze security fail2ban.service",
             0,
@@ -87,6 +90,9 @@ def test_missing_unit_is_skipped_with_warning(
     fake_exec.responses.append(
         ("systemctl show -p LoadState --value fail2ban.service", 0, "loaded\n", "")
     )
+    fake_exec.responses.append(
+        ("systemctl show -p NeedDaemonReload --value fail2ban.service", 0, "no\n", "")
+    )
     results = sandbox.apply_sandbox(Runner(exec_fn=fake_exec), services=["nginx", "fail2ban"])
     skip = next(r for r in results if r.name == "skip nginx.service")
     assert skip.status is Status.SKIPPED
@@ -111,6 +117,9 @@ def test_rerun_with_missing_unit_is_idempotent(
     fake_exec.responses.append(
         ("systemctl show -p LoadState --value fail2ban.service", 0, "loaded\n", "")
     )
+    fake_exec.responses.append(
+        ("systemctl show -p NeedDaemonReload --value fail2ban.service", 0, "no\n", "")
+    )
     results = sandbox.apply_sandbox(Runner(exec_fn=fake_exec), services=["nginx", "fail2ban"])
     executed = [" ".join(call) for call in fake_exec.calls]
     assert "systemctl daemon-reload" not in executed
@@ -129,6 +138,8 @@ class RestartFailingExec:
         self.calls.append(list(cmd))
         if cmd[:4] == ["systemctl", "show", "-p", "LoadState"]:
             return subprocess.CompletedProcess(cmd, 0, "loaded\n", "")
+        if cmd[:4] == ["systemctl", "show", "-p", "NeedDaemonReload"]:
+            return subprocess.CompletedProcess(cmd, 0, "no\n", "")
         if cmd == ["systemctl", "restart", "fail2ban.service"] and self.remaining_failures > 0:
             self.remaining_failures -= 1
             return subprocess.CompletedProcess(cmd, 1, "", "Job failed: exit code 226/NAMESPACE")
@@ -194,6 +205,8 @@ def test_daemon_reload_failure_rolls_back_all_dropins(
         nonlocal reload_failed
         if cmd[:4] == ["systemctl", "show", "-p", "LoadState"]:
             return subprocess.CompletedProcess(cmd, 0, "loaded\n", "")
+        if cmd[:4] == ["systemctl", "show", "-p", "NeedDaemonReload"]:
+            return subprocess.CompletedProcess(cmd, 0, "no\n", "")
         if cmd == ["systemctl", "daemon-reload"] and not reload_failed:
             reload_failed = True
             return subprocess.CompletedProcess(cmd, 1, "", "D-Bus error")
@@ -218,6 +231,8 @@ def test_first_service_restart_failure_rolls_back_all_modified_services(
         nonlocal failed_once
         if cmd[:4] == ["systemctl", "show", "-p", "LoadState"]:
             return subprocess.CompletedProcess(cmd, 0, "loaded\n", "")
+        if cmd[:4] == ["systemctl", "show", "-p", "NeedDaemonReload"]:
+            return subprocess.CompletedProcess(cmd, 0, "no\n", "")
         if cmd == ["systemctl", "restart", "nginx.service"] and not failed_once:
             failed_once = True
             return subprocess.CompletedProcess(cmd, 1, "", "226/NAMESPACE")
@@ -271,6 +286,63 @@ def test_load_state_probe_failure_is_unknown_and_fails_apply(
     assert "LoadState" in results[0].detail
 
 
+@pytest.mark.parametrize("rc", [1, 124])
+def test_need_daemon_reload_probe_failure_is_unknown_and_fails_apply(
+    rc: int, fake_exec: Any, unit_dir: Path
+) -> None:
+    from lhm import checkers
+
+    path = sandbox.dropin_path("fail2ban")
+    path.parent.mkdir(parents=True)
+    path.write_text(sandbox.desired_dropin("fail2ban"), encoding="utf-8")
+    fake_exec.responses.extend(
+        [
+            ("systemctl show -p LoadState --value nginx.service", 0, "not-found\n", ""),
+            ("systemctl show -p LoadState --value fail2ban.service", 0, "loaded\n", ""),
+            ("systemctl show -p NeedDaemonReload --value fail2ban.service", rc, "", "timed out"),
+        ]
+    )
+    ok, detail = checkers.check_sandbox(Runner(exec_fn=fake_exec))
+    assert ok is None
+    assert "activation state unverifiable" in detail
+    results = sandbox.apply_sandbox(Runner(exec_fn=fake_exec), services=["fail2ban"])
+    assert results[0].status is Status.FAIL
+    assert "NeedDaemonReload" in results[0].detail
+
+
+def test_rollback_retains_pending_marker_when_recovery_daemon_reload_fails(
+    unit_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(sandbox, "confirm_once", lambda plan: True)
+    reload_calls = 0
+
+    def exec_fn(cmd: list[str], _timeout: float | None) -> subprocess.CompletedProcess[str]:
+        nonlocal reload_calls
+        if cmd[:4] == ["systemctl", "show", "-p", "LoadState"]:
+            return subprocess.CompletedProcess(cmd, 0, "loaded\n", "")
+        if cmd[:4] == ["systemctl", "show", "-p", "NeedDaemonReload"]:
+            return subprocess.CompletedProcess(cmd, 0, "no\n", "")
+        if cmd == ["systemctl", "daemon-reload"]:
+            reload_calls += 1
+            # First reload succeeds, recovery reload during rollback fails.
+            return (
+                subprocess.CompletedProcess(cmd, 0, "", "")
+                if reload_calls == 1
+                else subprocess.CompletedProcess(cmd, 1, "", "bus down")
+            )
+        if cmd == ["systemctl", "restart", "fail2ban.service"]:
+            return subprocess.CompletedProcess(cmd, 1, "", "226/NAMESPACE")
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    results = sandbox.apply_sandbox(Runner(exec_fn=exec_fn), services=["fail2ban"])
+    restart = next(r for r in results if r.name == "restart fail2ban.service")
+    assert restart.status is Status.FAIL
+    assert "recovery daemon-reload failed" in restart.detail
+    assert "activation markers retained" in restart.detail
+    assert not sandbox.dropin_path("fail2ban").exists()
+    assert sandbox.pending_marker_path("fail2ban").exists()
+
+
 def test_invalid_utf8_dropin_is_unknown_and_fails_apply(
     fake_exec: Any, unit_dir: Path
 ) -> None:
@@ -281,13 +353,15 @@ def test_invalid_utf8_dropin_is_unknown_and_fails_apply(
     path.write_bytes(b"\xff\xfe")
     fake_exec.responses.extend(
         [
-            ("systemctl show -p LoadState --value nginx.service", 0, "not-found\n", ""),
+            ("systemctl show -p LoadState --value nginx.service", 0, "loaded\n", ""),
             ("systemctl show -p LoadState --value fail2ban.service", 0, "loaded\n", ""),
+            ("systemctl show -p NeedDaemonReload", 0, "no\n", ""),
         ]
     )
     ok, detail = checkers.check_sandbox(Runner(exec_fn=fake_exec))
     assert ok is None
     assert "unreadable" in detail
+    assert "nginx drop-in missing or differs" in detail
     results = sandbox.apply_sandbox(Runner(exec_fn=fake_exec), services=["fail2ban"])
     assert results[0].status is Status.FAIL
     assert "UTF-8" in results[0].detail

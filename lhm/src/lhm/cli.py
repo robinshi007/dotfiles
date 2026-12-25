@@ -186,7 +186,8 @@ def _validate_apply_all_args(args: argparse.Namespace, webhook: str) -> str | No
     """Validate all ``apply all`` parameters upfront before any module runs."""
     try:
         alert_module.validate_webhook(webhook)
-        backup_module.validate_target(args.target)
+        target_dir = backup_module.validate_target(args.target)
+        backup_module.preflight_target(target_dir)
         if args.keep < 1:
             return f"invalid --keep {args.keep}: must be >= 1"
         fail2ban_policy.time_value("bantime", args.bantime)

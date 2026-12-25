@@ -304,9 +304,9 @@ def test_render_shell_template_leaves_shell_vars_alone() -> None:
     assert "TARGET_DIR='/srv/b'" in rendered
     assert "KEEP=7" in rendered
     # Shell-only constructs survive: $VAR, $(...), $((...)), ${VAR}
-    assert 'OUT="$TARGET_DIR/lhm-backup-$STAMP.tar.gz"' in rendered
+    assert 'BASE="lhm-backup-$STAMP' in rendered
     assert "STAMP=$(date -u" in rendered
-    assert "tail -n +$((KEEP + 1))" in rendered
+    assert "count=$((count + 1))" in rendered
 
 
 def test_render_shell_template_requires_all_variables() -> None:

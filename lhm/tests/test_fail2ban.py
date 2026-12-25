@@ -48,6 +48,44 @@ DEBUG_DUMP = """['set', 'sshd', 'maxretry', 3]
 ['set', 'sshd', 'action', 'nftables-multiport', 'port', '22345']
 """
 
+SS_PORT_22345 = (
+    "State  Recv-Q Send-Q Local Address:Port  Peer Address:Port Process\n"
+    'LISTEN 0 128 0.0.0.0:22345 0.0.0.0:* users:(("sshd",pid=1,fd=3))\n'
+)
+
+SSHD_ACTIONS_OUT = "The jail sshd has the following actions:\nnftables-multiport\n"
+
+SSHD_ACTIONSTART_22345 = (
+    "nft add table inet f2b-table\n"
+    "nft -- add chain inet f2b-table f2b-chain \\{ type filter hook input priority -1 \\; \\}\n"
+    "nft add set inet f2b-table addr-set-sshd \\{ type ipv4_addr\\; \\}\n"
+    "nft add rule inet f2b-table f2b-chain meta l4proto tcp tcp dport \\{ 22345 \\} "
+    "ip saddr @addr-set-sshd reject\n"
+)
+
+NFT_SSHD_CHAIN_22345 = """table inet f2b-table {
+    chain f2b-chain {
+        type filter hook input priority -1; policy accept;
+        meta l4proto tcp tcp dport 22345 ip saddr @addr-set-sshd reject
+    }
+}
+"""
+
+
+def _mock_ssh_ports(fake_exec: Any, ports: tuple[int, ...] = (22345,)) -> None:
+    lines = ["State  Recv-Q Send-Q Local Address:Port  Peer Address:Port Process"]
+    for idx, port in enumerate(ports, start=3):
+        lines.append(
+            f'LISTEN 0 128 0.0.0.0:{port} 0.0.0.0:* users:(("sshd",pid=1,fd={idx}))'
+        )
+    fake_exec.responses.extend(
+        [
+            ("systemctl is-active ssh.socket", 3, "inactive\n", ""),
+            ("systemctl is-active sshd.socket", 3, "inactive\n", ""),
+            ("ss -tlnp", 0, "\n".join(lines) + "\n", ""),
+        ]
+    )
+
 
 @pytest.fixture
 def jail_path(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
@@ -87,8 +125,13 @@ def files(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fake_exec: FakeExec) 
     return root
 
 
-def _fake_tools(fake_exec: Any, *, active: bool = True) -> None:
-    """Baseline probe answers: installed, active, sshd jail, increment active."""
+def _fake_tools(
+    fake_exec: Any,
+    *,
+    active: bool = True,
+    nft_chain: str | None = NFT_SSHD_CHAIN_22345,
+) -> None:
+    """Baseline probe answers: installed, active, sshd jail, increment & live actions."""
     fake_exec.responses.extend(
         [
             ("dpkg-query", 0, "install ok installed", ""),
@@ -100,10 +143,22 @@ def _fake_tools(fake_exec: Any, *, active: bool = True) -> None:
             ),
             ("fail2ban-client status sshd", 0, JAIL_STATUS, ""),
             ("fail2ban-client get sshd bantime", 0, "28800\n", ""),
+            ("fail2ban-client get sshd actions", 0, SSHD_ACTIONS_OUT, ""),
+            (
+                "fail2ban-client get sshd action nftables-multiport actionstart",
+                0,
+                SSHD_ACTIONSTART_22345,
+                "",
+            ),
             ("fail2ban-client -d", 0, DEBUG_DUMP, ""),
             ("systemctl list-unit-files caddy.service", 0, "UNIT FILE STATE PRESET\n", ""),
         ]
     )
+    if nft_chain is not None:
+        fake_exec.responses.append(
+            ("nft --numeric list chain inet f2b-table f2b-chain", 0, nft_chain, "")
+        )
+    _mock_ssh_ports(fake_exec)
 
 
 def test_template_has_strict_sshd_values(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -521,6 +576,7 @@ def test_apply_installs_writes_and_verifies(
     fake_exec: Any, files: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(fail2ban, "confirm_once", lambda plan: True)
+    _mock_ssh_ports(fake_exec)
     fake_exec.responses.extend(
         [
             ("dpkg-query -W -f=${Status} fail2ban", 1, "", "not installed"),
@@ -529,7 +585,15 @@ def test_apply_installs_writes_and_verifies(
             ("systemctl is-enabled fail2ban", 1, "disabled\n", ""),
             ("fail2ban-client status sshd", 0, JAIL_STATUS, ""),
             ("fail2ban-client get sshd bantime", 0, "28800\n", ""),
+            ("fail2ban-client get sshd actions", 0, SSHD_ACTIONS_OUT, ""),
+            (
+                "fail2ban-client get sshd action nftables-multiport actionstart",
+                0,
+                SSHD_ACTIONSTART_22345,
+                "",
+            ),
             ("fail2ban-client -d", 0, DEBUG_DUMP, ""),
+            ("nft --numeric list chain inet f2b-table f2b-chain", 0, NFT_SSHD_CHAIN_22345, ""),
         ]
     )
     results = fail2ban.apply_fail2ban(Runner(exec_fn=fake_exec))
@@ -538,10 +602,13 @@ def test_apply_installs_writes_and_verifies(
     assert names["install fail2ban nftables"] is Status.CHANGED
     assert names[f"write {dropin}"] is Status.CHANGED
     assert names["enable --now fail2ban"] is Status.CHANGED
-    assert results[-4].status is Status.OK
-    assert "currently banned: 1" in results[-4].detail
-    assert "8h effective" in results[-3].detail
-    assert "incrementing bans active" in results[-2].detail
+    assert results[-5].status is Status.OK
+    assert "currently banned: 1" in results[-5].detail
+    assert "8h effective" in results[-4].detail
+    assert "incrementing bans active" in results[-3].detail
+    assert results[-2].name == "verify sshd ban port"
+    assert results[-2].status is Status.OK
+    assert "22345" in results[-2].detail
     assert results[-1].status is Status.SKIPPED
     content = dropin.read_text(encoding="utf-8")
     assert "port = 22345" in content
@@ -624,13 +691,14 @@ def _fake_access_tools(
     nft_cleanup: tuple[int, str] = (0, '{"nftables":[]}'),
     mismatch: str | None = None,
 ) -> Runner:
-    _fake_tools(fake_exec)
+    _fake_tools(fake_exec, nft_chain=None)
     digest = hashlib.sha256(CADDY_RUNTIME.encode()).hexdigest()
     direct = policy.DirectAccess(digest, ("/private",), DIRECT_GENERATION)
     jail = old_jail or direct.jail
     chain = """table inet f2b-table {
     chain f2b-chain {
         type filter hook input priority -1; policy accept;
+        meta l4proto tcp tcp dport 22345 ip saddr @addr-set-sshd reject
         tcp dport { 80, 443 } ip saddr @addr-set-caddy-lhm-access reject
         tcp dport { 80, 443 } ip6 saddr @addr6-set-caddy-lhm-access reject
         udp dport 443 ip saddr @addr-set-caddy-lhm-access-quic reject
@@ -1155,6 +1223,13 @@ def test_first_install_autostart_is_reversed_on_failure_before_activation(
             return subprocess.CompletedProcess(cmd, code, text, "")
 
         nonlocal installed, active, enable
+        if cmd in (
+            ["systemctl", "is-active", "ssh.socket"],
+            ["systemctl", "is-active", "sshd.socket"],
+        ):
+            return result(3, "inactive\n")
+        if cmd == ["ss", "-tlnp"]:
+            return result(0, SS_PORT_22345)
         if cmd == ["dpkg-query", "-W", "-f=${Status}", "fail2ban"]:
             return result(1)
         if cmd == ["systemctl", "is-active", "fail2ban"]:
@@ -1674,7 +1749,9 @@ def test_second_run_is_idempotent(
     statuses = [r.status for r in results]
     # install, write drop-in and reload are skipped; the caddy jail is not enabled.
     assert statuses.count(Status.SKIPPED) == 4
-    assert results[-4].status is Status.OK
+    assert results[-5].status is Status.OK
+    assert results[-2].name == "verify sshd ban port"
+    assert results[-2].status is Status.OK
     assert not (dropin.parent / "99-lhm.local.bak").exists()
     executed = [" ".join(call) for call in fake_exec.calls]
     assert not any("apt-get install" in call for call in executed)
@@ -1687,6 +1764,7 @@ def test_verify_fails_without_sshd_jail(
     fake_exec: Any, files: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(fail2ban, "confirm_once", lambda plan: True)
+    _mock_ssh_ports(fake_exec)
     fake_exec.responses.extend(
         [
             ("dpkg-query", 0, "install ok installed", ""),
@@ -1708,6 +1786,7 @@ def test_verify_degrades_to_skipped_without_client(
     through fail2ban-client, so a missing client is a hard failure, not a skip.
     """
     monkeypatch.setattr(fail2ban, "confirm_once", lambda plan: True)
+    _mock_ssh_ports(fake_exec)
     fake_exec.responses.extend(
         [
             ("dpkg-query", 0, "install ok installed", ""),
@@ -1726,7 +1805,7 @@ def test_verify_skips_bantime_when_client_cannot_read(
     monkeypatch.setattr(fail2ban, "confirm_once", lambda plan: True)
     _fake_tools(fake_exec)
     fake_exec.responses.insert(
-        3, ("fail2ban-client get sshd bantime", 255, "", "permission denied")
+        0, ("fail2ban-client get sshd bantime", 255, "", "permission denied")
     )
     results = fail2ban.apply_fail2ban(Runner(exec_fn=fake_exec))
     names = {r.name: r.status for r in results}
@@ -1874,17 +1953,19 @@ def test_check_reports_ok_when_everything_is_in_place(
     dbfile = tmp_path / "lib" / "fail2ban.sqlite3"
     dbfile.parent.mkdir(parents=True)
     dbfile.write_bytes(b"db")
-    ss_out = (
-        "State  Recv-Q Send-Q Local Address:Port  Peer Address:Port Process\n"
-        'LISTEN 0 128 0.0.0.0:22345 0.0.0.0:* users:(("sshd",pid=1,fd=3))\n'
-    )
     fake_exec.responses.extend(
         [
             ("dpkg-query", 0, "install ok installed", ""),
             ("systemctl is-active fail2ban", 0, "active\n", ""),
-            ("systemctl is-active ssh.socket", 3, "inactive\n", ""),
-            ("systemctl is-active sshd.socket", 3, "inactive\n", ""),
-            ("ss -tlnp", 0, ss_out, ""),
+            ("fail2ban-client status sshd", 0, JAIL_STATUS, ""),
+            ("fail2ban-client get sshd actions", 0, SSHD_ACTIONS_OUT, ""),
+            (
+                "fail2ban-client get sshd action nftables-multiport actionstart",
+                0,
+                SSHD_ACTIONSTART_22345,
+                "",
+            ),
+            ("nft --numeric list chain inet f2b-table f2b-chain", 0, NFT_SSHD_CHAIN_22345, ""),
             (
                 "fail2ban-client -d",
                 0,
@@ -1894,6 +1975,7 @@ def test_check_reports_ok_when_everything_is_in_place(
             ),
         ]
     )
+    _mock_ssh_ports(fake_exec)
     ok, detail = checkers.check_fail2ban(Runner(exec_fn=fake_exec))
     assert ok is True, detail
     assert "sshd jail configured and active" in detail
@@ -1905,31 +1987,45 @@ def test_fail2ban_follows_custom_and_multi_ssh_ports(
     from lhm import checkers
 
     monkeypatch.setattr(fail2ban, "confirm_once", lambda plan: True)
-    ss_out = (
-        "State  Recv-Q Send-Q Local Address:Port  Peer Address:Port Process\n"
-        'LISTEN 0 128 0.0.0.0:22 0.0.0.0:* users:(("sshd",pid=1,fd=3))\n'
-        'LISTEN 0 128 0.0.0.0:2222 0.0.0.0:* users:(("sshd",pid=1,fd=4))\n'
-    )
     dbfile = tmp_path / "lib" / "fail2ban.sqlite3"
     dbfile.parent.mkdir(parents=True)
     dbfile.write_bytes(b"db")
     dump_multi = (
         f"['set', 'dbfile', '{dbfile}']\n"
         "['set', 'sshd', 'bantime.increment', True]\n"
-        "['set', 'sshd', 'action', 'nftables-multiport', 'port', '22,2222']\n"
+        "['multi-set', 'sshd', 'action', 'nftables-multiport', "
+        "[['actionstart', 'nft add rule inet f2b-table f2b-chain meta l4proto tcp "
+        "tcp dport \\\\{ 22, 2222 \\\\} ip saddr @addr-set-sshd reject']]]\n"
     )
+    actionstart_multi = (
+        "nft add rule inet f2b-table f2b-chain meta l4proto tcp tcp dport \\{ 22, 2222 \\} "
+        "ip saddr @addr-set-sshd reject\n"
+    )
+    nft_chain_multi = """table inet f2b-table {
+    chain f2b-chain {
+        type filter hook input priority -1; policy accept;
+        meta l4proto tcp tcp dport { 22, 2222 } ip saddr @addr-set-sshd reject
+    }
+}
+"""
     fake_exec.responses.extend(
         [
             ("dpkg-query", 0, "install ok installed", ""),
             ("systemctl is-active fail2ban", 0, "active\n", ""),
-            ("systemctl is-active ssh.socket", 3, "inactive\n", ""),
-            ("systemctl is-active sshd.socket", 3, "inactive\n", ""),
-            ("ss -tlnp", 0, ss_out, ""),
             ("fail2ban-client status sshd", 0, JAIL_STATUS, ""),
             ("fail2ban-client get sshd bantime", 0, "28800\n", ""),
+            ("fail2ban-client get sshd actions", 0, SSHD_ACTIONS_OUT, ""),
+            (
+                "fail2ban-client get sshd action nftables-multiport actionstart",
+                0,
+                actionstart_multi,
+                "",
+            ),
+            ("nft --numeric list chain inet f2b-table f2b-chain", 0, nft_chain_multi, ""),
             ("fail2ban-client -d", 0, dump_multi, ""),
         ]
     )
+    _mock_ssh_ports(fake_exec, (22, 2222))
     results = fail2ban.apply_fail2ban(Runner(exec_fn=fake_exec))
     assert all(r.status is not Status.FAIL for r in results), results
     content = (files / "jail.d" / "99-lhm.local").read_text(encoding="utf-8")
@@ -1937,23 +2033,32 @@ def test_fail2ban_follows_custom_and_multi_ssh_ports(
     ok, detail = checkers.check_fail2ban(Runner(exec_fn=fake_exec))
     assert ok is True, detail
 
-    # Mismatched live action port (only covering 22) must fail check_fail2ban.
+    # Mismatched live daemon action port (only covering 22) must fail check_fail2ban.
     mismatch_exec = FakeExec(
         [
             ("dpkg-query", 0, "install ok installed", ""),
             ("systemctl is-active fail2ban", 0, "active\n", ""),
-            ("systemctl is-active ssh.socket", 3, "inactive\n", ""),
-            ("systemctl is-active sshd.socket", 3, "inactive\n", ""),
-            ("ss -tlnp", 0, ss_out, ""),
+            ("fail2ban-client status sshd", 0, JAIL_STATUS, ""),
+            ("fail2ban-client get sshd actions", 0, SSHD_ACTIONS_OUT, ""),
             (
-                "fail2ban-client -d",
+                "fail2ban-client get sshd action nftables-multiport actionstart",
                 0,
-                f"['set', 'dbfile', '{dbfile}']\n"
-                "['set', 'sshd', 'action', 'nftables-multiport', 'port', '22']\n",
+                "nft add rule inet f2b-table f2b-chain tcp dport 22 "
+                "ip saddr @addr-set-sshd reject\n",
                 "",
             ),
+            (
+                "nft --numeric list chain inet f2b-table f2b-chain",
+                0,
+                "table inet f2b-table {\n  chain f2b-chain {\n"
+                "    type filter hook input priority -1; policy accept;\n"
+                "    tcp dport 22 ip saddr @addr-set-sshd reject\n  }\n}\n",
+                "",
+            ),
+            ("fail2ban-client -d", 0, f"['set', 'dbfile', '{dbfile}']\n", ""),
         ]
     )
+    _mock_ssh_ports(mismatch_exec, (22, 2222))
     ok, detail = checkers.check_fail2ban(Runner(exec_fn=mismatch_exec))
     assert ok is False
     assert "do not cover SSH port(s) 22,2222" in detail
@@ -1974,14 +2079,20 @@ def test_check_fail2ban_returns_unknown_when_ssh_ports_unverifiable(
         [
             ("dpkg-query", 0, "install ok installed", ""),
             ("systemctl is-active fail2ban", 0, "active\n", ""),
+            ("systemctl is-active ssh.socket", 3, "inactive\n", ""),
+            ("systemctl is-active sshd.socket", 3, "inactive\n", ""),
             ("ss -tlnp", 1, "", "ss unavailable"),
+            ("sshd -T", 1, "", "permission denied"),
+            ("fail2ban-client status sshd", 0, JAIL_STATUS, ""),
+            ("fail2ban-client get sshd actions", 0, SSHD_ACTIONS_OUT, ""),
             (
-                "fail2ban-client -d",
+                "fail2ban-client get sshd action nftables-multiport actionstart",
                 0,
-                f"['set', 'dbfile', '{dbfile}']\n"
-                "['set', 'sshd', 'action', 'nftables-multiport', 'port', '22345']\n",
+                SSHD_ACTIONSTART_22345,
                 "",
             ),
+            ("nft --numeric list chain inet f2b-table f2b-chain", 0, NFT_SSHD_CHAIN_22345, ""),
+            ("fail2ban-client -d", 0, f"['set', 'dbfile', '{dbfile}']\n", ""),
         ]
     )
     ok, detail = checkers.check_fail2ban(Runner(exec_fn=fake_exec))
@@ -2000,3 +2111,196 @@ def test_invalid_utf8_jail_dropin_handled_safely(
     assert policy.read(dropin) is None
     ok, _detail = checkers.check_fail2ban(Runner(exec_fn=fake_exec))
     assert ok is False
+
+
+def test_apply_fails_closed_when_ssh_ports_unconfirmed_preserving_dropin(
+    fake_exec: Any,
+    files: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setattr(fail2ban, "confirm_once", lambda plan: True)
+    dropin = files / "jail.d" / "99-lhm.local"
+    dropin.parent.mkdir(parents=True)
+    existing = policy.desired_conf(ssh_port="2222")
+    dropin.write_text(existing, encoding="utf-8")
+    fake_exec.responses.extend(
+        [
+            ("systemctl is-active ssh.socket", 3, "inactive\n", ""),
+            ("systemctl is-active sshd.socket", 3, "inactive\n", ""),
+            ("ss -tlnp", 1, "", "ss unavailable"),
+            ("sshd -T", 1, "", "sshd -T unavailable"),
+        ]
+    )
+
+    results = fail2ban.apply_fail2ban(Runner(exec_fn=fake_exec))
+    assert results[0].status is Status.FAIL
+    assert "cannot confirm effective SSH port" in results[0].detail
+    assert dropin.read_text(encoding="utf-8") == existing
+    assert not any("reload" in cmd for cmd in fake_exec.calls)
+
+    # Dry-run previews the existing port with an explicit warning.
+    dry_results = fail2ban.apply_fail2ban(Runner(dry_run=True, exec_fn=fake_exec))
+    out = capsys.readouterr().out
+    assert all(r.status is not Status.FAIL for r in dry_results)
+    assert "WARNING: effective SSH port unconfirmed in dry-run" in out
+    assert "previewing port 2222" in out
+
+
+def test_parse_dump_action_ports_handles_fail2ban_1_1_multi_set() -> None:
+    dump_single = (
+        "['multi-set', 'sshd', 'action', 'nftables-multiport', "
+        "[['actionstart', 'nft add rule inet f2b-table f2b-chain meta l4proto tcp "
+        "tcp dport \\\\{ ssh \\\\} ip saddr @addr-set-sshd reject']]]\n"
+    )
+    assert client.parse_dump_action_ports(dump_single, "sshd") == {22}
+
+    dump_multi = (
+        "['multi-set', 'sshd', 'action', 'nftables-multiport', "
+        "[['actionstart', 'nft add rule inet f2b-table f2b-chain meta l4proto tcp "
+        "tcp dport \\\\{ 22, 2222 \\\\} ip saddr @addr-set-sshd reject']]]\n"
+    )
+    assert client.parse_dump_action_ports(dump_multi, "sshd") == {22, 2222}
+
+    dump_port_prop = (
+        "['multi-set', 'sshd', 'action', 'nftables-multiport', [['port', '2222']]]\n"
+    )
+    assert client.parse_dump_action_ports(dump_port_prop, "sshd") == {2222}
+
+
+def test_live_daemon_no_actions_fails_verify_and_check(
+    fake_exec: Any, files: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from lhm import checkers
+
+    monkeypatch.setattr(fail2ban, "confirm_once", lambda plan: True)
+    dropin = files / "jail.d" / "99-lhm.local"
+    dropin.parent.mkdir(parents=True)
+    dropin.write_text(policy.desired_conf(), encoding="utf-8")
+    dbfile = tmp_path / "lib" / "fail2ban.sqlite3"
+    dbfile.parent.mkdir(parents=True)
+    dbfile.write_bytes(b"db")
+    _fake_tools(fake_exec)
+    fake_exec.responses.insert(
+        0, ("fail2ban-client get sshd actions", 0, "No actions for jail sshd\n", "")
+    )
+    fake_exec.responses.insert(0, ("fail2ban-client -d", 0, f"['set', 'dbfile', '{dbfile}']\n", ""))
+
+    results = fail2ban.apply_fail2ban(Runner(exec_fn=fake_exec))
+    by_name = {r.name: r for r in results}
+    assert by_name["verify sshd ban port"].status is Status.FAIL
+    assert "no ban actions loaded" in by_name["verify sshd ban port"].detail
+
+    ok, detail = checkers.check_fail2ban(Runner(exec_fn=fake_exec))
+    assert ok is False
+    assert "no ban actions loaded" in detail
+
+
+@pytest.mark.parametrize(
+    ("scenario", "expected_verify", "expected_check", "detail_needle"),
+    [
+        ("on_demand_zero_bans", Status.OK, True, "on-demand"),
+        ("missing_rule_with_active_bans", Status.FAIL, False, "no nftables"),
+        ("nft_wrong_port", Status.FAIL, False, "do not cover SSH port(s) 22345"),
+        ("nft_unverified", Status.FAIL, None, "unverifiable"),
+        ("daemon_unverified", Status.FAIL, None, "unverifiable"),
+    ],
+)
+def test_sshd_live_action_and_nftables_verification_states(
+    fake_exec: Any,
+    files: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    scenario: str,
+    expected_verify: Status,
+    expected_check: bool | None,
+    detail_needle: str,
+) -> None:
+    from lhm import checkers
+
+    monkeypatch.setattr(fail2ban, "confirm_once", lambda plan: True)
+    dropin = files / "jail.d" / "99-lhm.local"
+    dropin.parent.mkdir(parents=True)
+    dropin.write_text(policy.desired_conf(), encoding="utf-8")
+    dbfile = tmp_path / "lib" / "fail2ban.sqlite3"
+    dbfile.parent.mkdir(parents=True)
+    dbfile.write_bytes(b"db")
+    _fake_tools(fake_exec, nft_chain=None)
+    fake_exec.responses.insert(
+        0,
+        (
+            "fail2ban-client -d",
+            0,
+            f"['set', 'dbfile', '{dbfile}']\n['set', 'sshd', 'bantime.increment', True]\n",
+            "",
+        ),
+    )
+    if scenario == "on_demand_zero_bans":
+        fake_exec.responses.insert(
+            0,
+            (
+                "fail2ban-client status sshd",
+                0,
+                JAIL_STATUS.replace("Currently banned: 1", "Currently banned: 0"),
+                "",
+            ),
+        )
+        fake_exec.responses.insert(
+            0,
+            (
+                "nft --numeric list chain inet f2b-table f2b-chain",
+                1,
+                "",
+                "Error: No such file or directory",
+            ),
+        )
+    elif scenario == "missing_rule_with_active_bans":
+        fake_exec.responses.insert(
+            0,
+            (
+                "nft --numeric list chain inet f2b-table f2b-chain",
+                1,
+                "",
+                "Error: No such file or directory",
+            ),
+        )
+    elif scenario == "nft_wrong_port":
+        fake_exec.responses.insert(
+            0,
+            (
+                "nft --numeric list chain inet f2b-table f2b-chain",
+                0,
+                "table inet f2b-table {\n  chain f2b-chain {\n"
+                "    type filter hook input priority -1; policy accept;\n"
+                "    meta l4proto tcp tcp dport 22 ip saddr @addr-set-sshd reject\n"
+                "  }\n}\n",
+                "",
+            ),
+        )
+    elif scenario == "nft_unverified":
+        fake_exec.responses.insert(
+            0,
+            (
+                "nft --numeric list chain inet f2b-table f2b-chain",
+                1,
+                "",
+                "Error: Operation not permitted",
+            ),
+        )
+    elif scenario == "daemon_unverified":
+        fake_exec.responses.insert(
+            0, ("fail2ban-client get sshd actions", 255, "", "permission denied")
+        )
+        fake_exec.responses.insert(
+            0, ("nft --numeric list chain inet f2b-table f2b-chain", 0, NFT_SSHD_CHAIN_22345, "")
+        )
+
+    results = fail2ban.apply_fail2ban(Runner(exec_fn=fake_exec))
+    step = {r.name: r for r in results}["verify sshd ban port"]
+    assert step.status is expected_verify
+    assert detail_needle in step.detail
+
+    ok, detail = checkers.check_fail2ban(Runner(exec_fn=fake_exec))
+    assert ok is expected_check, detail
+    if expected_check is not True:
+        assert detail_needle in detail
