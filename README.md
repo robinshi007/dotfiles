@@ -32,9 +32,11 @@ Run `term_info` to display `TERM`, `COLORTERM`, `LANG`, `LC_CTYPE`, and `LC_ALL`
 
 ## Safety and limits
 
-- Setup creates missing files and saves originals it will replace under `$HOME/.dotfiles-backup/batch.XXXXXXXX/`, preserving paths relative to `$HOME`. Collect makes no backup, skips missing home files with a warning, preserves private file permissions via private temporary staging, and does not discover new configs. Neither command deletes configs or rewrites identical files.
+- Setup creates missing files and saves originals it will replace under `$HOME/.dotfiles-backup/batch.XXXXXXXX/`, preserving paths relative to `$HOME`. Collect makes no backup, skips missing home files with a warning, and does not discover new configs. Neither command deletes configs or rewrites identical files.
+- Both commands stage files privately. Replacements keep the **destination's** ownership, mode and access ACL. Collecting a `0600` home file onto a `0644` repository file leaves the copy `0644`. Preview and apply warn about wider mode bits but do not evaluate ACLs or block the copy. Check access before running `-r`.
 - Symlinks on managed paths, non-regular file entries, mapping collisions, and home targets inside the repository are rejected. The batch is not transactional: a failure can leave some changes applied. Avoid concurrent edits during a run.
-- `precheck.sh` detects managed Python versions from `uv python list --output-format json` and only updates recognized managed `PATH` blocks in `~/.bash_local`; duplicate, malformed, or unclosed markers are refused without modifying the file.
+- `precheck.sh` detects managed Python versions from `uv python list --output-format json`. A project `.python-version` can change which version `uv python install` selects. Verify the interpreter after an upgrade.
+- Keep custom `PATH` entries on separate lines outside the `# precheck uv python:` block in `~/.bash_local`. An update can replace the entire export line. Duplicate or orphan markers stop that update, but an earlier step may already have appended the local bin directory.
 
 ## Platform and tests
 
