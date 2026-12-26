@@ -365,3 +365,43 @@ def test_invalid_utf8_dropin_is_unknown_and_fails_apply(
     results = sandbox.apply_sandbox(Runner(exec_fn=fake_exec), services=["fail2ban"])
     assert results[0].status is Status.FAIL
     assert "UTF-8" in results[0].detail
+
+
+@pytest.mark.parametrize("failure_mode", ["recovery_reload", "recovery_restart"])
+def test_batch_rollback_retains_marker_for_earlier_restarted_service(
+    failure_mode: str, unit_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(sandbox, "confirm_once", lambda plan: True)
+    reload_calls = 0
+    nginx_restarts = 0
+
+    def exec_fn(cmd: list[str], _timeout: float | None) -> subprocess.CompletedProcess[str]:
+        nonlocal reload_calls, nginx_restarts
+        if cmd[:4] == ["systemctl", "show", "-p", "LoadState"]:
+            return subprocess.CompletedProcess(cmd, 0, "loaded\n", "")
+        if cmd[:4] == ["systemctl", "show", "-p", "NeedDaemonReload"]:
+            return subprocess.CompletedProcess(cmd, 0, "no\n", "")
+        if cmd == ["systemctl", "daemon-reload"]:
+            reload_calls += 1
+            if failure_mode == "recovery_reload" and reload_calls == 2:
+                return subprocess.CompletedProcess(cmd, 1, "", "bus down")
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+        if cmd == ["systemctl", "restart", "nginx.service"]:
+            nginx_restarts += 1
+            if failure_mode == "recovery_restart" and nginx_restarts == 2:
+                return subprocess.CompletedProcess(cmd, 1, "", "nginx recovery failed")
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+        if cmd == ["systemctl", "restart", "fail2ban.service"]:
+            return subprocess.CompletedProcess(cmd, 1, "", "226/NAMESPACE")
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    results = sandbox.apply_sandbox(Runner(exec_fn=exec_fn), services=["nginx", "fail2ban"])
+    failed = next(r for r in results if r.name == "restart fail2ban.service")
+    assert failed.status is Status.FAIL
+    assert not sandbox.dropin_path("nginx").exists()
+    assert not sandbox.dropin_path("fail2ban").exists()
+    # Both services need pending marker retained on recovery daemon-reload failure;
+    # nginx marker must also remain if its own recovery restart failed.
+    assert sandbox.pending_marker_path("nginx").exists()
+    if failure_mode == "recovery_reload":
+        assert sandbox.pending_marker_path("fail2ban").exists()

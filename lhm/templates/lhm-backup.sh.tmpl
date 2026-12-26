@@ -14,8 +14,8 @@ umask 077
 
 check_ancestor() {
     dir_label=$1
-    dir_uid=$(stat -c '%u' .)
-    dir_mode=$(stat -c '%a' .)
+    dir_uid=$(stat -c '%u' -- .)
+    dir_mode=$(stat -c '%a' -- .)
     if [ "$dir_uid" -ne 0 ] && [ "$dir_uid" -ne "$EXPECTED_UID" ]; then
         echo "lhm-backup: refusing untrusted ancestor $dir_label (uid=$dir_uid)" >&2
         exit 1
@@ -59,13 +59,13 @@ while [ -n "$rest" ]; do
         exit 1
     fi
     walked="$walked/$comp"
-    if [ -L "$comp" ] || [ ! -d "$comp" ]; then
+    if [ -L "./$comp" ] || [ ! -d "./$comp" ]; then
         echo "lhm-backup: refusing missing or symlink path component $walked" >&2
         exit 1
     fi
-    pre_id=$(stat -c '%d:%i' "$comp")
-    cd -P -- "$comp"
-    post_id=$(stat -c '%d:%i' .)
+    pre_id=$(stat -c '%d:%i' -- "./$comp")
+    cd -P -- "./$comp"
+    post_id=$(stat -c '%d:%i' -- .)
     if [ "$pre_id" != "$post_id" ]; then
         echo "lhm-backup: directory changed during traversal at $walked" >&2
         exit 1
@@ -73,8 +73,8 @@ while [ -n "$rest" ]; do
     if [ "$is_leaf" -eq 0 ]; then
         check_ancestor "$walked"
     else
-        leaf_uid=$(stat -c '%u' .)
-        leaf_mode=$(stat -c '%a' .)
+        leaf_uid=$(stat -c '%u' -- .)
+        leaf_mode=$(stat -c '%a' -- .)
         if [ "$leaf_uid" -ne "$EXPECTED_UID" ] || [ "$leaf_mode" != "700" ]; then
             echo "lhm-backup: refusing target $TARGET_DIR with uid=$leaf_uid mode=$leaf_mode (want uid=$EXPECTED_UID mode=700)" >&2
             exit 1
@@ -87,42 +87,41 @@ if [ "$(pwd -P)" != "$TARGET_DIR" ]; then
     exit 1
 fi
 
-# Verify marker type, owner, mode, link count, and exact version content BEFORE locking.
-if [ ! -f "$MARKER_NAME" ] || [ -L "$MARKER_NAME" ]; then
+# Verify marker type, owner, exact mode 0600, link count, size, and exact bytes BEFORE locking.
+if [ ! -f "./$MARKER_NAME" ] || [ -L "./$MARKER_NAME" ]; then
     echo "lhm-backup: refusing target $TARGET_DIR without trusted $MARKER_NAME" >&2
     exit 1
 fi
-marker_uid=$(stat -c '%u' "$MARKER_NAME")
-marker_mode=$(stat -c '%a' "$MARKER_NAME")
-marker_nlink=$(stat -c '%h' "$MARKER_NAME")
-if [ "$marker_uid" -ne "$EXPECTED_UID" ] || [ $((0$marker_mode & 077)) -ne 0 ] || [ "$marker_nlink" -ne 1 ]; then
+marker_uid=$(stat -c '%u' -- "./$MARKER_NAME")
+marker_mode=$(stat -c '%a' -- "./$MARKER_NAME")
+marker_nlink=$(stat -c '%h' -- "./$MARKER_NAME")
+marker_size=$(stat -c '%s' -- "./$MARKER_NAME")
+if [ "$marker_uid" -ne "$EXPECTED_UID" ] || [ "$marker_mode" != "600" ] || [ "$marker_nlink" -ne 1 ] || [ "$marker_size" -ne 21 ]; then
     echo "lhm-backup: refusing untrusted $MARKER_NAME metadata in $TARGET_DIR" >&2
     exit 1
 fi
-marker_data=$(cat "$MARKER_NAME" 2>/dev/null; printf 'x')
-if [ "$marker_data" != "${MARKER_EXPECTED}
-x" ]; then
+if ! printf '%s\n' "$MARKER_EXPECTED" | cmp -s -- "./$MARKER_NAME" -; then
     echo "lhm-backup: refusing invalid $MARKER_NAME content in $TARGET_DIR" >&2
     exit 1
 fi
 
-if [ -L "$LOCK_NAME" ]; then
+if [ -L "./$LOCK_NAME" ]; then
     echo "lhm-backup: refusing symlink lock $TARGET_DIR/$LOCK_NAME" >&2
     exit 1
 fi
-if [ -e "$LOCK_NAME" ]; then
-    if [ ! -f "$LOCK_NAME" ] || [ "$(stat -c '%u' "$LOCK_NAME")" -ne "$EXPECTED_UID" ] || [ "$(stat -c '%h' "$LOCK_NAME")" -ne 1 ]; then
+if [ -e "./$LOCK_NAME" ]; then
+    if [ ! -f "./$LOCK_NAME" ] || [ "$(stat -c '%u' -- "./$LOCK_NAME")" -ne "$EXPECTED_UID" ] || [ "$(stat -c '%h' -- "./$LOCK_NAME")" -ne 1 ]; then
         echo "lhm-backup: refusing untrusted lock file $TARGET_DIR/$LOCK_NAME" >&2
         exit 1
     fi
 fi
 
 # All subsequent locking, staging, publishing, and rotation operate inside verified CWD.
-exec 9>"$LOCK_NAME"
+exec 9>"./$LOCK_NAME"
 flock -x 9
 
 STAGE_DIR=$(mktemp -d ".lhm-stage.XXXXXX")
-trap 'rm -rf "$STAGE_DIR"' EXIT
+trap 'rm -rf -- "./$STAGE_DIR"' EXIT
 
 STAMP=$(date -u '+%Y%m%dT%H%M%SZ')
 BASE="lhm-backup-$STAMP"
@@ -134,7 +133,7 @@ if [ -e "./$BASE.tar.gz" ] || [ -e "./$BASE-warn.tar.gz" ]; then
     BASE="$BASE-$seq"
 fi
 
-STAGE_ARCHIVE="$STAGE_DIR/archive.tar.gz"
+STAGE_ARCHIVE="./$STAGE_DIR/archive.tar.gz"
 tar_rc=0
 tar -czf "$STAGE_ARCHIVE" --one-file-system /etc /home || tar_rc=$?
 # GNU tar exits 1 when a file changes while being read (non-fatal on live hosts).
@@ -154,35 +153,111 @@ if [ ! -s "$STAGE_ARCHIVE" ] || ! tar -tzf "$STAGE_ARCHIVE" >/dev/null 2>&1; the
     exit 1
 fi
 (
-    cd "$STAGE_DIR"
-    mv "archive.tar.gz" "$FINAL_NAME"
-    sha256sum "$FINAL_NAME" > "$FINAL_NAME.sha256"
-    sha256sum -c "$FINAL_NAME.sha256" >/dev/null
+    cd -- "./$STAGE_DIR"
+    mv -- "archive.tar.gz" "$FINAL_NAME"
+    sha256sum -- "$FINAL_NAME" > "$FINAL_NAME.sha256"
+    sha256sum -c -- "$FINAL_NAME.sha256" >/dev/null
 )
 
 # Publish manifest before archive so interruption never exposes a manifest-less archive.
-mv "$STAGE_DIR/$FINAL_NAME.sha256" "./$FINAL_NAME.sha256"
-mv "$STAGE_DIR/$FINAL_NAME" "./$FINAL_NAME"
+mv -- "./$STAGE_DIR/$FINAL_NAME.sha256" "./$FINAL_NAME.sha256"
+mv -- "./$STAGE_DIR/$FINAL_NAME" "./$FINAL_NAME"
+
+is_all_digits() {
+    case "$1" in
+        ""|*[!0-9]*) return 1 ;;
+        *) return 0 ;;
+    esac
+}
+
+# Only manage archives matching lhm-backup-YYYYMMDDTHHMMSSZ(-N)?(-warn)?.tar.gz.
+# Non-matching files (spaces, newlines, manual backups) are never parsed or removed.
+is_managed_archive_name() {
+    name=$1
+    case "$name" in
+        *[!A-Za-z0-9._-]*) return 1 ;;
+        lhm-backup-*.tar.gz) ;;
+        *) return 1 ;;
+    esac
+    body=${name#lhm-backup-}
+    body=${body%.tar.gz}
+    case "$body" in
+        *-warn) body=${body%-warn} ;;
+    esac
+    case "$body" in
+        [0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]T[0-9][0-9][0-9][0-9][0-9][0-9]Z)
+            return 0
+            ;;
+        [0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]T[0-9][0-9][0-9][0-9][0-9][0-9]Z-*)
+            seq_part=${body#????????T??????Z-}
+            is_all_digits "$seq_part"
+            return $?
+            ;;
+        *)
+            return 1
+            ;;
+    esac
+}
+
+list_managed_archives() {
+    mode=$1
+    for entry in ./*.tar.gz; do
+        [ -e "$entry" ] || [ -L "$entry" ] || continue
+        name=${entry#./}
+        is_managed_archive_name "$name" || continue
+        if [ "$mode" = "warn" ]; then
+            case "$name" in
+                *-warn.tar.gz) ;;
+                *) continue ;;
+            esac
+        fi
+        [ -f "./$name" ] && [ ! -L "./$name" ] || continue
+        meta=$(TZ=UTC0 stat -c '%Y %y' -- "./$name" 2>/dev/null) || continue
+        IFS=' ' read -r epoch _date hms _tz <<EOF
+$meta
+EOF
+        printf '%s %s %s\n' "$epoch" "$hms" "$name"
+    done | LC_ALL=C sort -k1,1rn -k2,2r -k3,3r | while IFS=' ' read -r _e _h fname; do
+        printf '%s\n' "$fname"
+    done
+}
 
 verify_complete_archive() {
     cand=$1
-    [ -f "$cand" ] && [ ! -L "$cand" ] && [ -s "$cand" ] || return 1
-    [ -f "$cand.sha256" ] && [ ! -L "$cand.sha256" ] || return 1
-    line_count=$(wc -l < "$cand.sha256" 2>/dev/null || echo 0)
+    [ -f "./$cand" ] && [ ! -L "./$cand" ] && [ -s "./$cand" ] || return 1
+    [ -f "./$cand.sha256" ] && [ ! -L "./$cand.sha256" ] || return 1
+    line_count=$(wc -l < "./$cand.sha256" 2>/dev/null || echo 0)
     [ "$line_count" -eq 1 ] || return 1
-    manifest_line=$(cat "$cand.sha256" 2>/dev/null || true)
+    manifest_line=$(cat -- "./$cand.sha256" 2>/dev/null || true)
     case "$manifest_line" in
         *"  $cand"|*" *$cand") ;;
         *) return 1 ;;
     esac
-    sha256sum -c "$cand.sha256" >/dev/null 2>&1 || return 1
-    tar -tzf "$cand" >/dev/null 2>&1 || return 1
+    sha256sum -c -- "./$cand.sha256" >/dev/null 2>&1 || return 1
+    tar -tzf "./$cand" >/dev/null 2>&1 || return 1
     return 0
 }
 
+ignored_non_managed=0
+for entry in ./*.tar.gz; do
+    [ -e "$entry" ] || [ -L "$entry" ] || continue
+    name=${entry#./}
+    if ! is_managed_archive_name "$name"; then
+        ignored_non_managed=$((ignored_non_managed + 1))
+    fi
+done
+if [ "$ignored_non_managed" -gt 0 ]; then
+    echo "lhm-backup: ignoring $ignored_non_managed non-managed .tar.gz file(s) during rotation" >&2
+fi
+
+LIST_ALL="./$STAGE_DIR/managed-all.list"
+LIST_WARN="./$STAGE_DIR/managed-warn.list"
+list_managed_archives all > "$LIST_ALL"
+
 # Find newest verified complete (non-warning) backup before pruning anything.
 PROTECTED_COMPLETE=""
-for f in $(ls -1t lhm-backup-*.tar.gz 2>/dev/null); do
+while IFS= read -r f; do
+    [ -n "$f" ] || continue
     case "$f" in
         *-warn.tar.gz) ;;
         *)
@@ -192,31 +267,34 @@ for f in $(ls -1t lhm-backup-*.tar.gz 2>/dev/null); do
             fi
             ;;
     esac
-done
+done < "$LIST_ALL"
 
 if [ "$tar_rc" -eq 1 ]; then
     if [ -z "$PROTECTED_COMPLETE" ]; then
         echo "lhm-backup: warning: no verified complete backup found; preserving complete backup candidates" >&2
     fi
-    # Warning runs only rotate warning copies; complete backups are never evicted.
+    # Warning runs only rotate managed warning copies; complete backups are never evicted.
+    list_managed_archives warn > "$LIST_WARN"
     count=0
-    for f in $(ls -1t lhm-backup-*-warn.tar.gz 2>/dev/null); do
+    while IFS= read -r f; do
+        [ -n "$f" ] || continue
         count=$((count + 1))
         if [ "$count" -gt "$KEEP" ]; then
-            rm -f "./$f" "./$f.sha256"
+            rm -f -- "./$f" "./$f.sha256"
         fi
-    done
+    done < "$LIST_WARN"
 elif [ -z "$PROTECTED_COMPLETE" ]; then
     echo "lhm-backup: warning: could not verify a complete backup; skipping rotation of complete backups" >&2
 else
     count=0
-    for f in $(ls -1t lhm-backup-*.tar.gz 2>/dev/null); do
+    while IFS= read -r f; do
+        [ -n "$f" ] || continue
         count=$((count + 1))
         if [ "$count" -gt "$KEEP" ]; then
             if [ "$f" = "$PROTECTED_COMPLETE" ]; then
                 continue
             fi
-            rm -f "./$f" "./$f.sha256"
+            rm -f -- "./$f" "./$f.sha256"
         fi
-    done
+    done < "$LIST_ALL"
 fi

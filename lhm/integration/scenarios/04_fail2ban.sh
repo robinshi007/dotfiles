@@ -12,32 +12,47 @@ if [ ! -f /etc/fail2ban/jail.local ]; then
 fi
 jail_local_before=$(sha256sum /etc/fail2ban/jail.local | cut -d' ' -f1)
 
+parse_socket_listen_ports() {
+    local raw=$1 cleaned tok port found=""
+    cleaned=$(printf '%s\n' "$raw" | sed -E 's/\([^)]*\)//g')
+    for tok in $cleaned; do
+        if [[ "$tok" =~ ^([0-9]+)$ ]]; then
+            port=${BASH_REMATCH[1]}
+        elif [[ "$tok" =~ :([0-9]+)$ ]]; then
+            port=${BASH_REMATCH[1]}
+        else
+            return 1
+        fi
+        if (( port < 1 || port > 65535 )); then
+            return 1
+        fi
+        found+="${port}"$'\n'
+    done
+    [ -n "$found" ] || return 1
+    printf '%s' "$found"
+}
+
 detect_ssh_ports() {
-    local ports=""
+    local ports="" unit listen_raw sock_ports ss_ports
     for unit in ssh.socket sshd.socket; do
         if [ "$(systemctl is-active "$unit" 2>/dev/null || true)" = "active" ]; then
-            ports=$(systemctl show -p Listen --value "$unit" 2>/dev/null \
-                | grep -oE ':[0-9]+$' | tr -d ':' || true)
-            if [ -n "$ports" ]; then
-                printf '%s\n' "$ports" | sort -nu | paste -sd, -
-                return 0
+            listen_raw=$(systemctl show -p Listen --value "$unit" 2>/dev/null || true)
+            if ! sock_ports=$(parse_socket_listen_ports "$listen_raw"); then
+                return 1
             fi
+            ports+="${sock_ports}"$'\n'
         fi
     done
     if command -v ss >/dev/null 2>&1; then
-        ports=$(ss -tlnp 2>/dev/null | awk '/"sshd"/ {print $4}' \
+        ss_ports=$(ss -tlnp 2>/dev/null | awk '/"sshd"/ {print $4}' \
             | grep -oE ':[0-9]+$' | tr -d ':' || true)
-        if [ -n "$ports" ]; then
-            printf '%s\n' "$ports" | sort -nu | paste -sd, -
-            return 0
+        if [ -n "$ss_ports" ]; then
+            ports+="${ss_ports}"$'\n'
         fi
     fi
-    if command -v sshd >/dev/null 2>&1; then
-        ports=$(sshd -T 2>/dev/null | awk '$1 == "port" {print $2}' || true)
-        if [ -n "$ports" ]; then
-            printf '%s\n' "$ports" | sort -nu | paste -sd, -
-            return 0
-        fi
+    if [ -n "$ports" ]; then
+        printf '%s\n' "$ports" | grep -E '^[0-9]+$' | sort -nu | paste -sd, -
+        return 0
     fi
     return 1
 }
@@ -58,7 +73,19 @@ assert_eq "$(systemctl is-enabled fail2ban 2>&1)" "enabled" "fail2ban enabled"
 dropin=/etc/fail2ban/jail.d/99-lhm.local
 assert_file "$dropin" "jail.d/99-lhm.local written"
 jail=$(cat "$dropin")
-assert_contains "$jail" "port = $expected_ssh_ports" "sshd jail uses container SSH port(s) $expected_ssh_ports"
+sshd_jail_port=$(
+    awk '
+        /^\[sshd\][[:space:]]*$/ { in_sshd = 1; next }
+        /^\[/ { in_sshd = 0; next }
+        in_sshd && /^[[:space:]]*port[[:space:]]*=/ {
+            sub(/^[[:space:]]*port[[:space:]]*=[[:space:]]*/, "")
+            sub(/[[:space:]]*$/, "")
+            print
+        }
+    ' "$dropin"
+)
+assert_eq "$sshd_jail_port" "$expected_ssh_ports" \
+    "sshd jail port = $expected_ssh_ports (exact [sshd] section match)"
 assert_contains "$jail" "backend = systemd" "sshd jail uses the systemd backend"
 assert_contains "$jail" "mode = aggressive" "sshd jail uses aggressive mode"
 assert_contains "$jail" "maxretry = 3" "sshd jail maxretry 3"

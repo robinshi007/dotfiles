@@ -579,12 +579,14 @@ class _Inspection(TypedDict):
     installed: bool | None
     active: bool | None
     jail_dropin: str
-    jail_current: bool
+    jail_current: bool | None
+    jail_dropin_error: str | None
     ssh_ports: list[int] | None
     sshd_jail_ports: list[int] | None
     sshd_action_ports: list[int] | None
     sshd_nft_state: client.NftRuleState | None
     sshd_nft_ports: list[int] | None
+    sshd_nft_detail: str | None
     sshd_currently_banned: int | None
     caddy_filter: str
     caddy_filter_present: bool | None
@@ -608,7 +610,7 @@ def inspect(runner: Runner, *, probe_package: bool = True) -> _Inspection:
     except JailError:
         active = None
     files = JailFiles(JAIL_DROPIN, LEGACY_JAIL_LOCAL)
-    current = policy.read(JAIL_DROPIN)
+    current, jail_error = policy.read_state(JAIL_DROPIN)
     detected_ssh_ports = ssh_module.effective_ports(runner)
     sshd_jail_ports = policy.configured_sshd_ports(current)
     if detected_ssh_ports:
@@ -618,16 +620,19 @@ def inspect(runner: Runner, *, probe_package: bool = True) -> _Inspection:
     else:
         ssh_port_spec = str(ssh_module.managed_port_from_dropin() or SSH_PORT)
     if active:
-        currently_banned = client.jail_currently_banned(runner, "sshd")
-        probe = client.probe_sshd_action(runner, currently_banned=currently_banned)
+        ban_state = client.jail_ban_state(runner, "sshd")
+        currently_banned = ban_state.currently_banned if ban_state is not None else None
+        probe = client.probe_sshd_action(runner, ban_state=ban_state)
         action_ports = probe.daemon_ports
         nft_state: client.NftRuleState | None = probe.nft_state
         nft_ports = probe.nft_ports
+        nft_detail = probe.nft_detail
     else:
         currently_banned = None
         action_ports = None
         nft_state = None
         nft_ports = None
+        nft_detail = None
     caddy_mode, caddy_jail = recovery.configured_caddy(current or "")
     try:
         caddy_live = client.jail_live(runner, caddy_jail) if caddy_jail is not None else None
@@ -649,22 +654,29 @@ def inspect(runner: Runner, *, probe_package: bool = True) -> _Inspection:
         except OSError:
             pass
     dbfile, dbfile_present = client.dbfile_path(runner, DBFILE)
+    jail_current: bool | None
+    if jail_error is not None:
+        jail_current = None
+    elif expected_mode == "file" and direct is None:
+        jail_current = False
+    else:
+        jail_current = current == desired_conf(
+            ssh_port=ssh_port_spec, caddy_mode=expected_mode, direct=direct
+        )
     return {
         "package": "fail2ban",
         "nftables_dependency": "explicitly installed by lhm",
         "installed": installed,
         "active": active,
         "jail_dropin": str(JAIL_DROPIN),
-        "jail_current": (
-            current == desired_conf(ssh_port=ssh_port_spec, caddy_mode=expected_mode, direct=direct)
-            if expected_mode != "file" or direct is not None
-            else False
-        ),
+        "jail_current": jail_current,
+        "jail_dropin_error": jail_error,
         "ssh_ports": detected_ssh_ports,
         "sshd_jail_ports": sshd_jail_ports,
         "sshd_action_ports": sorted(action_ports) if action_ports is not None else None,
         "sshd_nft_state": nft_state,
         "sshd_nft_ports": sorted(nft_ports) if nft_ports is not None else None,
+        "sshd_nft_detail": nft_detail,
         "sshd_currently_banned": currently_banned,
         "caddy_filter": str(filter_path),
         "caddy_filter_present": client.query_presence(filter_path, regular=True),

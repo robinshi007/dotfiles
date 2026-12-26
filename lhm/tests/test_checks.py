@@ -387,3 +387,51 @@ def test_current_ssh_ports_refuses_unknown_socket_state(
 def test_ufw_status_unavailable_returns_none(fake_exec: Any) -> None:
     fake_exec.responses.append(("ufw status verbose", 1, "", "ERROR: not found"))
     assert checks.ufw_status(Runner(exec_fn=fake_exec)) is None
+
+
+def test_verified_live_ssh_ports_never_falls_back_to_sshd_t(fake_exec: Any) -> None:
+    # ss timeout (rc=124) must return None without running sshd -T.
+    fake_exec.responses.extend(
+        [
+            ("ss -tlnp", 124, "", "timed out"),
+            ("systemctl is-active ssh.socket", 3, "inactive\n", ""),
+            ("systemctl is-active sshd.socket", 3, "inactive\n", ""),
+            ("sshd -T", 0, SSHD_T, ""),
+        ]
+    )
+    assert checks.verified_live_ssh_ports(Runner(exec_fn=fake_exec)) is None
+    assert ["sshd", "-T"] not in fake_exec.calls
+
+
+def test_verified_live_ssh_ports_rejects_unattributed_listeners(fake_exec: Any) -> None:
+    # Non-root ss output without users:(("sshd"...)) must return None, not fall back to sshd -T.
+    fake_exec.responses.extend(
+        [
+            ("ss -tlnp", 0, "LISTEN 0 128 0.0.0.0:2222 0.0.0.0:*\n", ""),
+            ("systemctl is-active ssh.socket", 3, "inactive\n", ""),
+            ("systemctl is-active sshd.socket", 3, "inactive\n", ""),
+            ("sshd -T", 0, SSHD_T, ""),
+        ]
+    )
+    assert checks.verified_live_ssh_ports(Runner(exec_fn=fake_exec)) is None
+    assert ["sshd", "-T"] not in fake_exec.calls
+
+
+def test_verified_live_ssh_ports_accepts_attributed_sshd_and_active_socket(
+    fake_exec: Any,
+) -> None:
+    fake_exec.responses.extend(
+        [
+            (
+                "ss -tlnp",
+                0,
+                'LISTEN 0 128 [::]:22 [::]:* users:(("systemd",pid=1,fd=3))\n'
+                'LISTEN 0 128 0.0.0.0:22345 0.0.0.0:* users:(("sshd",pid=42,fd=4))\n',
+                "",
+            ),
+            ("systemctl is-active ssh.socket", 0, "active\n", ""),
+            ("systemctl show --property=Listen --value ssh.socket", 0, "[::]:22 (Stream)\n", ""),
+            ("systemctl is-active sshd.socket", 3, "inactive\n", ""),
+        ]
+    )
+    assert checks.verified_live_ssh_ports(Runner(exec_fn=fake_exec)) == [22, 22345]

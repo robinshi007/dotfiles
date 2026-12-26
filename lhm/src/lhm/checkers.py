@@ -148,13 +148,19 @@ def check_fail2ban(runner: Runner) -> tuple[bool | None, str]:
         unknown.append("package status unverifiable")
     elif not state["installed"]:
         problems.append("package missing")
-    if not state["jail_current"]:
+    config_unreadable = state["jail_current"] is None
+    if config_unreadable:
+        unknown.append(
+            state.get("jail_dropin_error") or "jail.d/99-lhm.local unreadable or invalid UTF-8"
+        )
+    elif not state["jail_current"]:
         problems.append("jail.d/99-lhm.local missing or differs")
     ssh_ports = state.get("ssh_ports")
     jail_ports = state.get("sshd_jail_ports")
     action_ports = state.get("sshd_action_ports")
     nft_state = state.get("sshd_nft_state")
     nft_ports = state.get("sshd_nft_ports")
+    nft_detail = state.get("sshd_nft_detail")
     if ssh_ports is None:
         unknown.append("effective SSH ports unverifiable")
     else:
@@ -176,10 +182,11 @@ def check_fail2ban(runner: Runner) -> tuple[bool | None, str]:
             )
         if nft_state == "mismatch":
             problems.append(
-                "sshd has active ban(s) but no nftables rule in inet f2b-table f2b-chain"
+                nft_detail
+                or "sshd has active ban(s) but no nftables rule in inet f2b-table f2b-chain"
             )
         elif nft_state == "unverified":
-            unknown.append("nftables f2b-table/f2b-chain state unverifiable")
+            unknown.append(nft_detail or "nftables f2b-table/f2b-chain state unverifiable")
         elif nft_state == "verified" and ssh_ports is not None:
             if not set(ssh_ports).issubset(nft_ports or ()):
                 nft_str = ",".join(str(p) for p in (nft_ports or ())) or "none"
@@ -204,6 +211,8 @@ def check_fail2ban(runner: Runner) -> tuple[bool | None, str]:
         unknown.append("fail2ban status unverifiable")
     elif not state["active"]:
         problems.append("fail2ban not active")
+    if config_unreadable:
+        return None, ", ".join(unknown + problems)
     if problems:
         return False, ", ".join(problems + unknown)
     if unknown:

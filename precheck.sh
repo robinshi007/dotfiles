@@ -247,7 +247,7 @@ if command -v uv >/dev/null 2>&1; then
         warn "failed to query uv-managed pythons"
     elif [[ -n "$installed_py" ]]; then
         ok "uv-managed pythons: $installed_py"
-        default_py=$(uv python find --managed-python 2>/dev/null || true)
+        default_py=$(uv python find --system --managed-python 2>/dev/null || true)
         ok "uv default python: $( [[ -n "$default_py" ]] && "$default_py" --version 2>&1 | awk '{print $NF}' || echo "none")"
     else
         warn "uv installed but no uv-managed python. Re-run with -r to install"
@@ -318,8 +318,7 @@ elif [[ -z "$latest" ]]; then
         uv python install "$fresh"
         target_py=$fresh
     else
-        info "Installing latest cpython via uv..."
-        uv python install
+        warn "Could not determine an available stable cpython version from uv; skipping python installation"
     fi
 elif ((fresh_rc != 0)) || [[ -z "$fresh" ]]; then
     warn "Could not query available uv python versions (installed: $latest)"
@@ -339,14 +338,17 @@ else
 fi
 
 if [[ -n "$target_py" ]]; then
-    default_py=$(uv python find --managed-python "$target_py" 2>/dev/null || true)
-else
-    default_py=$(uv python find --managed-python 2>/dev/null || true)
-fi
-if [[ -n "$default_py" && -f "$default_py" ]]; then
-    py_dir=$(dirname "$default_py")
-    export_line="export PATH=\"${py_dir}:\$PATH\""
-    update_uv_python_path "$export_line"
+    default_py=$(uv python find --system --managed-python "$target_py" 2>/dev/null || true)
+    if [[ -n "$default_py" && -f "$default_py" ]]; then
+        py_dir=$(dirname "$default_py")
+        export_line="export PATH=\"${py_dir}:\$PATH\""
+        managed_export_re='^export PATH="[^":]*(/uv/python/|cpython-)[^":]*:\$PATH"$'
+        if [[ "$export_line" =~ $managed_export_re ]]; then
+            update_uv_python_path "$export_line"
+        else
+            warn "Resolved python path is not a managed uv python (${default_py}); leaving ~/.bash_local unchanged"
+        fi
+    fi
 fi
 
 info "Done. Open a new shell (or: source ~/.bashrc) to pick up PATH changes."

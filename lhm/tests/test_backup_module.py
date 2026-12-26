@@ -412,3 +412,39 @@ def test_runtime_enabled_backup_timer_is_rejected(
     results = backup.apply_backup(Runner(exec_fn=exec_fn), target=str(paths["target"]), keep=7)
     assert results[-1].status is Status.FAIL
     assert "not enabled" in results[-1].detail
+
+
+def test_non_managed_archive_names_ignored_by_verify_archive(paths: dict[str, Path]) -> None:
+    target = paths["target"]
+    target.mkdir()
+    good = _write_archive(target, name="lhm-backup-20261122T020000Z.tar.gz", payload=b"good\n")
+    os.utime(good, (1_800_000_000, 1_800_000_000))
+    # Newer non-managed files (including spaces and manual archives) must be ignored.
+    spaced = target / "lhm-backup-20261122T020000Z copy-warn.tar.gz"
+    spaced.write_bytes(b"not-managed")
+    manual = target / "manual.tar.gz"
+    manual.write_bytes(b"manual-copy")
+    os.utime(spaced, (1_950_000_000, 1_950_000_000))
+    os.utime(manual, (1_960_000_000, 1_960_000_000))
+
+    assert backup._sorted_archives(target) == [good]
+    res = backup.verify_archive(target)
+    assert res.status is Status.OK
+    assert good.name in res.detail
+    assert spaced.read_bytes() == b"not-managed"
+    assert manual.read_bytes() == b"manual-copy"
+
+
+def test_executable_0700_backup_marker_is_refused(
+    paths: dict[str, Path], fake_exec: Any
+) -> None:
+    target = paths["target"]
+    target.mkdir(mode=0o700)
+    target.chmod(0o700)
+    marker = target / backup.MARKER_NAME
+    marker.write_bytes(backup.MARKER_CONTENT)
+    marker.chmod(0o700)
+    results = backup.apply_backup(Runner(exec_fn=fake_exec), target=str(target), keep=7)
+    assert results[0].status is Status.FAIL
+    assert "marker" in results[0].detail
+    assert fake_exec.calls == []

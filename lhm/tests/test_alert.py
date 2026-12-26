@@ -247,10 +247,12 @@ def test_verbose_script_backup_hides_the_old_webhook(
 
 
 def test_rendered_alert_script_python_compiles_and_sends_payload(
-    fake_exec: Any, paths: dict[str, Path], monkeypatch: pytest.MonkeyPatch
+    fake_exec: Any, paths: dict[str, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
     import json
     import re
+    import urllib.error
     import urllib.request
     from contextlib import nullcontext
 
@@ -258,6 +260,8 @@ def test_rendered_alert_script_python_compiles_and_sends_payload(
     _mock_ssh_ports(fake_exec)
     alert.apply_alert(Runner(exec_fn=fake_exec), webhook="https://hooks.example/services/ok")
     text = paths["script"].read_text(encoding="utf-8")
+    assert "LHM_ALERT_ERRS_FILE=" in text
+    assert "LHM_ALERT_ERRS=" not in text
     match = re.search(r"<<'PY'[^\n]*\n(.*?)\nPY\n", text, re.DOTALL)
     assert match is not None, "embedded python heredoc missing from rendered alert script"
     code = compile(match.group(1), "<lhm-alert>", "exec")
@@ -269,12 +273,17 @@ def test_rendered_alert_script_python_compiles_and_sends_payload(
         assert timeout == 10
         return nullcontext()
 
+    errs_file = tmp_path / "errs.log"
+    # Exceed Linux MAX_ARG_STRLEN (128 KiB) with multibyte UTF-8 characters.
+    big_lines = [f"line-{i:02d}-告警-" + ("x" * 3000) for i in range(60)]
+    errs_file.write_text("\n".join(big_lines) + "\n", encoding="utf-8")
+
     monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
-    monkeypatch.setenv("LHM_WEBHOOK_URL", "https://hooks.example/services/ok")
+    monkeypatch.setenv("LHM_WEBHOOK_URL", "https://hooks.example/services/topsecret-token")
     monkeypatch.setenv("LHM_ALERT_HOST", "srv-01")
     monkeypatch.setenv("LHM_ALERT_PORT", "22345")
     monkeypatch.setenv("LHM_ALERT_BANS", "2")
-    monkeypatch.setenv("LHM_ALERT_ERRS", "disk warning")
+    monkeypatch.setenv("LHM_ALERT_ERRS_FILE", str(errs_file))
     exec(code, {})
     assert len(captured) == 1
     data = captured[0].data
@@ -282,7 +291,46 @@ def test_rendered_alert_script_python_compiles_and_sends_payload(
     body = json.loads(data.decode("utf-8"))
     assert "lhm alert srv-01" in body["text"]
     assert "ssh port: 22345, banned: 2" in body["text"]
-    assert "disk warning" in body["text"]
+    assert "line-59-告警-" not in body["text"] or len(body["text"]) <= 2200
+    assert len(body["text"].split("errors:\n", 1)[1]) <= 2000
+
+    # Delivery failure logs a sanitized error without leaking webhook token or raw log lines.
+    def fail_urlopen(req: urllib.request.Request, timeout: float = 0) -> Any:
+        raise urllib.error.HTTPError(
+            req.full_url, 502, "Bad Gateway", {}, None  # type: ignore[arg-type]
+        )
+
+    monkeypatch.setattr(urllib.request, "urlopen", fail_urlopen)
+    with pytest.raises(SystemExit) as excinfo:
+        exec(code, {})
+    assert excinfo.value.code == 1
+    err_out = capsys.readouterr().err
+    assert "HTTP 502" in err_out
+    assert "topsecret-token" not in err_out
+    assert "line-59" not in err_out
+
+
+def test_apply_alert_fails_closed_on_ss_timeout_ignoring_sshd_t(
+    fake_exec: Any, paths: dict[str, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(alert, "confirm_once", lambda plan: True)
+    paths["script"].parent.mkdir(parents=True)
+    original = alert.desired_script("https://hooks.example/ok", ssh_port="2222")
+    paths["script"].write_text(original, encoding="utf-8")
+    paths["script"].chmod(0o700)
+    fake_exec.responses.extend(
+        [
+            ("ss -tlnp", 124, "", "timed out"),
+            ("systemctl is-active ssh.socket", 3, "inactive\n", ""),
+            ("systemctl is-active sshd.socket", 3, "inactive\n", ""),
+            ("sshd -T", 0, "port 22\n", ""),
+        ]
+    )
+    results = alert.apply_alert(Runner(exec_fn=fake_exec), webhook="https://hooks.example/ok")
+    assert results[0].status is Status.FAIL
+    assert "SSH port" in results[0].detail
+    assert paths["script"].read_text(encoding="utf-8") == original
+    assert ["sshd", "-T"] not in fake_exec.calls
 
 
 def test_alert_uses_detected_custom_and_multi_ssh_ports(

@@ -132,9 +132,12 @@ def _parse_audit_line(line: str) -> list[AuditRule] | None:
         arch: str | None = None
         key = None
         syscalls: list[str] = []
-        filters: set[str] = set()
+        other_filters: set[str] = set()
+        all_filters: set[str] = set()
         watch_path: str | None = None
+        watch_path_count = 0
         watch_perms: frozenset[str] | None = None
+        watch_perm_count = 0
         i = 2
         while i < len(tokens):
             tok = tokens[i]
@@ -147,38 +150,53 @@ def _parse_audit_line(line: str) -> list[AuditRule] | None:
             elif tok == "-F" and i + 1 < len(tokens):
                 expr = tokens[i + 1]
                 if expr.startswith("arch="):
+                    if arch is not None:
+                        return None
                     arch = _norm_arch(expr[5:])
                 elif expr.startswith("key="):
                     key = expr[4:]
                 elif expr.startswith(("path=", "dir=")):
-                    watch_path = _norm_watch_path(expr.split("=", 1)[1])
+                    kind, raw_path = expr.split("=", 1)
+                    norm_path = _norm_watch_path(raw_path)
+                    watch_path = norm_path
+                    watch_path_count += 1
+                    all_filters.add(f"{kind}={norm_path}")
                 elif expr.startswith("perm="):
                     raw_p = expr[5:]
                     if not raw_p or any(c not in "rwxa" for c in raw_p):
                         return None
                     watch_perms = frozenset(raw_p)
+                    watch_perm_count += 1
+                    all_filters.add(f"perm={''.join(sorted(watch_perms))}")
                 else:
-                    filters.add(_norm_filter(expr))
+                    norm_expr = _norm_filter(expr)
+                    other_filters.add(norm_expr)
+                    all_filters.add(norm_expr)
                 i += 2
             else:
                 return None
-        # Audit 4.x prints watch rules as `-a always,exit -S all -F path=/dir=... -F perm=...`.
+        # Audit 4.x prints watch rules as `-a always,exit -S all -F path=/dir=... -F perm=...`
+        # without arch or extra filters. Any arch/filter restriction changes semantics and must
+        # stay a _SyscallRule with all filters preserved.
         if (
             action_list == frozenset({"always", "exit"})
+            and arch is None
             and watch_path is not None
             and watch_perms is not None
-            and not filters
+            and watch_path_count == 1
+            and watch_perm_count == 1
+            and not other_filters
             and (not syscalls or syscalls == ["all"])
         ):
             return [_WatchRule(path=watch_path, perms=watch_perms, key=key)]
         if not syscalls:
-            if watch_path is not None or filters:
+            if all_filters or arch is not None:
                 return [
                     _SyscallRule(
                         action_list=action_list,
                         arch=arch,
                         syscall="all",
-                        filters=frozenset(filters),
+                        filters=frozenset(all_filters),
                         key=key,
                     )
                 ]
@@ -188,7 +206,7 @@ def _parse_audit_line(line: str) -> list[AuditRule] | None:
                 action_list=action_list,
                 arch=arch,
                 syscall=sc,
-                filters=frozenset(filters),
+                filters=frozenset(all_filters),
                 key=key,
             )
             for sc in syscalls
@@ -196,12 +214,14 @@ def _parse_audit_line(line: str) -> list[AuditRule] | None:
     return None
 
 
-def parse_audit_rules(text: str, *, allow_control: bool = False) -> set[AuditRule] | None:
-    """Parse ``auditctl -l`` output or a rules file into normalized rules.
+def parse_audit_rules_ordered(
+    text: str, *, allow_control: bool = False
+) -> list[AuditRule] | None:
+    """Parse ``auditctl -l`` output or a rules file into ordered normalized rules.
 
     Returns ``None`` if any non-empty line is malformed or unsupported.
     """
-    rules: set[AuditRule] = set()
+    rules: list[AuditRule] = []
     for raw_line in text.splitlines():
         stripped = raw_line.strip()
         if not stripped or stripped.startswith("#"):
@@ -216,8 +236,17 @@ def parse_audit_rules(text: str, *, allow_control: bool = False) -> set[AuditRul
         parsed = _parse_audit_line(stripped)
         if parsed is None:
             return None
-        rules.update(parsed)
+        rules.extend(parsed)
     return rules
+
+
+def parse_audit_rules(text: str, *, allow_control: bool = False) -> set[AuditRule] | None:
+    """Parse ``auditctl -l`` output or a rules file into normalized rules.
+
+    Returns ``None`` if any non-empty line is malformed or unsupported.
+    """
+    ordered = parse_audit_rules_ordered(text, allow_control=allow_control)
+    return set(ordered) if ordered is not None else None
 
 
 def required_rules(*, machine: str | None = None) -> set[AuditRule]:
@@ -290,17 +319,36 @@ def _rules_immutable(runner: Runner) -> bool | None:
 
 
 def live_rules_match_text(out: str, *, machine: str | None = None) -> bool | None:
-    """Compare raw ``auditctl -l`` stdout against required normalized rules."""
+    """Compare raw ``auditctl -l`` stdout against required normalized rules.
+
+    Returns ``True`` only when every required rule is present AND no ``never``
+    exclusion rule can short-circuit or suppress it. Returns ``None`` when
+    parsing fails or an exclusion rule prevents proving coverage.
+    """
     stripped = out.strip()
     if not stripped:
         return None
     if stripped == "No rules" or "No rules" in stripped.splitlines():
         return False
-    live = parse_audit_rules(stripped, allow_control=False)
-    if live is None:
+    ordered_live = parse_audit_rules_ordered(stripped, allow_control=False)
+    if ordered_live is None:
         return None
     expected = required_rules(machine=machine)
-    return expected <= live
+    first_index: dict[AuditRule, int] = {}
+    for idx, rule in enumerate(ordered_live):
+        if rule not in first_index:
+            first_index[rule] = idx
+    if not expected.issubset(first_index):
+        return False
+    last_required_idx = max(first_index[rule] for rule in expected)
+    for idx, rule in enumerate(ordered_live):
+        if not isinstance(rule, _SyscallRule) or "never" not in rule.action_list:
+            continue
+        if "task" in rule.action_list or "exclude" in rule.action_list:
+            return None
+        if "exit" in rule.action_list and idx < last_required_idx:
+            return None
+    return True
 
 
 def _live_rules_match(runner: Runner) -> bool | None:

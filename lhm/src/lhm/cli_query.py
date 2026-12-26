@@ -227,14 +227,16 @@ def _query_fail2ban(runner: Runner) -> QueryTable:
         ["service active", _flag(bool(state["active"]))],
         [
             "99-lhm.local drop-in",
-            "current" if state["jail_current"] else "missing or differs",
+            "unverifiable"
+            if state["jail_current"] is None
+            else ("current" if state["jail_current"] else "missing or differs"),
         ],
         ["dbfile present", "unverifiable" if dbfile_ok is None else _flag(dbfile_ok)],
     ]
     row_colors: list[RowColor] = [
         [None, verdict_color(None if installed is None else bool(installed))],
         [None, verdict_color(bool(state["active"]))],
-        [None, Color.GREEN if state["jail_current"] else Color.RED],
+        [None, verdict_color(state["jail_current"])],
         # bantime.increment silently does nothing without a dbfile.
         [None, verdict_color(dbfile_ok)],
     ]

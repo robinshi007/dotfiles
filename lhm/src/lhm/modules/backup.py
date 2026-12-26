@@ -32,6 +32,7 @@ UNIT = "lhm-backup.timer"
 DEFAULT_KEEP = 7
 TEST_RUN_TIMEOUT = 3600.0
 ARCHIVE_GLOB = "lhm-backup-*.tar.gz"
+_MANAGED_ARCHIVE_RE = re.compile(r"^lhm-backup-\d{8}T\d{6}Z(?:-\d+)?(?:-warn)?\.tar\.gz$")
 MARKER_NAME = ".lhm-backup-dir"
 MARKER_CONTENT = b"lhm-backup-target-v1\n"
 _TRUST_ROOT = Path("/")
@@ -174,7 +175,7 @@ def _verify_or_create_target(target_dir: Path, *, create: bool) -> bool:
     def check_marker(info: os.stat_result) -> None:
         if (
             info.st_uid != uid
-            or (info.st_mode & 0o077) != 0
+            or stat.S_IMODE(info.st_mode) != 0o600
             or info.st_nlink != 1
             or info.st_size != len(MARKER_CONTENT)
         ):
@@ -296,12 +297,14 @@ def _file_current(
 
 
 def _sorted_archives(target: Path) -> list[Path]:
-    """Regular ``lhm-backup-*.tar.gz`` files in ``target``, newest first."""
+    """Regular managed ``lhm-backup-*.tar.gz`` files in ``target``, newest first."""
     try:
         archives = [
             path
-            for path in target.glob(ARCHIVE_GLOB)
-            if not path.is_symlink() and path.is_file()
+            for path in target.iterdir()
+            if _MANAGED_ARCHIVE_RE.fullmatch(path.name)
+            and not path.is_symlink()
+            and path.is_file()
         ]
     except OSError:
         return []

@@ -1,6 +1,6 @@
 """Fail2ban client queries, service control and live policy verification."""
 
-import ast
+import ipaddress
 import re
 import stat
 from configparser import ConfigParser
@@ -14,6 +14,17 @@ from lhm.modules import fail2ban_policy as policy
 from lhm.modules.fail2ban_policy import CADDY_UNIT, SSHD_BANTIME, CaddyMode, DirectAccess, JailError
 
 NftRuleState = Literal["verified", "on_demand", "mismatch", "unverified"]
+_IpNetwork = ipaddress.IPv4Network | ipaddress.IPv6Network
+_NFT_UNAVAILABLE_RCS = frozenset({124, 126, 127})
+
+
+@dataclass(frozen=True)
+class SshdBanState:
+    """Parsed active ban snapshot for a Fail2Ban jail."""
+
+    currently_banned: int
+    ipv4_banned: frozenset[str]
+    ipv6_banned: frozenset[str]
 
 
 @dataclass(frozen=True)
@@ -24,6 +35,7 @@ class SshdActionProbe:
     nft_state: NftRuleState
     nft_ports: set[int] | None
     currently_banned: int | None
+    nft_detail: str | None = None
 
 
 def query_presence(path: Path, *, regular: bool = False) -> bool | None:
@@ -123,53 +135,6 @@ def extract_dport_ports(text: str) -> set[int] | None:
     return None
 
 
-def parse_dump_action_ports(dump: str, jail: str) -> set[int] | None:
-    """Parse configured action ports for ``jail`` from ``fail2ban-client -d`` output.
-
-    Handles both Fail2Ban 1.1.0 ``['multi-set', jail, 'action', act, [[k, v], ...]]``
-    and legacy ``['set', jail, 'action', act, key, value]`` forms.
-    """
-    action_props: dict[str, dict[str, str]] = {}
-    for line in dump.splitlines():
-        stripped = line.strip()
-        if not stripped.startswith("["):
-            continue
-        try:
-            item = ast.literal_eval(stripped)
-        except (SyntaxError, ValueError):
-            continue
-        if not isinstance(item, list) or len(item) < 5:
-            continue
-        op, item_jail, section, action_name = item[0], item[1], item[2], item[3]
-        if item_jail != jail or section != "action" or not isinstance(action_name, str):
-            continue
-        props = action_props.setdefault(action_name, {})
-        if op == "set" and len(item) >= 6 and isinstance(item[4], str) and isinstance(item[5], str):
-            props[item[4]] = item[5]
-        elif op == "multi-set" and isinstance(item[4], list):
-            for pair in item[4]:
-                if (
-                    isinstance(pair, (list, tuple))
-                    and len(pair) >= 2
-                    and isinstance(pair[0], str)
-                    and isinstance(pair[1], str)
-                ):
-                    props[pair[0]] = pair[1]
-    if not action_props:
-        return None
-    ports: set[int] = set()
-    for props in action_props.values():
-        extracted: set[int] | None = None
-        if "actionstart" in props:
-            extracted = extract_dport_ports(props["actionstart"])
-        if extracted is None and "port" in props:
-            extracted = _parse_action_ports(props["port"])
-        if extracted is None:
-            return None
-        ports.update(extracted)
-    return ports or None
-
-
 def _parse_actions_list(raw: str) -> list[str] | None:
     text = raw.strip()
     if not text:
@@ -188,13 +153,56 @@ def _parse_actions_list(raw: str) -> list[str] | None:
     return names if names else None
 
 
+def parse_ban_state(stdout: str, jail: str) -> tuple[SshdBanState | None, bool]:
+    """Parse ``fail2ban-client status <jail>`` output into an ``SshdBanState``.
+
+    Returns ``(state, count_mismatch)`` so callers can retry once when a ban or
+    unban races between ``Currently banned`` and ``Banned IP list``.
+    """
+    if f"Status for the jail: {jail}" not in stdout:
+        return None, False
+    count_match = re.search(r"Currently banned:\s*(\d+)", stdout)
+    if count_match is None:
+        return None, False
+    count = int(count_match.group(1))
+    list_match = re.search(r"Banned IP list:[ \t]*(.*)", stdout)
+    if list_match is None:
+        if count == 0:
+            return SshdBanState(0, frozenset(), frozenset()), False
+        return None, False
+    tokens = [tok for tok in list_match.group(1).strip().split() if tok]
+    ipv4: set[str] = set()
+    ipv6: set[str] = set()
+    for tok in tokens:
+        try:
+            addr = ipaddress.ip_address(tok)
+        except ValueError:
+            return None, False
+        if addr.version == 4:
+            ipv4.add(str(addr))
+        else:
+            ipv6.add(str(addr))
+    if len(ipv4) + len(ipv6) != count:
+        return None, True
+    return SshdBanState(count, frozenset(ipv4), frozenset(ipv6)), False
+
+
+def jail_ban_state(runner: Runner, jail: str) -> SshdBanState | None:
+    """Return parsed active ban state for ``jail``, retrying once on count race."""
+    for attempt in range(2):
+        status = runner.run(["fail2ban-client", "status", jail], check=False)
+        if not status.ok:
+            return None
+        state, mismatch = parse_ban_state(status.stdout, jail)
+        if state is not None or not mismatch or attempt == 1:
+            return state
+    return None
+
+
 def jail_currently_banned(runner: Runner, jail: str) -> int | None:
     """Return ``Currently banned`` count for ``jail`` from the running daemon."""
-    status = runner.run(["fail2ban-client", "status", jail], check=False)
-    if not status.ok or f"Status for the jail: {jail}" not in status.stdout:
-        return None
-    match = re.search(r"Currently banned:\s*(\d+)", status.stdout)
-    return int(match.group(1)) if match else None
+    state = jail_ban_state(runner, jail)
+    return state.currently_banned if state is not None else None
 
 
 def live_daemon_action_ports(runner: Runner, jail: str) -> set[int] | None:
@@ -230,67 +238,156 @@ def live_daemon_action_ports(runner: Runner, jail: str) -> set[int] | None:
     return ports
 
 
-_SSHD_NFT_RULE_RE = re.compile(r"\bsaddr\s+@addr6?-set-sshd\b.*\b(?:reject|drop)\b")
+_SSHD_NFT_V4_RULE_RE = re.compile(r"\bip\s+saddr\s+@addr-set-sshd\b.*\b(?:reject|drop)\b")
+_SSHD_NFT_V6_RULE_RE = re.compile(r"\bip6\s+saddr\s+@addr6-set-sshd\b.*\b(?:reject|drop)\b")
+_NFT_ELEMENTS_RE = re.compile(r"\belements\s*=\s*\{([^}]*)\}", re.DOTALL)
+
+
+def _intersect_rule_ports(lines: list[str]) -> set[int] | None:
+    common: set[int] | None = None
+    for line in lines:
+        parsed = extract_dport_ports(line)
+        if parsed is None:
+            return None
+        common = parsed if common is None else (common & parsed)
+    return common if common is not None else set()
+
+
+def _probe_nft_set_members(
+    runner: Runner, set_name: str, expected_version: int
+) -> tuple[Literal["ok", "missing", "unverified"], list[_IpNetwork]]:
+    result = runner.run(
+        ["nft", "--numeric", "list", "set", "inet", "f2b-table", set_name], check=False
+    )
+    if not result.ok:
+        if result.returncode in _NFT_UNAVAILABLE_RCS:
+            return "unverified", []
+        err = (result.stderr + "\n" + result.stdout).lower()
+        if "no such file or directory" in err or "does not exist" in err:
+            return "missing", []
+        return "unverified", []
+    if f"set {set_name}" not in result.stdout:
+        return "unverified", []
+    match = _NFT_ELEMENTS_RE.search(result.stdout)
+    if match is None:
+        return "ok", []
+    networks: list[_IpNetwork] = []
+    for entry in match.group(1).split(","):
+        cleaned = entry.strip()
+        if not cleaned:
+            continue
+        token = cleaned.split()[0]
+        try:
+            net = ipaddress.ip_network(token, strict=False)
+        except ValueError:
+            return "unverified", []
+        if net.version != expected_version:
+            return "unverified", []
+        networks.append(net)
+    return "ok", networks
+
+
+def _banned_ips_covered(banned: frozenset[str], networks: list[_IpNetwork]) -> bool:
+    for ip_str in banned:
+        addr = ipaddress.ip_address(ip_str)
+        if not any(addr in net for net in networks):
+            return False
+    return True
 
 
 def probe_sshd_nftables(
-    runner: Runner, *, currently_banned: int | None = None
-) -> tuple[NftRuleState, set[int] | None]:
-    """Inspect the live kernel ``inet f2b-table f2b-chain`` rules for ``sshd``."""
+    runner: Runner, *, ban_state: SshdBanState | None = None
+) -> tuple[NftRuleState, set[int] | None, str | None]:
+    """Inspect live kernel ``inet f2b-table f2b-chain`` rules and sets for ``sshd``."""
+    if ban_state is None:
+        return "unverified", None, "sshd active ban state unverifiable"
     chain = runner.run(
         ["nft", "--numeric", "list", "chain", "inet", "f2b-table", "f2b-chain"], check=False
     )
     if not chain.ok:
+        if chain.returncode in _NFT_UNAVAILABLE_RCS:
+            return "unverified", None, f"nft unavailable or timed out (rc={chain.returncode})"
         err = (chain.stderr + "\n" + chain.stdout).lower()
         if "no such file or directory" in err or "does not exist" in err:
-            if currently_banned is not None and currently_banned > 0:
-                return "mismatch", set()
-            return "on_demand", None
-        return "unverified", None
+            if ban_state.currently_banned > 0:
+                return (
+                    "mismatch",
+                    set(),
+                    f"sshd has {ban_state.currently_banned} active ban(s) but "
+                    "inet f2b-table f2b-chain is absent",
+                )
+            return "on_demand", None, None
+        return "unverified", None, f"nft list chain failed (rc={chain.returncode})"
     if "type filter hook input" not in chain.stdout:
-        return "unverified", None
-    rule_lines = [line for line in chain.stdout.splitlines() if _SSHD_NFT_RULE_RE.search(line)]
-    if not rule_lines:
-        if currently_banned is not None and currently_banned > 0:
-            return "mismatch", set()
-        return "on_demand", None
+        return "unverified", None, "inet f2b-table f2b-chain missing input hook"
+    v4_lines = [line for line in chain.stdout.splitlines() if _SSHD_NFT_V4_RULE_RE.search(line)]
+    v6_lines = [line for line in chain.stdout.splitlines() if _SSHD_NFT_V6_RULE_RE.search(line)]
+    if ban_state.currently_banned == 0:
+        all_lines = v4_lines + v6_lines
+        if not all_lines:
+            return "on_demand", None, None
+        common = _intersect_rule_ports(all_lines)
+        if common is None:
+            return "unverified", None, "nftables sshd rule ports unparseable"
+        return "verified", common, None
+
     common_ports: set[int] | None = None
-    for line in rule_lines:
-        parsed = extract_dport_ports(line)
-        if parsed is None:
-            return "unverified", None
-        common_ports = parsed if common_ports is None else (common_ports & parsed)
-    return "verified", common_ports if common_ports is not None else set()
+    active_families = (
+        ("IPv4", 4, ban_state.ipv4_banned, v4_lines, "addr-set-sshd"),
+        ("IPv6", 6, ban_state.ipv6_banned, v6_lines, "addr6-set-sshd"),
+    )
+    for label, version, banned_ips, rule_lines, set_name in active_families:
+        if not banned_ips:
+            continue
+        if not rule_lines:
+            return (
+                "mismatch",
+                set(),
+                f"sshd has active {label} ban(s) but no {label} nftables rule in "
+                "inet f2b-table f2b-chain",
+            )
+        family_ports = _intersect_rule_ports(rule_lines)
+        if family_ports is None:
+            return "unverified", None, f"nftables {label} sshd rule ports unparseable"
+        set_status, networks = _probe_nft_set_members(runner, set_name, version)
+        if set_status == "unverified":
+            return "unverified", None, f"nftables set {set_name} unverifiable"
+        if set_status == "missing":
+            return (
+                "mismatch",
+                set(),
+                f"sshd has active {label} ban(s) but nftables set {set_name} is missing",
+            )
+        if not _banned_ips_covered(banned_ips, networks):
+            return (
+                "mismatch",
+                set(),
+                f"sshd active {label} ban(s) missing from nftables set {set_name}",
+            )
+        common_ports = family_ports if common_ports is None else (common_ports & family_ports)
+    if common_ports is None:
+        return "unverified", None, "sshd active ban state unverifiable"
+    return "verified", common_ports, None
 
 
 def probe_sshd_action(
-    runner: Runner, *, currently_banned: int | None = None
+    runner: Runner, *, ban_state: SshdBanState | None = None
 ) -> SshdActionProbe:
     """Probe both the running Fail2Ban daemon action and live nftables rules for sshd."""
     daemon_ports = live_daemon_action_ports(runner, "sshd")
-    nft_state, nft_ports = probe_sshd_nftables(runner, currently_banned=currently_banned)
+    nft_state, nft_ports, nft_detail = probe_sshd_nftables(runner, ban_state=ban_state)
     return SshdActionProbe(
         daemon_ports=daemon_ports,
         nft_state=nft_state,
         nft_ports=nft_ports,
-        currently_banned=currently_banned,
+        currently_banned=ban_state.currently_banned if ban_state is not None else None,
+        nft_detail=nft_detail,
     )
 
 
-def jail_action_ports(runner: Runner, jail: str) -> set[int] | None:
-    """Return effective TCP port(s) configured on ``jail`` ban actions, or None."""
-    live = live_daemon_action_ports(runner, jail)
-    if live is not None:
-        return live
-    result = runner.run(["fail2ban-client", "-d"], check=False)
-    if not result.ok:
-        return None
-    return parse_dump_action_ports(result.stdout, jail)
-
-
 def client_missing(result: object) -> bool:
-    """True when the probe failed because fail2ban-client itself is unavailable."""
-    return getattr(result, "returncode", 0) in {126, 127, 124}
+    """True when the probe failed because fail2ban-client binary itself is missing."""
+    return getattr(result, "returncode", 0) in {126, 127}
 
 
 def verify_access_action(runner: Runner, jail: str) -> StepResult:
@@ -347,10 +444,10 @@ def verify_access_policy(runner: Runner, direct: DirectAccess) -> None:
 
 
 def _verify_sshd_ban_port(
-    runner: Runner, expected_ssh_ports: list[int], currently_banned: int | None
+    runner: Runner, expected_ssh_ports: list[int], ban_state: SshdBanState | None
 ) -> StepResult:
     name = "verify sshd ban port"
-    probe = probe_sshd_action(runner, currently_banned=currently_banned)
+    probe = probe_sshd_action(runner, ban_state=ban_state)
     want_ports = set(expected_ssh_ports)
     want_str = ",".join(str(p) for p in sorted(want_ports))
     if probe.daemon_ports is None:
@@ -394,18 +491,13 @@ def _verify_sshd_ban_port(
             "nftables sshd rule pending on-demand (0 active bans)",
         )
     if probe.nft_state == "mismatch":
-        return StepResult(
-            name,
-            Status.FAIL,
-            f"sshd has {currently_banned} active ban(s) but no nftables sshd rule in "
-            "inet f2b-table f2b-chain",
+        detail = probe.nft_detail or (
+            f"sshd has {probe.currently_banned} active ban(s) but no nftables sshd rule in "
+            "inet f2b-table f2b-chain"
         )
-    return StepResult(
-        name,
-        Status.FAIL,
-        f"daemon action port(s) {daemon_str}, "
-        "but nftables f2b-table/f2b-chain state is unverifiable",
-    )
+        return StepResult(name, Status.FAIL, detail)
+    reason = probe.nft_detail or "nftables f2b-table/f2b-chain state is unverifiable"
+    return StepResult(name, Status.FAIL, f"daemon action port(s) {daemon_str}, but {reason}")
 
 
 def verify(
@@ -419,23 +511,18 @@ def verify(
 ) -> list[StepResult]:
     results: list[StepResult] = []
     status = runner.run(["fail2ban-client", "status", "sshd"], check=False)
-    if client_missing(status):
-        return [
-            StepResult(
-                "verify sshd jail",
-                Status.SKIPPED,
-                f"fail2ban-client unavailable (rc={status.returncode})",
-            )
-        ]
     if not status.ok or "Status for the jail: sshd" not in status.stdout:
         detail = f"fail2ban-client status sshd rc={status.returncode}"
         if status.stderr.strip():
             detail += f": {status.stderr.strip()}"
         results.append(StepResult("verify sshd jail", Status.FAIL, detail))
         return results
-    match = re.search(r"Currently banned:\s*(\d+)", status.stdout)
-    banned = match.group(1) if match else "?"
-    banned_count = int(match.group(1)) if match else None
+    ban_state, mismatch = parse_ban_state(status.stdout, "sshd")
+    if mismatch:
+        retry = runner.run(["fail2ban-client", "status", "sshd"], check=False)
+        if retry.ok:
+            ban_state, _ = parse_ban_state(retry.stdout, "sshd")
+    banned = str(ban_state.currently_banned) if ban_state is not None else "?"
     results.append(StepResult("verify sshd jail", Status.OK, f"active, currently banned: {banned}"))
 
     effective = jail_setting(runner, "sshd", "bantime")
@@ -470,7 +557,7 @@ def verify(
         )
 
     if expected_ssh_ports is not None:
-        results.append(_verify_sshd_ban_port(runner, expected_ssh_ports, banned_count))
+        results.append(_verify_sshd_ban_port(runner, expected_ssh_ports, ban_state))
 
     if caddy_jail is None:
         results.append(StepResult("verify caddy jail", Status.SKIPPED, caddy_notice))

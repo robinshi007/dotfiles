@@ -43,13 +43,23 @@ case "${1-} ${2-}" in
         esac
         ;;
     "python find")
+        if [[ -n "${FAKE_UV_FIND_OVERRIDE:-}" ]]; then
+            printf '%s\n' "$FAKE_UV_FIND_OVERRIDE"
+            exit 0
+        fi
+        use_system=0
         ver=${FAKE_PY_VER:-}
         for arg in "${@:3}"; do
             case "$arg" in
+                --system) use_system=1 ;;
                 --*) ;;
                 *) ver=$arg ;;
             esac
         done
+        if ((use_system == 0)) && [[ -f "$PWD/.venv/bin/python3" ]]; then
+            printf '%s/.venv/bin/python3\n' "$PWD"
+            exit 0
+        fi
         if [[ -n "$ver" ]]; then
             printf '%s/.local/share/uv/python/cpython-%s/bin/python3\n' "$HOME" "$ver"
         else
@@ -186,7 +196,7 @@ if command -v jq >/dev/null 2>&1 || command -v python3 >/dev/null 2>&1; then
         FAKE_UV_AVAILABLE_JSON="$(json_available 3.13.5 3.13.5)" \
         run_precheck "" -r -y
     grep -Fxq -- 'python install 3.13.5' "$base/uv.log"
-    grep -Fxq -- 'python find --managed-python 3.13.5' "$base/uv.log"
+    grep -Fxq -- 'python find --system --managed-python 3.13.5' "$base/uv.log"
     grep -Fq -- "cpython-3.13.5/bin" "$home/.bash_local"
 
     # R13: Outdated managed python + prerelease available: confirmed upgrade installs and selects exact 3.13.5
@@ -196,7 +206,7 @@ if command -v jq >/dev/null 2>&1 || command -v python3 >/dev/null 2>&1; then
         FAKE_UV_AVAILABLE_JSON="$(json_available 3.13.5 3.13.2)" \
         run_precheck 3.13.2 -r -y
     grep -Fxq -- 'python install 3.13.5' "$base/uv.log"
-    grep -Fxq -- 'python find --managed-python 3.13.5' "$base/uv.log"
+    grep -Fxq -- 'python find --system --managed-python 3.13.5' "$base/uv.log"
     grep -Fq -- "cpython-3.13.5/bin" "$home/.bash_local"
     ! grep -Fq -- '3.15.0a2' "$base/out"
 
@@ -212,8 +222,48 @@ if command -v jq >/dev/null 2>&1 || command -v python3 >/dev/null 2>&1; then
             "$here/precheck.sh" -r
     ) >"$base/out" 2>&1
     ! grep -Fq -- 'python install' "$base/uv.log"
-    grep -Fxq -- 'python find --managed-python 3.13.2' "$base/uv.log"
+    grep -Fxq -- 'python find --system --managed-python 3.13.2' "$base/uv.log"
     grep -Fq -- "cpython-3.13.2/bin" "$home/.bash_local"
+
+    # #9: Project .venv in CWD must NOT be picked up or written; two consecutive runs must both succeed.
+    proj_dir=$base/project
+    mkdir -p -- "$proj_dir/.venv/bin"
+    printf '#!/usr/bin/env bash\nprintf "Python 3.13.2\n"\n' >"$proj_dir/.venv/bin/python3"
+    chmod +x -- "$proj_dir/.venv/bin/python3"
+    rm -f -- "$home/.bash_local"
+    (
+        cd -- "$proj_dir"
+        HOME=$home SHELL=/bin/bash NO_COLOR=1 PATH=$bin:$PATH \
+            FAKE_PY_VER=3.13.2 \
+            FAKE_UV_INSTALLED_JSON="$(json_installed 3.13.2)" \
+            FAKE_UV_AVAILABLE_JSON="$(json_available 3.13.2 3.13.2)" \
+            "$here/precheck.sh" -r -y
+        HOME=$home SHELL=/bin/bash NO_COLOR=1 PATH=$bin:$PATH \
+            FAKE_PY_VER=3.13.2 \
+            FAKE_UV_INSTALLED_JSON="$(json_installed 3.13.2)" \
+            FAKE_UV_AVAILABLE_JSON="$(json_available 3.13.2 3.13.2)" \
+            "$here/precheck.sh" -r -y
+    ) >"$base/out" 2>&1
+    grep -Fq -- "cpython-3.13.2/bin" "$home/.bash_local"
+    ! grep -Fq -- ".venv" "$home/.bash_local"
+
+    # #9: Empty installed + empty available must skip without calling unversioned `uv python install`.
+    rm -f -- "$home/.bash_local"
+    : >"$base/uv.log"
+    FAKE_UV_LOG="$base/uv.log" FAKE_UV_INSTALLED_JSON='[]' FAKE_UV_AVAILABLE_JSON='[]' \
+        run_precheck "" -r -y
+    ! grep -Fq -- 'python install' "$base/uv.log"
+    ! grep -Fq -- 'python find' "$base/uv.log"
+    grep -Fq -- 'skipping python installation' "$base/out"
+
+    # #9: Unmanaged path returned by uv python find must not be written to ~/.bash_local.
+    rm -f -- "$home/.bash_local"
+    FAKE_UV_FIND_OVERRIDE="$proj_dir/.venv/bin/python3" \
+        FAKE_UV_INSTALLED_JSON="$(json_installed 3.13.2)" \
+        FAKE_UV_AVAILABLE_JSON="$(json_available 3.13.2 3.13.2)" \
+        run_precheck 3.13.2 -r -y
+    ! grep -Fq -- ".venv" "$home/.bash_local"
+    grep -Fq -- 'not a managed uv python' "$base/out"
 
     # Query failure must not report "latest available"
     FAKE_UV_LIST_FAIL=1 run_precheck 3.13.2 -r -y

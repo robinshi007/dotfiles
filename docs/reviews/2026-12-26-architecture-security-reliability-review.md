@@ -176,3 +176,5 @@ Linux 全量 pytest **4,856 通过、0 失败、48 跳过**。上轮 13 个失�
 **未验证范围**：按风险覆盖全仓，未逐行重审全部未改动模块、个人编辑器配置、外部插件和每个测试夹具。未执行特权 Docker/VM、Ubuntu 26.04、真实 SSH 断连回滚、内核审计加载、实际网络封禁、外部 Webhook、在线安装升级、生产备份恢复或 WAF/Docker 生产部署。
 
 **复审后文档更新**：已同步[根 README](../../README.md)、[LHM 使用说明](../../lhm/README.md)、[设计文档](../../lhm/DESIGN.md)、[集成测试说明](../../lhm/integration/README.md)及前两轮报告的后续验收状态。未修改实现或测试，以上结果和行号对应 `3ed8ac9`。
+
+**后续修复状态（2026-12-26，基于 `6581edd` 之后提交）**：本报告全部 13 项发现（`#1`–`#13`）均已完成源码修复、对应单元/Shell/集成场景（含 `04_fail2ban.sh` 与 `07_sandbox_logging_alert_backup.sh`）回归测试补齐，并同步更新 `README.md`、`lhm/README.md`、`lhm/DESIGN.md` 与 `lhm/integration/README.md`。当前 Windows + WSL Debian 环境已完成 `ruff check`、`compileall`、`git diff --check`、可运行 Python 单元测试子集与直接逻辑校验、`bash -n` / `dash -n`、`test_dot_sync.sh`、`test_precheck.sh` 及 `lhm-backup.sh` / `04_fail2ban.sh` 隔离实测；**目标 Linux 主机全量 `pytest` 与特权 Docker/VM 集成测试尚未重跑**，在完成这两项实机复验前仍暂缓将 `lhm apply all` 用于无人值守生产部署。以上原文发现、统计与行号保持 `3ed8ac9` 基线不变。

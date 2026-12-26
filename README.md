@@ -10,7 +10,7 @@ Both commands use the regular files already under `dotfiles/` as the list of pat
 
 `./lhm_install.sh` and `./lhm_update.sh` preview by default; `-r` applies the selected operation. See [LHM installation and updates](lhm/README.md#install) for prerequisites and update safety.
 
-**Hold off on unattended production use of `lhm apply all`.** The [2026-12-26 review](docs/reviews/2026-12-26-architecture-security-reliability-review.md) found risks in backup rotation, SSH port detection, Fail2Ban verification and audit rule checks.
+**Note:** Fixes for the 13 findings in the [2026-12-26 review](docs/reviews/2026-12-26-architecture-security-reliability-review.md) are implemented in the repository, but the full Linux test suite and privileged VM/Docker integration scenarios still require verification on a real Linux host before unattended production use of `lhm apply all`.
 
 ## Review collected changes
 
@@ -37,8 +37,7 @@ Run `term_info` to display `TERM`, `COLORTERM`, `LANG`, `LC_CTYPE`, and `LC_ALL`
 - Setup creates missing files and saves originals it will replace under `$HOME/.dotfiles-backup/batch.XXXXXXXX/`, preserving paths relative to `$HOME`. Collect makes no backup, skips missing home files with a warning, and does not discover new configs. Neither command deletes configs or rewrites identical files.
 - Both commands stage files privately. Replacements keep the **destination's** ownership, mode and access ACL. Collecting a `0600` home file onto a `0644` repository file leaves the copy `0644`. Preview and apply warn about wider mode bits but do not evaluate ACLs or block the copy. Check access before running `-r`.
 - Symlinks on managed paths, non-regular file entries, mapping collisions, and home targets inside the repository are rejected. The batch is not transactional: a failure can leave some changes applied. Avoid concurrent edits during a run.
-- Run `precheck.sh -r` from a directory outside any project, with no active virtual environment. Even with an explicit version, `uv python find --managed-python` can select a project's `.venv` and put its `bin` directory on your global `PATH`. On a first install with no candidate version, `uv` can also follow `.python-version`.
-- Check the generated `~/.bash_local` entry before opening a new shell. If it points to a project, back up the file and correct just the managed PATH line. Use `uv python find --system --managed-python VERSION` with the intended installed version and put the returned interpreter's parent directory on `PATH`. A subsequent run can reject the `.venv` line.
+- `precheck.sh -r` resolves managed `uv` Python with `--system --managed-python` (ignoring project `.venv` directories) and verifies that the generated `PATH` export points to a managed `uv` Python directory before writing `~/.bash_local`. When neither installed nor available `uv` Python versions can be queried, it warns and leaves `~/.bash_local` unchanged rather than falling back to an unversioned lookup.
 - Keep custom `PATH` entries on separate lines outside the `# precheck uv python:` block in `~/.bash_local`. Apply mode validates that managed block before writing anything to `~/.bash_local` and refuses duplicate/orphan markers or lines that mix extra `PATH` entries with the managed `uv` Python entry.
 
 ## Platform and tests

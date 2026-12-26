@@ -379,12 +379,13 @@ def apply_sandbox(runner: Runner, *, services: Sequence[str] = ()) -> list[StepR
                 results.append(StepResult(f"restart {unit_name(service)}", Status.FAIL, detail))
                 return results
             restarted.add(service)
-            remove_file(pending_marker_path(service), missing_ok=True)
             results.append(StepResult(f"restart {unit_name(service)}", Status.CHANGED))
+        for service in restarted:
+            remove_file(pending_marker_path(service), missing_ok=True)
     except (CommandError, OSError, ValueError) as exc:
         restored = (
             _rollback_all(runner, changes, restarted, preexisting_markers=preexisting_markers)
-            if changes
+            if changes or restarted
             else ""
         )
         detail = f"{exc}; {restored}" if restored else str(exc)

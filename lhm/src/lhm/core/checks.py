@@ -319,6 +319,25 @@ def live_ssh_ports(runner: Runner, *, socket_unit: str | None = None) -> list[in
     return sorted(sshd_ports)
 
 
+def verified_live_ssh_ports(runner: Runner) -> list[int] | None:
+    """Return live SSH ports with confirmed ``sshd`` or active socket attribution.
+
+    Unlike ``current_ssh_ports``, this probe never falls back to ``sshd -T`` when
+    ``ss -tlnp`` fails/times out or reports only unattributed listeners. Returns
+    ``None`` whenever live listener attribution is unavailable, incomplete, or
+    empty.
+    """
+    owners = _tcp_owner_ports(runner)
+    if owners is None:
+        return None
+    sshd_ports, systemd_ports = owners
+    socket_ports, complete = _active_ssh_socket_ports(runner, systemd_ports)
+    if not complete:
+        return None
+    ports = sshd_ports | socket_ports
+    return sorted(ports) if ports else None
+
+
 def current_ssh_ports(runner: Runner) -> list[int] | None:
     """Find SSH listener ports before a firewall change (anti-lockout probe).
 

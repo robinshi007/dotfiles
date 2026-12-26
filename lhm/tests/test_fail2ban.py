@@ -71,6 +71,14 @@ NFT_SSHD_CHAIN_22345 = """table inet f2b-table {
 }
 """
 
+NFT_SSHD_SET_V4_203 = """table inet f2b-table {
+    set addr-set-sshd {
+        type ipv4_addr
+        elements = { 203.0.113.9 }
+    }
+}
+"""
+
 
 def _mock_ssh_ports(fake_exec: Any, ports: tuple[int, ...] = (22345,)) -> None:
     lines = ["State  Recv-Q Send-Q Local Address:Port  Peer Address:Port Process"]
@@ -152,6 +160,7 @@ def _fake_tools(
             ),
             ("fail2ban-client -d", 0, DEBUG_DUMP, ""),
             ("systemctl list-unit-files caddy.service", 0, "UNIT FILE STATE PRESET\n", ""),
+            ("nft --numeric list set inet f2b-table addr-set-sshd", 0, NFT_SSHD_SET_V4_203, ""),
         ]
     )
     if nft_chain is not None:
@@ -1777,26 +1786,31 @@ def test_verify_fails_without_sshd_jail(
     assert "does not exist" in results[-1].detail
 
 
-def test_verify_degrades_to_skipped_without_client(
-    fake_exec: Any, files: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize(
+    ("rc", "stderr"),
+    [
+        (127, "fail2ban-client: command not found"),
+        (124, "fail2ban-client: timed out"),
+    ],
+)
+def test_verify_fails_closed_when_client_missing_or_timed_out(
+    rc: int, stderr: str, fake_exec: Any, files: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Verify degrades to SKIPPED when fail2ban-client cannot be probed.
-
-    The service is inactive here: with an active daemon the jail restart goes
-    through fail2ban-client, so a missing client is a hard failure, not a skip.
-    """
+    """Required verification probes must FAIL (never SKIP) on missing binary or timeout."""
     monkeypatch.setattr(fail2ban, "confirm_once", lambda plan: True)
     _mock_ssh_ports(fake_exec)
     fake_exec.responses.extend(
         [
             ("dpkg-query", 0, "install ok installed", ""),
             ("systemctl is-active fail2ban", 3, "inactive\n", ""),
-            ("fail2ban-client", 127, "", "fail2ban-client: command not found"),
+            ("fail2ban-client -t", 0, "", ""),
+            ("fail2ban-client status sshd", rc, "", stderr),
         ]
     )
     results = fail2ban.apply_fail2ban(Runner(exec_fn=fake_exec))
-    assert results[-1].status is Status.SKIPPED
-    assert "fail2ban-client unavailable" in results[-1].detail
+    verify_step = next(r for r in results if r.name == "verify sshd jail")
+    assert verify_step.status is Status.FAIL
+    assert f"rc={rc}" in verify_step.detail
 
 
 def test_verify_skips_bantime_when_client_cannot_read(
@@ -2100,17 +2114,28 @@ def test_check_fail2ban_returns_unknown_when_ssh_ports_unverifiable(
     assert "SSH ports unverifiable" in detail
 
 
-def test_invalid_utf8_jail_dropin_handled_safely(
+def test_invalid_utf8_jail_dropin_returns_unknown_preserving_drift(
     fake_exec: Any, files: Path
 ) -> None:
     from lhm import checkers
 
+    # Missing drop-in is normal drift (False), not UNKNOWN.
+    _fake_tools(fake_exec, active=False)
+    ok_missing, detail_missing = checkers.check_fail2ban(Runner(exec_fn=fake_exec))
+    assert ok_missing is False
+    assert "missing or differs" in detail_missing
+
+    # Corrupt non-UTF-8 drop-in must return UNKNOWN (None) even when other drift exists.
     dropin = files / "jail.d" / "99-lhm.local"
     dropin.parent.mkdir(parents=True)
     dropin.write_bytes(b"\xff\xfe")
     assert policy.read(dropin) is None
-    ok, _detail = checkers.check_fail2ban(Runner(exec_fn=fake_exec))
-    assert ok is False
+    text, err = policy.read_state(dropin)
+    assert text is None and err is not None and "invalid UTF-8" in err
+    ok, detail = checkers.check_fail2ban(Runner(exec_fn=fake_exec))
+    assert ok is None
+    assert "invalid UTF-8" in detail
+    assert "fail2ban not active" in detail
 
 
 def test_apply_fails_closed_when_ssh_ports_unconfirmed_preserving_dropin(
@@ -2128,8 +2153,8 @@ def test_apply_fails_closed_when_ssh_ports_unconfirmed_preserving_dropin(
         [
             ("systemctl is-active ssh.socket", 3, "inactive\n", ""),
             ("systemctl is-active sshd.socket", 3, "inactive\n", ""),
-            ("ss -tlnp", 1, "", "ss unavailable"),
-            ("sshd -T", 1, "", "sshd -T unavailable"),
+            ("ss -tlnp", 124, "", "ss timed out"),
+            ("sshd -T", 0, "port 22\n", ""),
         ]
     )
 
@@ -2137,6 +2162,7 @@ def test_apply_fails_closed_when_ssh_ports_unconfirmed_preserving_dropin(
     assert results[0].status is Status.FAIL
     assert "cannot confirm effective SSH port" in results[0].detail
     assert dropin.read_text(encoding="utf-8") == existing
+    assert ["sshd", "-T"] not in fake_exec.calls
     assert not any("reload" in cmd for cmd in fake_exec.calls)
 
     # Dry-run previews the existing port with an explicit warning.
@@ -2147,25 +2173,50 @@ def test_apply_fails_closed_when_ssh_ports_unconfirmed_preserving_dropin(
     assert "previewing port 2222" in out
 
 
-def test_parse_dump_action_ports_handles_fail2ban_1_1_multi_set() -> None:
-    dump_single = (
-        "['multi-set', 'sshd', 'action', 'nftables-multiport', "
-        "[['actionstart', 'nft add rule inet f2b-table f2b-chain meta l4proto tcp "
-        "tcp dport \\\\{ ssh \\\\} ip saddr @addr-set-sshd reject']]]\n"
+@pytest.mark.parametrize(
+    ("actionstart", "port_prop", "expected"),
+    [
+        (
+            "nft add rule inet f2b-table f2b-chain meta l4proto tcp "
+            "tcp dport \\{ ssh \\} ip saddr @addr-set-sshd reject\n",
+            "",
+            {22},
+        ),
+        (
+            "nft add rule inet f2b-table f2b-chain meta l4proto tcp "
+            "tcp dport \\{ 22, 2222 \\} ip saddr @addr-set-sshd reject\n",
+            "",
+            {22, 2222},
+        ),
+        # Fail2Ban 1.1.0 actionstart with shell variables falls back to action port property.
+        (
+            "nft add rule inet f2b-table f2b-chain meta l4proto $proto th dport $port reject\n",
+            "2222\n",
+            {2222},
+        ),
+        (
+            "nft add rule inet f2b-table f2b-chain meta l4proto $proto th dport $port reject\n",
+            "22,2222\n",
+            {22, 2222},
+        ),
+    ],
+)
+def test_live_daemon_action_ports_handles_fail2ban_1_1_outputs(
+    fake_exec: Any, actionstart: str, port_prop: str, expected: set[int]
+) -> None:
+    fake_exec.responses.extend(
+        [
+            ("fail2ban-client get sshd actions", 0, SSHD_ACTIONS_OUT, ""),
+            (
+                "fail2ban-client get sshd action nftables-multiport actionstart",
+                0,
+                actionstart,
+                "",
+            ),
+            ("fail2ban-client get sshd action nftables-multiport port", 0, port_prop, ""),
+        ]
     )
-    assert client.parse_dump_action_ports(dump_single, "sshd") == {22}
-
-    dump_multi = (
-        "['multi-set', 'sshd', 'action', 'nftables-multiport', "
-        "[['actionstart', 'nft add rule inet f2b-table f2b-chain meta l4proto tcp "
-        "tcp dport \\\\{ 22, 2222 \\\\} ip saddr @addr-set-sshd reject']]]\n"
-    )
-    assert client.parse_dump_action_ports(dump_multi, "sshd") == {22, 2222}
-
-    dump_port_prop = (
-        "['multi-set', 'sshd', 'action', 'nftables-multiport', [['port', '2222']]]\n"
-    )
-    assert client.parse_dump_action_ports(dump_port_prop, "sshd") == {2222}
+    assert client.live_daemon_action_ports(Runner(exec_fn=fake_exec), "sshd") == expected
 
 
 def test_live_daemon_no_actions_fails_verify_and_check(
@@ -2200,9 +2251,20 @@ def test_live_daemon_no_actions_fails_verify_and_check(
     ("scenario", "expected_verify", "expected_check", "detail_needle"),
     [
         ("on_demand_zero_bans", Status.OK, True, "on-demand"),
-        ("missing_rule_with_active_bans", Status.FAIL, False, "no nftables"),
+        ("missing_rule_with_active_bans", Status.FAIL, False, "f2b-chain is absent"),
         ("nft_wrong_port", Status.FAIL, False, "do not cover SSH port(s) 22345"),
-        ("nft_unverified", Status.FAIL, None, "unverifiable"),
+        ("nft_unverified", Status.FAIL, None, "nft list chain failed"),
+        ("nft_missing_binary_127", Status.FAIL, None, "rc=127"),
+        ("nft_timeout_124", Status.FAIL, None, "rc=124"),
+        ("unknown_ban_count", Status.FAIL, None, "active ban state unverifiable"),
+        ("ipv6_ban_ipv4_only_rule", Status.FAIL, False, "no IPv6 nftables rule"),
+        (
+            "dual_stack_missing_v6_set_member",
+            Status.FAIL,
+            False,
+            "missing from nftables set addr6-set-sshd",
+        ),
+        ("dual_stack_verified", Status.OK, True, "nftables rule verified"),
         ("daemon_unverified", Status.FAIL, None, "unverifiable"),
     ],
 )
@@ -2235,16 +2297,13 @@ def test_sshd_live_action_and_nftables_verification_states(
             "",
         ),
     )
-    if scenario == "on_demand_zero_bans":
-        fake_exec.responses.insert(
-            0,
-            (
-                "fail2ban-client status sshd",
-                0,
-                JAIL_STATUS.replace("Currently banned: 1", "Currently banned: 0"),
-                "",
-            ),
+    zero_bans_status = (
+        JAIL_STATUS.replace("Currently banned: 1", "Currently banned: 0").replace(
+            "203.0.113.9", ""
         )
+    )
+    if scenario == "on_demand_zero_bans":
+        fake_exec.responses.insert(0, ("fail2ban-client status sshd", 0, zero_bans_status, ""))
         fake_exec.responses.insert(
             0,
             (
@@ -2286,6 +2345,81 @@ def test_sshd_live_action_and_nftables_verification_states(
                 "",
                 "Error: Operation not permitted",
             ),
+        )
+    elif scenario == "nft_missing_binary_127":
+        fake_exec.responses.insert(0, ("fail2ban-client status sshd", 0, zero_bans_status, ""))
+        fake_exec.responses.insert(
+            0,
+            (
+                "nft --numeric list chain inet f2b-table f2b-chain",
+                127,
+                "",
+                "nft: No such file or directory",
+            ),
+        )
+    elif scenario == "nft_timeout_124":
+        fake_exec.responses.insert(0, ("fail2ban-client status sshd", 0, zero_bans_status, ""))
+        fake_exec.responses.insert(
+            0,
+            (
+                "nft --numeric list chain inet f2b-table f2b-chain",
+                124,
+                "",
+                "nft: timed out",
+            ),
+        )
+    elif scenario == "unknown_ban_count":
+        fake_exec.responses.insert(
+            0,
+            (
+                "fail2ban-client status sshd",
+                0,
+                "Status for the jail: sshd\n`- Actions\n",
+                "",
+            ),
+        )
+        fake_exec.responses.insert(
+            0,
+            (
+                "nft --numeric list chain inet f2b-table f2b-chain",
+                1,
+                "",
+                "Error: No such file or directory",
+            ),
+        )
+    elif scenario == "ipv6_ban_ipv4_only_rule":
+        v6_status = JAIL_STATUS.replace("203.0.113.9", "2001:db8::9")
+        fake_exec.responses.insert(0, ("fail2ban-client status sshd", 0, v6_status, ""))
+        fake_exec.responses.insert(
+            0, ("nft --numeric list chain inet f2b-table f2b-chain", 0, NFT_SSHD_CHAIN_22345, "")
+        )
+    elif scenario in {"dual_stack_missing_v6_set_member", "dual_stack_verified"}:
+        dual_status = JAIL_STATUS.replace("Currently banned: 1", "Currently banned: 2").replace(
+            "203.0.113.9", "203.0.113.9 2001:db8::9"
+        )
+        dual_chain = (
+            "table inet f2b-table {\n  chain f2b-chain {\n"
+            "    type filter hook input priority -1; policy accept;\n"
+            "    meta l4proto tcp tcp dport 22345 ip saddr @addr-set-sshd reject\n"
+            "    meta l4proto tcp tcp dport 22345 ip6 saddr @addr6-set-sshd reject\n"
+            "  }\n}\n"
+        )
+        v6_set = (
+            "table inet f2b-table {\n  set addr6-set-sshd {\n"
+            "    type ipv6_addr\n"
+            + (
+                "    elements = { 2001:db8::9 timeout 8h }\n"
+                if scenario == "dual_stack_verified"
+                else ""
+            )
+            + "  }\n}\n"
+        )
+        fake_exec.responses.insert(0, ("fail2ban-client status sshd", 0, dual_status, ""))
+        fake_exec.responses.insert(
+            0, ("nft --numeric list chain inet f2b-table f2b-chain", 0, dual_chain, "")
+        )
+        fake_exec.responses.insert(
+            0, ("nft --numeric list set inet f2b-table addr6-set-sshd", 0, v6_set, "")
         )
     elif scenario == "daemon_unverified":
         fake_exec.responses.insert(

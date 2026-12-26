@@ -840,15 +840,16 @@ def managed_port_from_dropin() -> int | None:
 def effective_ports(runner: Runner | None) -> list[int] | None:
     """Resolve effective SSH ports from live listener evidence and trusted SSH drop-in.
 
-    Combines live SSH listener ports (from ``checks.current_ssh_ports``) with
-    the trusted managed drop-in port so migrations (e.g. 22 + 22345) cover all
-    active and configured ports. Returns ``None`` when live listener evidence is
-    unavailable or incomplete.
+    Combines attributed live SSH listener ports (from
+    ``checks.verified_live_ssh_ports``) with the trusted managed drop-in port so
+    migrations (e.g. 22 + 22345) cover all active and configured ports. Returns
+    ``None`` when live listener attribution is unavailable, incomplete, or empty
+    (never falling back to on-disk ``sshd -T``).
     """
     managed = managed_port_from_dropin()
     if runner is None or runner.dry_run:
         return [managed] if managed is not None else None
-    live = checks.current_ssh_ports(runner)
+    live = checks.verified_live_ssh_ports(runner)
     if live is None:
         return None
     ports = set(live)

@@ -4,12 +4,15 @@ A stdlib-only (Python 3.13.x) command line tool to query and harden Debian 12+
 and Ubuntu 22.04+ servers: system updates, SSH hardening, firewall,
 fail2ban, sysctl/service sandboxing, audit, logging, alerting and backups.
 
-**Deployment status: hold off on unattended production use of `apply all`.**
-The [2026-12-26 review of `3ed8ac9`](../docs/reviews/2026-12-26-architecture-security-reliability-review.md)
-confirmed 9 of 16 earlier findings were resolved. Seven remain partially
-resolved. Backup rotation can delete a complete archive, and SSH, Fail2Ban and
-audit checks can report success with incomplete evidence. Linux pytest had
-4,856 passes and 48 skips. Privileged integration scenarios remain unverified.
+**Deployment status: hold off on unattended production use of `apply all` until Linux/VM re-verification completes.**
+Fixes for all 13 findings from the [2026-12-26 review of `3ed8ac9`](../docs/reviews/2026-12-26-architecture-security-reliability-review.md)
+(backup rotation & marker strictness, attributed live SSH port probing, Fail2Ban
+client/nftables per-family & set-member verification, fail-closed unreadable
+drop-ins, audit rule filter/`never` ordering checks, sandbox batch marker
+preservation, file-backed alert log delivery, `precheck.sh` `--system` uv
+lookup, and scenario 04/07 hardening) are implemented in the repository.
+Full Linux `pytest` and the privileged Docker/VM integration scenarios must be
+re-run on a real Linux host before unattended production use.
 
 Safety-first design:
 
@@ -425,15 +428,16 @@ need root, and exit **0** means the report was produced, not that hardening
 is complete. For `check`, `needs-change` means non-compliant; ordinary drift
 does not fail the check, but a confirmed logging conflict (such as an
 overridden journal budget) exits **1**. `UNKNOWN` means the state could not
-be verified and also exits **1** without breaking `--json`. Unreadable managed
-files for `sysctl`, `sandbox`, `audit`, `alert` and `backup` can produce
-`UNKNOWN` even alongside ordinary drift. **Fail2Ban exception:** an unreadable
-or invalid UTF-8 `99-lhm.local` can appear as `missing or differs` with exit
-**0**. Inspect that file if the jail needs changes.
+be verified and also exits **1** without breaking `--json`. Unreadable or
+invalid UTF-8 managed files for `fail2ban`, `sysctl`, `sandbox`, `audit`,
+`alert` and `backup` produce `UNKNOWN` (exit **1**) even alongside ordinary
+drift, reporting both the read error and any known drift in `detail`.
 
 For SSH, `check` uses the port configured in the trusted `99-lhm.conf` drop-in (defaulting
-to `22345` when absent). `fail2ban` and `alert` use detected listeners or a
-configuration fallback, plus the trusted managed port when available.
+to `22345` when absent). `fail2ban` and `alert` require verified live SSH
+listeners (process-attributed `ss -tlnp` ports plus active socket units,
+without falling back to `sshd -T`), plus the trusted managed port when
+available.
 
 The read-only UFW check reports `OK` when UFW is active, defaults to deny
 incoming, and shows an unrestricted inbound allow for `22345/tcp` in both
@@ -1331,19 +1335,21 @@ outside that guarantee.
    phase or resume on reconnect. Completed changes may remain; inspect the
    package and firewall state from the recovery console before retrying.
 4. `fail2ban` — installs fail2ban + nftables (only a Recommends upstream!) and
-   writes a **`jail.d/99-lhm.local` drop-in**. Before applying `fail2ban` or
-   `alert`, confirm every SSH listener with `sudo ss -tlnp`, including both
-   ports during a migration. If the probe fails and both socket units are
-   inactive, LHM can use `sshd -T` and overwrite a still-needed port with a
-   pending configuration. Stop if the listeners are uncertain. Both modules
-   refuse changes when port detection yields no usable result.
+   writes a **`jail.d/99-lhm.local` drop-in**. Both `fail2ban` and `alert`
+   require verified live SSH listener ports (`ss -tlnp` process-attributed
+   listeners plus active `ssh.socket`/`sshd.socket` units, never falling back
+   to `sshd -T`), and refuse changes when port detection cannot confirm live
+   listeners.
 
-   Verify `fail2ban-client status sshd`, the jail's live actions and
-   `nft --numeric list table inet f2b-table` as root. For active bans, check
-   each address family, the blocked addresses in its set and the destination
-   ports. A status timeout can leave verification `SKIPPED`; an unknown ban
-   count or missing `nft` can appear as zero bans with rules pending on demand.
-   Even `OK` can miss absent IPv6 rules when IPv4 rules are present.
+   Post-apply verification and `lhm check` inspect `fail2ban-client status sshd`
+   (failing closed on timeouts or missing binaries), live `sshd` actions/ports,
+   and `nft --numeric list chain inet f2b-table f2b-chain`. On-demand pending
+   state is accepted only when `Currently banned == 0` is confirmed and `nft`
+   confirms the table/chain/rules absent (never on `nft` errors or unknown ban
+   counts); when active bans exist, LHM checks per-family (`ip`/`ip6`) rules,
+   destination ports, and nftables set membership (`addr-set-sshd` /
+   `addr6-set-sshd`) for every active banned IP family. Unreadable or non-UTF-8
+   `jail.d/99-lhm.local` reports `UNKNOWN` rather than being treated as absent.
 
    LHM leaves `/etc/fail2ban/jail.local` untouched. Load order is
    `jail.conf` → `jail.d/*.conf` → `jail.local` → `jail.d/*.local`, so the
@@ -1361,10 +1367,10 @@ outside that guarantee.
    `dmesg_restrict`, `rp_filter`, ...); systemd sandbox drop-ins for a fixed
    whitelist (`nginx`, `fail2ban`) with per-service exceptions, pending-activation
    tracking, tri-state `NeedDaemonReload` verification (failing closed on probe
-   errors), and rollback attempts if a reload or restart fails. After a
-   failed batch, check **every affected service** and its loaded settings.
-   An earlier successful restart clears its marker even if later recovery
-   fails. The whitelist excludes `ssh.service`
+   errors), and rollback of changed drop-ins if a reload or restart fails
+   (pending markers for restarted services are cleared only after all services
+   in the batch restart cleanly, or after recovery reload and affected service
+   restarts succeed). The whitelist excludes `ssh.service`
    because systemd unit sandboxing is inherited by interactive SSH login shells
    and breaks `sudo` and writes.
    The listen queue examples are commented out. Read live limits with
@@ -1373,27 +1379,34 @@ outside that guarantee.
    not lower values already at or above the example.
 6. `audit` / `logging` / `alert` / `backup`:
    - `audit` checks `enabled 2` and compares normalized `auditctl -l` rules
-     with `templates/audit-rules.tmpl`. Review architecture and path filters
-     and earlier `never` rules manually: these can narrow coverage even when
-     LHM reports `OK`. Changing immutable rules requires a reboot.
+     against `templates/audit-rules.tmpl`, preserving watch `arch=`/extra-filter
+     distinctions and syscall `path`/`dir`/`perm` filters, rejecting duplicate
+     `arch=`, and failing closed (`unverified`) if any `never` rule on
+     `task`/`exclude` or any `never,exit` rule precedes a required rule.
+     Changing immutable rules requires a reboot.
      `logging` configures persistent journald storage and logrotate.
    - `alert` runs a root-only `0700` script daily. On the first run (no state
      file yet), it persists the 1-hour lookback start before collecting logs or
      delivering the webhook so an initial collection or delivery failure is
-     retried on the next run. Monitor `/var/lib/lhm/alert-last-run` and
-     confirm receipt at the webhook. Large journal entries can prevent the
-     sender from starting while the script exits 0 and keeps the old timestamp.
+     retried on the next run; symlink, unreadable, or malformed state files fail
+     closed without overwriting state. Error logs are passed to Python via a
+     temp file path (`LHM_ALERT_ERRS_FILE`) and tail-capped at 64 KiB / 50 lines
+     / 2,000 chars so large journal bursts cannot hit environment size limits,
+     with sanitized single-line error reporting on delivery failure.
    - `backup` archives `/etc` and `/home`. Use a fresh dedicated target such
-     as `/var/backups/lhm` under a trusted existing parent. Avoid path
-     components starting with `-`: they can pass preflight and fail in the
-     script. LHM creates a `0700` directory and a private `.lhm-backup-dir`
-     marker. Leave the marker unchanged and keep legacy archives separate.
+     as `/var/backups/lhm` under a trusted existing parent; traversal and file
+     operations guard hyphen-prefixed path components with `./` and `--`. LHM
+     creates a `0700` directory and an exact `0600` `.lhm-backup-dir` marker
+     (`lhm-backup-target-v1\n`, byte-verified by both Python and shell). Leave
+     the marker unchanged and keep legacy archives separate.
 
-     **Keep only LHM-generated files in the target.** A copied archive with
-     spaces in its name can cause rotation to delete the last complete backup,
-     even during a `-warn` run. Keep an independent copy outside the rotation
-     directory. Verify the manifest and test restoring a complete archive
-     without the `-warn` suffix. The timer's status alone cannot confirm this.
+     Rotation enumerates only LHM-managed archive names
+     (`lhm-backup-YYYYMMDDTHHMMSSZ(-N)?(-warn)?.tar.gz`) via POSIX globbing
+     (never word-splitting `ls` output), leaving non-managed `.tar.gz` files
+     untouched with a count-only notice, protecting a verified complete archive
+     during normal rotation, and rotating only managed `-warn` archives during
+     `tar rc=1` warning runs. Still keep an independent off-host copy and
+     periodically test restoring a complete archive without the `-warn` suffix.
    - For both timers (`lhm-alert.timer`, `lhm-backup.timer`), verification and
      `lhm check` require persistent enablement (`systemctl is-enabled` ==
      `enabled`), rejecting `enabled-runtime`.

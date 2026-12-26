@@ -64,25 +64,39 @@ if ! journalctl --since "$SINCE" --until "$NOW" -p err --no-pager -q >"$ERRS_TMP
     echo "lhm-alert: journalctl failed; keeping state at $SINCE" >&2
     exit 1
 fi
-ERRS=$(tail -n 50 "$ERRS_TMP")
 BANS=$(/usr/bin/fail2ban-client status sshd 2>/dev/null | sed -n 's/.*Currently banned:[[:space:]]*//p' || true)
 case "$BANS" in
     ''|*[!0-9]*) BANS=0 ;;
 esac
 
 DELIVERED=1
-if [ -n "$ERRS" ] || [ "$BANS" -gt 0 ]; then
+if [ -s "$ERRS_TMP" ] || [ "$BANS" -gt 0 ]; then
     if ! LHM_WEBHOOK_URL="$WEBHOOK_URL" \
         LHM_ALERT_HOST="$(hostname)" \
         LHM_ALERT_PORT='${ssh_port}' \
         LHM_ALERT_BANS="$BANS" \
-        LHM_ALERT_ERRS="$ERRS" \
-        /usr/bin/python3 -I - <<'PY' >/dev/null 2>&1; then
-import json, os, urllib.request
+        LHM_ALERT_ERRS_FILE="$ERRS_TMP" \
+        /usr/bin/python3 -I - <<'PY' >/dev/null; then
+import json, os, sys, urllib.error, urllib.request
 host = os.environ["LHM_ALERT_HOST"]
 port = os.environ["LHM_ALERT_PORT"]
 bans = os.environ["LHM_ALERT_BANS"]
-errs = os.environ["LHM_ALERT_ERRS"][:2000]
+errs_path = os.environ["LHM_ALERT_ERRS_FILE"]
+with open(errs_path, "rb") as fh:
+    fh.seek(0, os.SEEK_END)
+    size = fh.tell()
+    max_bytes = 65536
+    if size > max_bytes:
+        fh.seek(size - max_bytes)
+        raw = fh.read()
+        nl = raw.find(b"\n")
+        if nl != -1:
+            raw = raw[nl + 1 :]
+    else:
+        fh.seek(0)
+        raw = fh.read()
+lines = raw.decode("utf-8", errors="replace").splitlines()[-50:]
+errs = "\n".join(lines)[:2000]
 text = f"lhm alert {host}\nssh port: {port}, banned: {bans}\nerrors:\n{errs}"
 data = json.dumps({"text": text}).encode("utf-8")
 req = urllib.request.Request(
@@ -91,8 +105,19 @@ req = urllib.request.Request(
     headers={"Content-Type": "application/json"},
     method="POST",
 )
-with urllib.request.urlopen(req, timeout=10):
-    pass
+try:
+    with urllib.request.urlopen(req, timeout=10):
+        pass
+except urllib.error.HTTPError as exc:
+    sys.stderr.write(f"lhm-alert: webhook delivery failed (HTTP {exc.code})\n")
+    sys.exit(1)
+except urllib.error.URLError as exc:
+    reason = type(exc.reason).__name__ if exc.reason is not None else "URLError"
+    sys.stderr.write(f"lhm-alert: webhook delivery failed ({reason})\n")
+    sys.exit(1)
+except OSError as exc:
+    sys.stderr.write(f"lhm-alert: webhook delivery failed ({type(exc).__name__})\n")
+    sys.exit(1)
 PY
         DELIVERED=0
     fi

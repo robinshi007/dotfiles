@@ -122,9 +122,9 @@ if [ "$after" -gt "$before" ]; then ok "rerun produced a new archive ($before ->
     fail "rerun produced no new archive ($before -> $after)"
 fi
 
-# Damaged-archive protection under KEEP=1: plant a newer corrupt archive and
-# verify that a fresh KEEP=1 backup run preserves a verified complete archive
-# instead of rotating it away behind the corrupt file.
+# Damaged-archive and -warn protection under KEEP=1: plant a newer corrupt
+# archive, run KEEP=1 rotation, then force a tar rc=1 (-warn) rotation and
+# verify that the recorded complete archive survives intact with matching SHA-256.
 run_lhm apply backup --target /var/backups/lhm --keep 1
 expect_lhm_ok "apply backup --keep 1"
 corrupt_archive="/var/backups/lhm/lhm-backup-20990101T000000Z.tar.gz"
@@ -140,13 +140,81 @@ out=$(/usr/local/lib/lhm/lhm-backup.sh 2>&1)
 rc=$?
 assert_eq "$rc" 0 "KEEP=1 backup script succeeds with newer damaged archive present"
 rm -f "$corrupt_archive" "$corrupt_archive.sha256"
-recovered=$(ls -1t /var/backups/lhm/lhm-backup-*.tar.gz 2>/dev/null | head -n 1)
+recovered=$(ls -1t /var/backups/lhm/lhm-backup-*.tar.gz 2>/dev/null | grep -v -- '-warn\.tar\.gz$' | head -n 1 || true)
 if [ -n "$recovered" ] \
     && (cd /var/backups/lhm && sha256sum -c "$(basename "$recovered").sha256" >/dev/null 2>&1) \
     && tar -tzf "$recovered" >/dev/null 2>&1; then
     ok "verified complete backup survived KEEP=1 rotation ($(basename "$recovered"))"
 else
     fail "no verified complete backup survived KEEP=1 rotation ($recovered)"
+fi
+
+if [ -n "$recovered" ]; then
+    complete_sha=$(sha256sum "$recovered" | cut -d' ' -f1)
+    warn_probe_dir=$(mktemp -d /root/.lhm-warn-test.XXXXXX)
+    chmod 0700 "$warn_probe_dir"
+    cat > "$warn_probe_dir/tar" <<'WRAP'
+#!/bin/sh
+if [ "${1:-}" = "-czf" ]; then
+    /usr/bin/tar "$@"
+    rc=$?
+    [ "$rc" -eq 0 ] && exit 1
+    exit "$rc"
+fi
+exec /usr/bin/tar "$@"
+WRAP
+    chmod 0755 "$warn_probe_dir/tar"
+
+    # Seed an older -warn archive, then trigger a tar rc=1 warning run under KEEP=1.
+    cp "$recovered" /var/backups/lhm/lhm-backup-20260101T000000Z-warn.tar.gz
+    chmod 0600 /var/backups/lhm/lhm-backup-20260101T000000Z-warn.tar.gz
+    (
+        cd /var/backups/lhm
+        sha256sum lhm-backup-20260101T000000Z-warn.tar.gz > lhm-backup-20260101T000000Z-warn.tar.gz.sha256
+    )
+    chmod 0600 /var/backups/lhm/lhm-backup-20260101T000000Z-warn.tar.gz.sha256
+    touch -d '2026-01-01 00:00:00 UTC' \
+        /var/backups/lhm/lhm-backup-20260101T000000Z-warn.tar.gz \
+        /var/backups/lhm/lhm-backup-20260101T000000Z-warn.tar.gz.sha256
+
+    sleep 1
+    out=$(PATH="$warn_probe_dir:$PATH" /usr/local/lib/lhm/lhm-backup.sh 2>&1)
+    rc=$?
+    assert_eq "$rc" 0 "KEEP=1 backup script succeeds on tar rc=1 (-warn) run"
+    assert_file "$recovered" "recorded complete backup still exists after -warn rotation"
+    assert_eq "$(sha256sum "$recovered" 2>/dev/null | cut -d' ' -f1)" "$complete_sha" \
+        "recorded complete backup SHA-256 unchanged after -warn rotation"
+    if tar -tzf "$recovered" >/dev/null 2>&1; then
+        ok "recorded complete backup still passes tar -tzf after -warn rotation"
+    else
+        fail "recorded complete backup failed tar -tzf after -warn rotation"
+    fi
+    warn_count=$(ls -1 /var/backups/lhm/lhm-backup-*-warn.tar.gz 2>/dev/null | wc -l)
+    assert_eq "$warn_count" "1" "KEEP=1 rotated older -warn archives to 1"
+
+    # Prove verify_archive rejects a directory containing only a -warn archive.
+    warn_only_dir="$warn_probe_dir/warn-only"
+    mkdir -m 0700 "$warn_only_dir"
+    latest_warn=$(ls -1t /var/backups/lhm/lhm-backup-*-warn.tar.gz 2>/dev/null | head -n 1 || true)
+    if [ -n "$latest_warn" ]; then
+        cp "$latest_warn" "$latest_warn.sha256" "$warn_only_dir/"
+        if /opt/lhm/bin/python3 -c '
+import sys
+from pathlib import Path
+from lhm.core.report import Status
+from lhm.modules.backup import verify_archive
+res = verify_archive(Path(sys.argv[1]))
+sys.exit(0 if res.status is Status.FAIL else 1)
+' "$warn_only_dir"; then
+            ok "backup.verify_archive rejects warn-only backup directory"
+        else
+            fail "backup.verify_archive should reject warn-only backup directory"
+        fi
+    else
+        fail "no -warn archive produced by forced tar rc=1 run"
+    fi
+    rm -f /var/backups/lhm/lhm-backup-*-warn.tar.gz /var/backups/lhm/lhm-backup-*-warn.tar.gz.sha256
+    rm -rf "$warn_probe_dir"
 fi
 
 finish

@@ -230,11 +230,27 @@ def desired_caddy_filter(*, protected_paths: tuple[str, ...] = ()) -> str:
     )
 
 
-def read(path: Path) -> str | None:
+def read_state(path: Path) -> tuple[str | None, str | None]:
+    """Read a drop-in, distinguishing missing from unreadable or non-UTF-8."""
     try:
-        return path.read_text(encoding="utf-8")
-    except (OSError, UnicodeDecodeError):
-        return None
+        info = path.lstat()
+    except FileNotFoundError:
+        return None, None
+    except OSError as exc:
+        return None, f"{path} unreadable: {exc.strerror or exc}"
+    if not stat.S_ISREG(info.st_mode):
+        return None, f"{path} is not a regular file"
+    try:
+        return path.read_text(encoding="utf-8"), None
+    except UnicodeDecodeError:
+        return None, f"{path} invalid UTF-8"
+    except OSError as exc:
+        return None, f"{path} unreadable: {exc.strerror or exc}"
+
+
+def read(path: Path) -> str | None:
+    text, _ = read_state(path)
+    return text
 
 
 def managed_text(path: Path, header: str) -> str | None:

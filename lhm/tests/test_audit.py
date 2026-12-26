@@ -353,3 +353,57 @@ def test_never_exit_watch_rule_does_not_satisfy_required_watch(
     ok, detail = checkers.check_audit(Runner(exec_fn=fake_exec))
     assert ok is False
     assert "live kernel audit rules" in detail
+
+
+@pytest.mark.parametrize(
+    ("case", "expected_match", "expected_check"),
+    [
+        ("arch_restricted_watch", False, False),
+        ("dir_restricted_execve", False, False),
+        ("preceding_never_exit", None, None),
+        ("never_task_anywhere", None, None),
+    ],
+)
+def test_audit_rule_normalization_and_never_order_counterexamples(
+    case: str,
+    expected_match: bool | None,
+    expected_check: bool | None,
+    fake_exec: Any,
+    rules: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(audit.platform, "machine", lambda: "x86_64")
+    if case == "arch_restricted_watch":
+        mutated = LIVE_RULES.replace(
+            "-w /etc/passwd -p wa -k identity",
+            "-a always,exit -F arch=b32 -S all -F path=/etc/passwd -F perm=wa -F key=identity",
+        )
+    elif case == "dir_restricted_execve":
+        mutated = LIVE_RULES.replace(
+            "-a exit,always -F arch=b64 -S execve -F euid=0 "
+            "-F auid>=1000 -F auid!=4294967295 -F key=root-cmd",
+            "-a always,exit -F arch=b64 -S execve -F euid=0 -F auid>=1000 -F auid!=-1 "
+            "-F dir=/usr/bin -F key=root-cmd",
+        )
+    elif case == "preceding_never_exit":
+        mutated = "-a never,exit -F arch=b64 -S execve\n" + LIVE_RULES
+    else:
+        mutated = LIVE_RULES + "-a never,task\n"
+
+    assert mutated != LIVE_RULES
+    assert audit.live_rules_match_text(mutated, machine="x86_64") is expected_match
+
+    rules.parent.mkdir(parents=True)
+    rules.write_text(audit.desired_rules(), encoding="utf-8")
+    _active(fake_exec)
+    fake_exec.responses.append(("augenrules --check", 0, "", ""))
+    fake_exec.responses.append(("auditctl -s", 0, "enabled 2\n", ""))
+    fake_exec.responses.append(("auditctl -l", 0, mutated, ""))
+
+    # Locked immutable kernel must refuse skipping augenrules --load.
+    results = audit.apply_audit(Runner(exec_fn=fake_exec))
+    assert results[0].status is Status.FAIL
+    assert not any(call == ["augenrules", "--load"] for call in fake_exec.calls)
+
+    ok, _detail = checkers.check_audit(Runner(exec_fn=fake_exec))
+    assert ok is expected_check
